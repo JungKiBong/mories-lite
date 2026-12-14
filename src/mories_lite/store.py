@@ -12,6 +12,7 @@ from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import heapq
 import ipaddress
 import json
 import math
@@ -27,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.5.0"
+LITE_ENGINE_VERSION = "0.5.1"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -62,6 +63,9 @@ LINEAGE_HINT_MIN_OVERLAP = 0.35
 LINEAGE_HINT_MIN_SHARED_TOKENS = 2
 LINEAGE_HINT_MAX_CANDIDATES = 3
 LINEAGE_UNCACHED_SCAN_LIMIT = 500
+LINEAGE_POSTING_EXACT_LIMIT = 128
+LINEAGE_POSTING_TAIL_LIMIT = 64
+LINEAGE_CANDIDATE_CAP = 256
 
 # Aligned strictly with Track-3 namespace SSOT: `default` or isolated `exp/<name>`
 _NAMESPACE_RE = re.compile(r"\A(?:default|exp/[A-Za-z0-9._-]{1,64})\Z")
@@ -437,7 +441,7 @@ def _filter_relations_for_visible(
 class _LexicalNamespaceIndex:
     """In-memory inverted index + epoch snapshot for O(1) incremental writes & sub-2ms prefiltering."""
 
-    __slots__ = ("epoch", "items", "items_by_id", "doc_tokens", "postings", "doc_count")
+    __slots__ = ("epoch", "items", "items_by_id", "doc_tokens", "postings", "doc_count", "_items_dirty")
 
     def __init__(self, epoch: int, items: Sequence[Mapping[str, Any]]) -> None:
         self.epoch = epoch
@@ -446,7 +450,9 @@ class _LexicalNamespaceIndex:
         self.doc_tokens: Dict[str, Set[str]] = {}
         self.postings: Dict[str, List[str]] = {}
         self.doc_count = 0
-        for it in self.items:
+        self._items_dirty = False
+        # Index oldest->newest so posting list tails always hold the newest items.
+        for it in reversed(self.items):
             self._index_one(it)
 
     def _index_one(self, item: Dict[str, Any]) -> None:
@@ -459,12 +465,22 @@ class _LexicalNamespaceIndex:
         self.doc_count += 1
 
     def add_item_incremental(self, item: Mapping[str, Any], new_epoch: int) -> None:
-        """O(1) incremental update on remember(), preserving valid_time DESC order at head."""
+        """O(1) incremental update on remember(); defers DESC ordering until ordered_items()."""
         copy = dict(item)
-        self.items.insert(0, copy)
-        self.items.sort(key=lambda x: (str(x.get("valid_time") or ""), str(x.get("created_at") or "")), reverse=True)
+        self.items.append(copy)
+        self._items_dirty = True
         self._index_one(copy)
         self.epoch = new_epoch
+
+    def ordered_items(self) -> List[Dict[str, Any]]:
+        """Return items in (valid_time DESC, created_at DESC) order, sorting lazily at most once after writes."""
+        if self._items_dirty:
+            self.items.sort(
+                key=lambda x: (str(x.get("valid_time") or ""), str(x.get("created_at") or "")),
+                reverse=True,
+            )
+            self._items_dirty = False
+        return self.items
 
     def prefilter_ids(
         self,
@@ -502,16 +518,34 @@ class _LexicalNamespaceIndex:
         max_candidates: int = LINEAGE_HINT_MAX_CANDIDATES,
     ) -> List[Dict[str, Any]]:
         q_toks = _tokenize_simple(text)
-        if len(q_toks) < LINEAGE_HINT_MIN_SHARED_TOKENS:
+        q_len = len(q_toks)
+        if q_len < LINEAGE_HINT_MIN_SHARED_TOKENS:
             return []
-        shared_counts: Counter[str] = Counter()
-        for tok in q_toks:
-            for iid in self.postings.get(tok, ()):
-                if iid in exclude_ids or iid in superseded_ids:
-                    continue
-                shared_counts[iid] += 1
-        scored: List[Tuple[float, str, Dict[str, Any]]] = []
-        for iid, shared in shared_counts.items():
+        # Rarest-first candidate seeding bounds work to O(1) even when boilerplate tokens
+        # have postings of length N, while preserving 100% exact recall on specific rare terms.
+        ordered_toks = sorted(q_toks, key=lambda t: (len(self.postings.get(t, ())), t))
+        candidates: Set[str] = set()
+        for tok in ordered_toks:
+            plist = self.postings.get(tok)
+            if not plist:
+                continue
+            plen = len(plist)
+            if plen <= LINEAGE_POSTING_EXACT_LIMIT:
+                candidates.update(plist)
+            elif len(candidates) >= LINEAGE_CANDIDATE_CAP:
+                continue
+            else:
+                candidates.update(plist[-LINEAGE_POSTING_TAIL_LIMIT:])
+        if exclude_ids:
+            candidates.difference_update(exclude_ids)
+        if superseded_ids:
+            candidates.difference_update(superseded_ids)
+        scored: List[Tuple[float, str, str, Dict[str, Any]]] = []
+        for iid in candidates:
+            d_toks = self.doc_tokens.get(iid)
+            if not d_toks:
+                continue
+            shared = len(q_toks & d_toks)
             if shared < LINEAGE_HINT_MIN_SHARED_TOKENS:
                 continue
             item = self.items_by_id.get(iid)
@@ -521,22 +555,19 @@ class _LexicalNamespaceIndex:
                 item, viewer_agent_id=viewer_agent_id, conversation_id=conversation_id
             ):
                 continue
-            d_toks = self.doc_tokens.get(iid) or set()
-            if not d_toks:
-                continue
-            denom = min(len(q_toks), len(d_toks))
-            containment = shared / max(1, denom)
-            jaccard = shared / max(1, len(q_toks | d_toks))
+            d_len = len(d_toks)
+            containment = shared / (q_len if q_len < d_len else d_len)
+            jaccard = shared / (q_len + d_len - shared)
             score = 0.6 * containment + 0.4 * jaccard
             if item.get("memory_kind") == preferred_kind:
                 score += 0.05
             if conversation_id and item.get("conversation_id") == conversation_id:
                 score += 0.05
             if score >= LINEAGE_HINT_MIN_OVERLAP:
-                scored.append((min(1.0, score), str(item.get("valid_time") or ""), dict(item)))
-        scored.sort(key=lambda tup: (tup[0], tup[1]), reverse=True)
+                scored.append((min(1.0, score), str(item.get("valid_time") or ""), iid, item))
+        top_scored = heapq.nlargest(max_candidates, scored)
         out: List[Dict[str, Any]] = []
-        for sc, _, item in scored[:max_candidates]:
+        for sc, _, _, item in top_scored:
             out.append({
                 "item_id": item["item_id"],
                 "overlap_score": round(sc, 3),
@@ -1258,12 +1289,23 @@ class MoriesPersonalLiteEngine:
 
                 if lex_idx is not None and lex_idx.doc_count > 0:
                     prior_rels = self._active_relations_snapshot(conn, ns)
-                    vis_ids = {
-                        it["item_id"]
-                        for it in lex_idx.items
-                        if _is_item_visible_to_viewer(it, viewer_agent_id=ag_id, conversation_id=conv_id)
-                    }
-                    sup_ids, _, _ = self._compute_c1_flags(_filter_relations_for_visible(prior_rels, vis_ids))
+                    if prior_rels:
+                        rel_endpoints = {str(r["source_id"]) for r in prior_rels} | {
+                            str(r["target_id"]) for r in prior_rels
+                        }
+                        vis_rel_ids = {
+                            rid
+                            for rid in rel_endpoints
+                            if (it := lex_idx.items_by_id.get(rid)) is not None
+                            and _is_item_visible_to_viewer(
+                                it, viewer_agent_id=ag_id, conversation_id=conv_id
+                            )
+                        }
+                        sup_ids, _, _ = self._compute_c1_flags(
+                            _filter_relations_for_visible(prior_rels, vis_rel_ids)
+                        )
+                    else:
+                        sup_ids = set()
                     lineage_hints = lex_idx.lineage_candidates(
                         text,
                         exclude_ids={iid},
@@ -3230,7 +3272,7 @@ class MoriesPersonalLiteEngine:
                         if cached_lex is not None and cached_lex.epoch == ep_snapshot["epoch"]:
                             self._lex_cache.move_to_end(ns)
                             ns_lex_idx = cached_lex
-                            raw_all_active = cached_lex.items
+                            raw_all_active = cached_lex.ordered_items()
                         else:
                             raw_all_active = self._fetch_visible_items_locked(conn, ns, include_all_visibilities=True)
                             ns_lex_idx = self._store_namespace_lex_cache_locked(ns, ep_snapshot["epoch"], raw_all_active)

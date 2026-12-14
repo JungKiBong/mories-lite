@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30초-빠른-시작)
-[![Tests](https://img.shields.io/badge/Tests-16_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-17_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp-및-에이전트-스킬-연동)
 
 **[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[아키텍처 문서](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 블로그 상세편](docs/BLOG_DRAFT_KO.md)**

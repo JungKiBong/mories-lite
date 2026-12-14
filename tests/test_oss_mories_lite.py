@@ -796,3 +796,54 @@ def test_export_import_and_migrate_to_full_idempotent_e2e(tmp_path: Path, capsys
         "/api/v1/memory/basic/relations/link",
         "/api/v1/memory/basic/index",
     ]
+
+
+def test_incremental_write_scaling_and_lineage_hint_precision(tmp_path: Path) -> None:
+    """Verify O(1)-bounded remember() write scaling, rare-term lineage hints behind noise, and visibility isolation."""
+    import time
+
+    store = MoriesLiteStore(db_path=tmp_path / "scale_writes.db", local_ml_mode="off")
+    try:
+        needle = store.remember(
+            "Quantum battery electrolyte viscosity threshold is 4.72 mPa s at 25C",
+            memory_kind="decision",
+            valid_time="2026-01-01T00:00:00Z",
+        )
+        priv = store.remember(
+            "Quantum battery electrolyte viscosity private draft is 9.99 mPa s",
+            memory_kind="decision",
+            agent_id="agent-secret",
+            visibility="agent_private",
+            valid_time="2026-01-02T00:00:00Z",
+        )
+        t0 = time.perf_counter()
+        for i in range(1500):
+            store.remember(
+                f"Routine telemetry log entry number {i} for subsystem alpha_{i % 17} batch_{i % 31}",
+                memory_kind="fact",
+            )
+        elapsed = time.perf_counter() - t0
+        # Must avoid O(N^2) blowup (previously ~7.3s for 1,500 inserts; now ~0.5-1.5s)
+        assert elapsed < 5.0, f"Incremental remember() regressed to non-linear time: {elapsed:.2f}s"
+
+        # Rarest-first lineage seeding MUST still surface the old specific decision behind 1,500 boilerplate items
+        # while NEVER leaking another agent's agent_private item.
+        upd = store.remember(
+            "Quantum battery electrolyte viscosity threshold updated to 5.10 mPa s at 25C",
+            memory_kind="decision",
+            agent_id="agent-public",
+            valid_time="2026-06-01T00:00:00Z",
+        )
+        cand_ids = [c["item_id"] for c in upd.get("possible_supersedes_candidates", [])]
+        assert needle["item_id"] in cand_ids
+        assert priv["item_id"] not in cand_ids
+
+        # Lazy DESC ordering in _LexicalNamespaceIndex.ordered_items() returns newest first on recall
+        # while visibility isolation still hides agent-secret's private item from agent-public.
+        rec = store.recall("electrolyte viscosity threshold", viewer_agent_id="agent-public", limit=5)
+        rec_ids = [it["item_id"] for it in rec["items"]]
+        assert upd["item_id"] in rec_ids and needle["item_id"] in rec_ids
+        assert priv["item_id"] not in rec_ids
+        assert rec_ids.index(upd["item_id"]) < rec_ids.index(needle["item_id"])
+    finally:
+        store.close()

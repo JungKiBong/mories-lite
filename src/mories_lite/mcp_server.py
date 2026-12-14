@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from fastmcp import FastMCP
 from . import store as _LITE_MOD
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
