@@ -5,20 +5,21 @@
 **Self-Auditing, Verifiable Bi-Temporal Agent Memory System of Record**  
 *SQLite WAL + FTS5 Under the Hood · Human-Readable Markdown Wiki View on Demand · Zero Docker*
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![PyPI](https://img.shields.io/pypi/v/mories-lite.svg)](https://pypi.org/project/mories-lite/)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/JungKiBong/mories-lite/blob/main/LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://github.com/JungKiBong/mories-lite/blob/main/pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30-second-quickstart)
-[![Tests](https://img.shields.io/badge/Tests-16_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-16_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp--agent-skill-setup)
 
-**[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Agent Skill](skills/mories-lite/SKILL.md)** · **[Technical Deep-Dive (KO)](docs/BLOG_DRAFT_KO.md)**
+**[English](https://github.com/JungKiBong/mories-lite/blob/main/README.md)** · **[한국어 (Korean)](https://github.com/JungKiBong/mories-lite/blob/main/README_KO.md)** · **[Architecture](https://github.com/JungKiBong/mories-lite/blob/main/docs/ARCHITECTURE.md)** · **[Agent Skill](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)** · **[Technical Deep-Dive (KO)](https://github.com/JungKiBong/mories-lite/blob/main/docs/BLOG_DRAFT_KO.md)**
 
 </div>
 
 ---
 
 <p align="center">
-  <img src="assets/demo.gif" alt="Mories Lite Interactive Terminal Demo" width="960" />
+  <img src="https://raw.githubusercontent.com/JungKiBong/mories-lite/main/assets/demo.gif" alt="Mories Lite Interactive Terminal Demo" width="960" />
 </p>
 
 ## Why Mories Lite?
@@ -38,12 +39,12 @@ Existing agent memory libraries (Mem0, Zep/Graphiti, Letta, LLM-Wiki) popularize
 ## Real Empirical Benchmarks (Public Datasets + Real Neural Models)
 
 <p align="center">
-  <img src="assets/benchmarks.png" alt="Mories Lite Real Empirical Benchmarks" width="960" />
+  <img src="https://raw.githubusercontent.com/JungKiBong/mories-lite/main/assets/benchmarks.png" alt="Mories Lite Real Empirical Benchmarks" width="960" />
 </p>
 
-All results below were measured directly on Apple Silicon (`mps`) using **real neural models** and **public benchmarks** (`LoCoMo-10` ACL 2024, `LongMemEval-S` ICLR 2025). Raw JSON artifacts are committed under [`benchmarks/results/`](benchmarks/results/).
+All results below were measured directly on Apple Silicon (`mps`) using **real neural models** and **public benchmarks** (`LoCoMo-10` ACL 2024, `LongMemEval-S` ICLR 2025). Raw JSON artifacts are committed under [`benchmarks/results/`](https://github.com/JungKiBong/mories-lite/tree/main/benchmarks/results).
 
-### 1. Real Dense Anti-Pink-Elephant Collapse ([`bench_anti_pink_elephant_dense.py`](benchmarks/bench_anti_pink_elephant_dense.py))
+### 1. Real Dense Anti-Pink-Elephant Collapse ([`bench_anti_pink_elephant_dense.py`](https://github.com/JungKiBong/mories-lite/blob/main/benchmarks/bench_anti_pink_elephant_dense.py))
 *24 EN+KO engineering constraint scenarios + 80 real LoCoMo-10 conversation distractors (`corpus_size = 128`).*
 
 | Embedding Model | Dim | Pure Dense Negative-Clause R@1 (Leak) | Pure Dense Positive-Intent R@1 | Collapse | Mories Lite Same-128-Doc R@1 (Leak, No Filter) | Mories Lite Out-of-Band `working_state` R@1 (Leak) |
@@ -53,7 +54,7 @@ All results below were measured directly on Apple Silicon (`mps`) using **real n
 
 > **Scope & Honesty Note:** Measures the worst-case dense retrieval collapse when an agent serializes `blocked_paths` or negative clauses (*"avoid X"*) into dense queries. On the identical 128-doc corpus with **no `memory_kind` filter**, English-only `MiniLM` still leaks blocked items `16.7%` under positive queries — illustrating why keeping `blocked_paths` out-of-band in `working_state` (`0.0%` leak, `95.8%` R@1) works together with the Fail-Closed Positive-Intent Guard (`100%` negative-query rejection).
 
-### 2. Split-Conformal NLI Grounding on Public LoCoMo-10 ([`bench_conformal_locomo.py`](benchmarks/bench_conformal_locomo.py))
+### 2. Split-Conformal NLI Grounding on Public LoCoMo-10 ([`bench_conformal_locomo.py`](https://github.com/JungKiBong/mories-lite/blob/main/benchmarks/bench_conformal_locomo.py))
 *600 scored real LoCoMo-10 evidence–claim pairs drawn from an 800-pair pool (strict 50/50 split, zero leakage): `n_cal = 200` hard negatives (`200` calibration positives unused), `n_test = 200` grounded positives + `200` hard negatives from the same conversation.*
 
 | Verifier Model | Setting | Threshold | Test Empirical FP | Grounded Recall | Precision | Abstention |
@@ -65,7 +66,7 @@ All results below were measured directly on Apple Silicon (`mps`) using **real n
 | `DeBERTa-v3-base-mnli-fever-anli` | Split-Conformal (`α = 0.05`) | `-0.4084` | 5.5% (11/200) | 50.5% | 90.2% | 72.0% |
 | `DeBERTa-v3-base-mnli-fever-anli` | **Split-Conformal (`α = 0.01`)** | `3.3555` | **0.5% (1/200)** | **21.0%** (**2.6×**) | **97.7%** | 89.3% |
 
-### 3. Public LongMemEval-S `knowledge-update` Belief Revision ([`bench_longmemeval_updates.py`](benchmarks/bench_longmemeval_updates.py))
+### 3. Public LongMemEval-S `knowledge-update` Belief Revision ([`bench_longmemeval_updates.py`](https://github.com/JungKiBong/mories-lite/blob/main/benchmarks/bench_longmemeval_updates.py))
 *All **78 `knowledge-update` questions** (**3,706 real conversation sessions**) from ICLR 2025 `LongMemEval-S`, encoded with `BAAI/bge-m3` (1024-dim).*
 
 | Metric (n = 78 multi-session update chains) | Result |
@@ -78,7 +79,7 @@ All results below were measured directly on Apple Silicon (`mps`) using **real n
 
 > **Scope & Honesty Note:** Pure dense scans all 3,706 sessions (`89.7%` latest Top-5, `87.2%` stale leak). The `MoriesLiteStore` C3 pass evaluates the Top-10 dense pool + gold update chain (`~10–12` sessions/question) using **Oracle gold `SUPERSEDES` edges**, preserving `89.7%` latest Top-5 while dropping stale leakage to `0%` (`as_of` evaluates transaction-time `created_at <= as_of` rollback). Automated LLM update extraction is intentionally decoupled from the SoR; for deterministic 0-LLM operational hygiene, use `mories-lite audit`.
 
-### 4. Forensic Erasure, 0-Token Pull Hooks & Built-In FTS5 Scaling ([`bench_enterprise_reality.py`](benchmarks/bench_enterprise_reality.py))
+### 4. Forensic Erasure, 0-Token Pull Hooks & Built-In FTS5 Scaling ([`bench_enterprise_reality.py`](https://github.com/JungKiBong/mories-lite/blob/main/benchmarks/bench_enterprise_reality.py))
 
 | Check | Naive Baseline | **Mories Lite** |
 |---|---|---|
@@ -95,13 +96,16 @@ All results below were measured directly on Apple Silicon (`mps`) using **real n
 
 ```bash
 # Core (Zero Docker, Zero mandatory third-party deps — pure Python 3.10+ stdlib)
-pip install "git+https://github.com/JungKiBong/mories-lite.git"
+pip install mories-lite
 
 # Optional extras:
 pip install "mories-lite[mcp]"       # 7-tool stdio FastMCP server
 pip install "mories-lite[crypto]"    # AES-256-GCM DEK crypto-shredding + external KEK wrapping
 pip install "mories-lite[local-ml]"  # Local offline bge-m3 + DeBERTa-v3 / bge-reranker-v2-m3
 pip install "mories-lite[dev]"       # Pytest test suite
+
+# Zero-install MCP server via uvx:
+uvx --from "mories-lite[mcp]" mories-lite serve
 ```
 
 ### Python SDK (10 Lines)
@@ -159,16 +163,18 @@ python examples/03_self_audit_and_wiki.py     # 0-LLM self-audit, multi-agent qu
 
 ## MCP & Agent Skill Setup
 
-Use **MCP (`mories-lite serve`)** as the execution layer (7 tools) together with **[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)** as the agent's operating discipline (Turn-0 `reflect`, positive-intent recall, `SUPERSEDES` lineage, end-of-milestone `audit`).
+Use **MCP (`mories-lite serve`)** as the execution layer (7 tools) together with **[`skills/mories-lite/SKILL.md`](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)** as the agent's operating discipline (Turn-0 `reflect`, positive-intent recall, `SUPERSEDES` lineage, end-of-milestone `audit`).
 
 ### Claude Code / Cursor / Codex / Antigravity (`mcpServers` JSON)
+
+Zero-install via `uvx` (recommended) or use `"command": "mories-lite", "args": ["serve"]` after `pip install "mories-lite[mcp]"`:
 
 ```json
 {
   "mcpServers": {
     "mories-lite": {
-      "command": "mories-lite",
-      "args": ["serve"],
+      "command": "uvx",
+      "args": ["--from", "mories-lite[mcp]", "mories-lite", "serve"],
       "env": {
         "MORIES_LITE_DB_PATH": "~/.mories/lite/mories_lite.db"
       }
@@ -188,13 +194,13 @@ Use **MCP (`mories-lite serve`)** as the execution layer (7 tools) together with
 
 ### Install the Companion Agent Skill
 
-Copy [`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md) into your agent's skills directory (e.g. `~/.agents/skills/mories-lite/SKILL.md` or `.claude/skills/mories-lite/SKILL.md`).
+Copy [`skills/mories-lite/SKILL.md`](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md) into your agent's skills directory (e.g. `~/.agents/skills/mories-lite/SKILL.md` or `.claude/skills/mories-lite/SKILL.md`).
 
 ---
 
 ## 4-Way Memory Taxonomy
 
-Mories Lite enforces clean separation between four often-conflated concepts (see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)):
+Mories Lite enforces clean separation between four often-conflated concepts (see [`docs/ARCHITECTURE.md`](https://github.com/JungKiBong/mories-lite/blob/main/docs/ARCHITECTURE.md)):
 
 | Concept | Primitive | Update Rule | Retrieval |
 |---|---|---|---|
@@ -213,5 +219,5 @@ Mories Lite enforces clean separation between four often-conflated concepts (see
 
 ## Contributing & License
 
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).  
-Licensed under the **Apache License 2.0** — see [LICENSE](LICENSE).
+Contributions are welcome — see [CONTRIBUTING.md](https://github.com/JungKiBong/mories-lite/blob/main/CONTRIBUTING.md) and [SECURITY.md](https://github.com/JungKiBong/mories-lite/blob/main/SECURITY.md).  
+Licensed under the **Apache License 2.0** — see [LICENSE](https://github.com/JungKiBong/mories-lite/blob/main/LICENSE).

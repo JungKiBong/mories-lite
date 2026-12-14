@@ -5,6 +5,7 @@
 **자가감사·검증 가능한 양시간(Bi-Temporal) AI 에이전트 메모리 원장 (System of Record)**  
 *내부는 SQLite WAL + FTS5 · 사람이 열어볼 땐 Markdown Wiki View · Zero Docker*
 
+[![PyPI](https://img.shields.io/pypi/v/mories-lite.svg)](https://pypi.org/project/mories-lite/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30초-빠른-시작)
@@ -92,13 +93,16 @@ Mem0, Zep/Graphiti, Letta, LLM-Wiki 같은 기존 에이전트 메모리 도구�
 
 ```bash
 # 코어 설치 (Zero Docker, 외부 필수 의존성 0개 — 순수 Python 3.10+ 표준 라이브러리)
-pip install "git+https://github.com/JungKiBong/mories-lite.git"
+pip install mories-lite
 
 # 선택 기능별 설치:
 pip install "mories-lite[mcp]"       # 7-툴 stdio FastMCP 서버
 pip install "mories-lite[crypto]"    # AES-256-GCM DEK Crypto-Shredding + 외부 KEK 래핑
 pip install "mories-lite[local-ml]"  # 로컬 오프라인 bge-m3 + DeBERTa-v3 / bge-reranker
 pip install "mories-lite[dev]"       # Pytest 테스트 스위트
+
+# uvx 무설치 MCP 즉시 실행:
+uvx --from "mories-lite[mcp]" mories-lite serve
 ```
 
 ### CLI 한눈에 보기
@@ -130,12 +134,14 @@ MORIES_API_KEY=... mories-lite migrate --in ./backup.json --to-full https://mori
 
 **MCP (`mories-lite serve`, 7개 툴)**로 실행 계층을 연결하고, **[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)**로 에이전트 운영 규칙(Turn-0 `reflect`, 정방향 검색, `SUPERSEDES` 계보, 종료 시 `audit`·`wiki_export`)을 함께 적용하는 것을 권장합니다.
 
+`uvx` 무설치 방식(권장) 또는 `pip install "mories-lite[mcp]"` 후 `"command": "mories-lite", "args": ["serve"]` 사용:
+
 ```json
 {
   "mcpServers": {
     "mories-lite": {
-      "command": "mories-lite",
-      "args": ["serve"],
+      "command": "uvx",
+      "args": ["--from", "mories-lite[mcp]", "mories-lite", "serve"],
       "env": {
         "MORIES_LITE_DB_PATH": "~/.mories/lite/mories_lite.db"
       }
