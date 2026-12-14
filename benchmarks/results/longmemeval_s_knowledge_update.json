@@ -1,0 +1,16 @@
+{
+  "benchmark": "longmemeval_s_knowledge_update",
+  "dataset": "longmemeval_s.json",
+  "model": "BAAI/bge-m3",
+  "questions_evaluated": 78,
+  "total_sessions_embedded": 3706,
+  "elapsed_seconds": 339.54,
+  "dense_recall_at_1_any_answer_session": 0.8462,
+  "dense_recall_at_5_any_answer_session": 0.9615,
+  "dense_recall_at_1_latest_session": 0.5513,
+  "dense_recall_at_5_latest_session": 0.8974,
+  "multi_session_update_chains_n": 78,
+  "append_only_dense_top5_stale_session_leak_rate": 0.8718,
+  "mories_c3_pruned_latest_clean_top5_rate": 0.8974,
+  "mories_as_of_pre_update_recovery_top5_rate": 0.859
+}

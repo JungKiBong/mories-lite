@@ -1,0 +1,90 @@
+{
+  "benchmark": "split_conformal_locomo10",
+  "dataset": "locomo10.json",
+  "results": [
+    {
+      "model": "BAAI/bge-reranker-v2-m3",
+      "scorer_type": "cross_encoder_reranker_logit",
+      "device": "mps",
+      "calibration_negatives_n": 200,
+      "test_positives_n": 200,
+      "test_negatives_n": 200,
+      "elapsed_seconds": 27.82,
+      "uncalibrated_score_gt_0": {
+        "threshold_score": 0.0,
+        "test_false_positive_rate": 0.18,
+        "test_false_positives": 36,
+        "test_negatives_total": 200,
+        "test_grounded_recall": 0.65,
+        "test_true_positives": 130,
+        "test_positives_total": 200,
+        "precision": 0.7831,
+        "overall_abstention_rate": 0.585
+      },
+      "conformal_alpha_0_05": {
+        "threshold_score": 3.7931,
+        "test_false_positive_rate": 0.02,
+        "test_false_positives": 4,
+        "test_negatives_total": 200,
+        "test_grounded_recall": 0.24,
+        "test_true_positives": 48,
+        "test_positives_total": 200,
+        "precision": 0.9231,
+        "overall_abstention_rate": 0.87
+      },
+      "conformal_alpha_0_01": {
+        "threshold_score": 5.0056,
+        "test_false_positive_rate": 0.005,
+        "test_false_positives": 1,
+        "test_negatives_total": 200,
+        "test_grounded_recall": 0.08,
+        "test_true_positives": 16,
+        "test_positives_total": 200,
+        "precision": 0.9412,
+        "overall_abstention_rate": 0.9575
+      }
+    },
+    {
+      "model": "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli",
+      "scorer_type": "nli_entailment_log_odds",
+      "device": "mps",
+      "calibration_negatives_n": 200,
+      "test_positives_n": 200,
+      "test_negatives_n": 200,
+      "elapsed_seconds": 62.85,
+      "uncalibrated_score_gt_0": {
+        "threshold_score": 0.0,
+        "test_false_positive_rate": 0.05,
+        "test_false_positives": 10,
+        "test_negatives_total": 200,
+        "test_grounded_recall": 0.48,
+        "test_true_positives": 96,
+        "test_positives_total": 200,
+        "precision": 0.9057,
+        "overall_abstention_rate": 0.735
+      },
+      "conformal_alpha_0_05": {
+        "threshold_score": -0.4084,
+        "test_false_positive_rate": 0.055,
+        "test_false_positives": 11,
+        "test_negatives_total": 200,
+        "test_grounded_recall": 0.505,
+        "test_true_positives": 101,
+        "test_positives_total": 200,
+        "precision": 0.9018,
+        "overall_abstention_rate": 0.72
+      },
+      "conformal_alpha_0_01": {
+        "threshold_score": 3.3555,
+        "test_false_positive_rate": 0.005,
+        "test_false_positives": 1,
+        "test_negatives_total": 200,
+        "test_grounded_recall": 0.21,
+        "test_true_positives": 42,
+        "test_positives_total": 200,
+        "precision": 0.9767,
+        "overall_abstention_rate": 0.8925
+      }
+    }
+  ]
+}

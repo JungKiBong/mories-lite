@@ -1,0 +1,22 @@
+{
+  "benchmark": "enterprise_production_reality",
+  "crypto_shredding_forensic": {
+    "naive_sqlite_wal_delete_plaintext_remnants": 1,
+    "naive_files_scanned": {
+      "naive_plain.db": 1
+    },
+    "mories_crypto_at_rest_plaintext_hits_before_shred": 0,
+    "mories_crypto_plaintext_hits_after_forget_subject": 0,
+    "mories_readable_items_after_forget_subject": 0
+  },
+  "zero_token_hooks_1000": {
+    "total_events_in_ring": 1000,
+    "single_poll_hit_behind_999_noise": true,
+    "sql_pushdown_poll_latency_ms": 1.0,
+    "idle_consumer_watermark_preserved": true,
+    "manual_ack_crash_recovery_preserved_cursor": true,
+    "manual_ack_committed_no_duplicate": true,
+    "sqlite_column_tamper_detected_fail_closed": true,
+    "idle_llm_tokens": 0
+  }
+}

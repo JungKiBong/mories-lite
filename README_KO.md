@@ -1,0 +1,156 @@
+<div align="center">
+
+# Mories Lite
+
+**자가감사·검증 가능한 양시간(Bi-Temporal) AI 에이전트 메모리 원장 (System of Record)**  
+*내부는 SQLite WAL + FTS5 · 사람이 열어볼 땐 Markdown Wiki View · Zero Docker*
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30초-빠른-시작)
+[![Tests](https://img.shields.io/badge/Tests-16_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
+[![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp-및-에이전트-스킬-연동)
+
+**[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[아키텍처 문서](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 블로그 상세편](docs/BLOG_DRAFT_KO.md)**
+
+</div>
+
+---
+
+<p align="center">
+  <img src="assets/demo.gif" alt="Mories Lite 실행 데모" width="960" />
+</p>
+
+## 왜 Mories Lite인가?
+
+Mem0, Zep/Graphiti, Letta, LLM-Wiki 같은 기존 에이전트 메모리 도구는 영구 저장·검색·시간 그래프·Markdown 정리를 대중화했습니다. 하지만 실제 장기 업무와 엔터프라이즈 환경에서는 여전히 **5가지 프로덕션 장애**가 조용히 터집니다.
+
+| 실전 장애 유형 | 일반 Append-Only RAG / 순수 Markdown Wiki | **Mories Lite (Apache-2.0)** |
+|---|---|---|
+| **1. 부정어 검색 붕괴 (Anti-Pink-Elephant)** | `blocked_paths`·*"8080 포트 제외"*를 Dense 쿼리에 넣으면 금지 문서가 1등으로 올라옴 (**Recall@1 `-70.8 ~ -95.8 pp` 붕괴**) | `working_state` 아웃오브밴드 분리 + Fail-Closed **Positive-Intent Guard** (`bge-m3` **`100.0%` R@1 / 유출 `0.0%`**) |
+| **2. 업데이트 체인 구버전 유출** | `LongMemEval-S` `knowledge-update` Top-5의 **`87.2%`**에서 폐기된 구버전 세션이 섞여 나옴 | 양시간 `SUPERSEDES` + **C3 `prune_and_hydrate`** (**`89.7%`** 최신 Top-5, 구버전 유출 **`0%`**, `as_of` 복원 **`85.9%`**) |
+| **3. 미보정 환각 단언** | 검색 Top-K를 통계적 오탐 상한 없이 주입 (`LoCoMo-10` 미보정 **FP `18.0%`**) | 유한 표본 **Split-Conformal NLI 게이트 (`certify`)** (`α=0.01` 실측 **FP `0.5%`**, `DeBERTa-v3` **Precision `97.7%`**) |
+| **4. 스펙 드리프트 & 멀티에이전트 덮어쓰기** | 에이전트 간 상충 스펙이 방치되고, Markdown 위키가 감사 없이 노후화됨 | **0-LLM 결정론적 자가감사(`mories-lite audit`)** (`100%` Precision, 옵션 `--nli`) + `collab_conflict`(`auto_mutated=False`) + **Markdown Wiki View** |
+| **5. 삭제 잔존 & 폴링 토큰 낭비** | SQLite `DELETE` 후에도 `.db` 원시 바이트에 평문 잔존; 크론 폴링은 대기 LLM 토큰 낭비·크래시 시 유실 | 항목별 **AES-256-GCM DEK Crypto-Shredding** (**디스크 평문 `0 bytes`** + 외부 KEK `MORIES_LITE_KEK_B64`) + **0-토큰 HMAC Pull 훅** (**`1.0 ms`**, `manual-ack`) |
+
+---
+
+## 실제 공개 벤치마크 실측 결과 (공개 데이터셋 + 실제 신경망 모델)
+
+<p align="center">
+  <img src="assets/benchmarks.png" alt="Mories Lite 공개 벤치마크 요약" width="960" />
+</p>
+
+모든 수치는 Apple Silicon(`mps`) 로컬 환경에서 **실제 신경망 모델**과 **공개 벤치마크(`LoCoMo-10` ACL 2024, `LongMemEval-S` ICLR 2025)**로 직접 측정했으며, 원본 JSON은 [`benchmarks/results/`](benchmarks/results/)에 그대로 공개되어 있습니다.
+
+### 1. 실제 Dense 임베딩 Anti-Pink-Elephant 붕괴 ([`bench_anti_pink_elephant_dense.py`](benchmarks/bench_anti_pink_elephant_dense.py))
+*영/한 운영 제약 시나리오 24건 + 실제 LoCoMo-10 대화 방해문서 80건 (`corpus_size = 128`).*
+
+| 임베딩 모델 | 차원 | 부정어 쿼리 R@1 (유출률) | 정방향 쿼리 R@1 | 붕괴 폭 | Mories Lite 동일 128문서 R@1 (필터 없음) | Mories Lite `working_state` 분리 R@1 (유출률) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`BAAI/bge-m3`** | 1024 | 0.0% (**100.0%**) | 95.8% | **-95.8 pp** | **100.0%** (**0.0%**) | **100.0%** (**0.0%**) |
+| **`all-MiniLM-L6-v2`** | 384 | 4.2% (**95.8%**) | 75.0% (EN 85.0%) | **-70.8 pp** | 75.0% (16.7%) | **95.8%** (**0.0%**) |
+
+> **정직한 측정 범위 주석:** 에이전트가 `blocked_paths`/부정 절을 Dense 쿼리에 결합했을 때의 최악 붕괴 케이스를 실측합니다. `memory_kind` 필터 없는 동일 128문서에서도 소형 영문 모델 `MiniLM`은 정방향 쿼리 시 `16.7%` 유출이 남으며, `blocked_paths`를 `working_state`로 분리하면 유출 `0.0%` · R@1 `95.8%`로 해소됩니다.
+
+### 2. 공개 `LoCoMo-10` Split-Conformal NLI 인증 ([`bench_conformal_locomo.py`](benchmarks/bench_conformal_locomo.py))
+*800쌍 풀 중 **실제 600쌍 채점** (교정 음성 200쌍 + 홀드아웃 테스트 양성 200쌍·하드 네거티브 200쌍, 제로 리키지).*
+
+| 검증 모델 | 설정 | 임계값 | 테스트 Empirical FP | Grounded Recall | Precision | 기권율 |
+|---|---|---:|---:|---:|---:|---:|
+| `BAAI/bge-reranker-v2-m3` | 미보정 (`score > 0`) | `0.0000` | 18.0% (36/200) | 65.0% | 78.3% | 58.5% |
+| `BAAI/bge-reranker-v2-m3` | **Split-Conformal (`α = 0.01`)** | `5.0056` | **0.5% (1/200)** | 8.0% | 94.1% | 95.8% |
+| `DeBERTa-v3-base-mnli-fever-anli` | 미보정 (`log-odds > 0`) | `0.0000` | 5.0% (10/200) | 48.0% | 90.6% | 73.5% |
+| `DeBERTa-v3-base-mnli-fever-anli` | **Split-Conformal (`α = 0.01`)** | `3.3555` | **0.5% (1/200)** | **21.0%** (**2.6×**) | **97.7%** | 89.3% |
+
+### 3. 공개 `LongMemEval-S` `knowledge-update` Belief Revision ([`bench_longmemeval_updates.py`](benchmarks/bench_longmemeval_updates.py))
+*ICLR 2025 `LongMemEval-S` 전체 **78문항 (3,706개 실제 대화 세션)**, `BAAI/bge-m3` (1024d).*
+
+| 지표 (n = 78 멀티세션 업데이트 체인) | 결과 |
+|---|---:|
+| 순수 Dense `bge-m3` Recall@5 (전체 정답 / 최신 세션) | 96.2% / 89.7% |
+| 순수 Dense `bge-m3` Recall@1 (**최신 업데이트 세션**) | **55.1%** |
+| **Append-Only Dense Top-5 구버전 세션 유출률** | **87.2%** (68/78) |
+| **Mories Lite C3 프루닝 최신 Clean Top-5** (`SUPERSEDES`, 유출 `0%`) | **89.7%** (70/78) |
+| **Mories Lite `as_of` 업데이트 이전 트랜잭션 시점 복원 (Top-5)** | **85.9%** (67/78) |
+
+> **정직한 측정 범위 주석:** 순수 Dense는 전체 3,706세션을 대상으로 측정했고, `MoriesLiteStore` C3 프루닝은 문항당 Top-10 Dense 풀 + 정답 체인(`~10~12`세션)에 **Oracle `SUPERSEDES` 계보**를 적용한 저장소·프루닝 게이트 상한 검증입니다(`as_of`는 트랜잭션 시각 `created_at <= as_of` 기준). LLM 기반 업데이트 추출은 SoR과 분리해 두었으며, 운영 스펙 모순은 `mories-lite audit`으로 0-LLM 탐지합니다.
+
+### 4. 포렌식 삭제 · 0-토큰 Pull 훅 · SQLite 내장 FTS5 확장성
+
+| 항목 | 일반 베이스라인 | **Mories Lite** |
+|---|---|---|
+| 삭제 후 `.db` / `-wal` / `-shm` 원시 디스크 평문 잔존 | `naive_plain.db`에 **1건 잔존** | `forget_subject(..., confirmed=True)` 전후 **`0 bytes`** |
+| 1,000건 링: 노이즈 999건 뒤 타깃 1건 SQL pushdown | 전수 페이지 스캔 / 워터마크 유실 | **`1.0 ms`** 단일 조회 · 대기 LLM 토큰 **`0`** · 변조 Fail-Closed |
+| SQLite 내장 **FTS5** 검색 지연 (평문 모드, R@1 `100%`) | 선형 스캔 (`5k`에서 `25.7 ms`) | `100`건 **`1.8 ms`** · `1k` **`3.5 ms`** · `5k` **`10.5 ms`** (**2.45×**) · `20k` **`38.4 ms`** |
+
+---
+
+## 30초 빠른 시작
+
+### 설치
+
+```bash
+# 코어 설치 (Zero Docker, 외부 필수 의존성 0개 — 순수 Python 3.10+ 표준 라이브러리)
+pip install "git+https://github.com/JungKiBong/mories-lite.git"
+
+# 선택 기능별 설치:
+pip install "mories-lite[mcp]"       # 7-툴 stdio FastMCP 서버
+pip install "mories-lite[crypto]"    # AES-256-GCM DEK Crypto-Shredding + 외부 KEK 래핑
+pip install "mories-lite[local-ml]"  # 로컬 오프라인 bge-m3 + DeBERTa-v3 / bge-reranker
+pip install "mories-lite[dev]"       # Pytest 테스트 스위트
+```
+
+### CLI 한눈에 보기
+
+```bash
+# 1) 초기화 · 상태 · 자가감사 (기본 0-LLM, 옵션 --nli)
+mories-lite init
+mories-lite status
+mories-lite audit --auto-link
+mories-lite audit --nli                       # 오프라인 로컬 DeBERTa-v3 의미 모순 감사
+
+# 2) SQLite WAL → Obsidian / GitHub용 Markdown Wiki View 렌더링
+mories-lite wiki-export --out ./memory-wiki --include-superseded
+
+# 3) 1-커맨드 Split-Conformal 도메인 교정
+mories-lite calibrate --negatives ./domain_negatives.jsonl \
+  --out ~/.mories/lite/calibration.json \
+  --model MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli
+
+# 4) SHA-256 백업 · 멱등 복원 · Mories Full 원클릭 마이그레이션
+mories-lite export --out ./backup.json
+mories-lite import --in ./backup.json --dry-run
+MORIES_API_KEY=... mories-lite migrate --in ./backup.json --to-full https://mories.internal --dry-run
+```
+
+---
+
+## MCP 및 에이전트 스킬 연동
+
+**MCP (`mories-lite serve`, 7개 툴)**로 실행 계층을 연결하고, **[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)**로 에이전트 운영 규칙(Turn-0 `reflect`, 정방향 검색, `SUPERSEDES` 계보, 종료 시 `audit`·`wiki_export`)을 함께 적용하는 것을 권장합니다.
+
+```json
+{
+  "mcpServers": {
+    "mories-lite": {
+      "command": "mories-lite",
+      "args": ["serve"],
+      "env": {
+        "MORIES_LITE_DB_PATH": "~/.mories/lite/mories_lite.db"
+      }
+    }
+  }
+}
+```
+
+- **제공 7-툴**: `mories_lite_status`, `mories_lite_index` (`index`/`reflect`/`upsert_synthesis`/`audit`/`wiki_export`/세션/핸드오프), `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
+- **스킬 적용**: [`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)를 사용 중인 에이전트 스킬 폴더(예: `~/.agents/skills/mories-lite/SKILL.md` 또는 `.claude/skills/mories-lite/SKILL.md`)에 복사하세요.
+
+---
+
+## 정직한 범위 및 라이선스
+
+- **단일 노드 SQLite WAL**: 내장 FTS5로 평문 2만 건까지 밀리초대(`38.4 ms`, R@1 `100%`) 검색을 지원합니다. 수십만 건 분산 ANN(pgvector/Qdrant/RaBitQ), Neo4j 온톨로지, 외부 Vault KMS, Ed25519 PoP/RBAC 멀티테넌시가 필요해지면 `mories-lite export` → `mories-lite migrate --to-full <url>`로 무손실 승급할 수 있습니다.
+- **암호화 모델**: `crypto_enabled=True`는 삭제 후 복구 차단(DEK Crypto-Shredding, `0 bytes`)을 보장하며, 활성 `.db` 파일 탈취까지 방어하려면 32바이트 외부 KEK(`MORIES_LITE_KEK_B64` / `kek_bytes=`)를 전달해 DEK를 AES-256-GCM 래핑하세요.
+- **라이선스**: **Apache License 2.0** — [LICENSE](LICENSE) 참조.
