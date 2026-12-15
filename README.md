@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/JungKiBong/mories-lite/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://github.com/JungKiBong/mories-lite/blob/main/pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30-second-quickstart)
-[![Tests](https://img.shields.io/badge/Tests-22_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-23_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp--agent-skill-setup)
 
 **[English](https://github.com/JungKiBong/mories-lite/blob/main/README.md)** · **[한국어 (Korean)](https://github.com/JungKiBong/mories-lite/blob/main/README_KO.md)** · **[Architecture](https://github.com/JungKiBong/mories-lite/blob/main/docs/ARCHITECTURE.md)** · **[Agent Skill](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)** · **[Technical Deep-Dive (KO)](https://github.com/JungKiBong/mories-lite/blob/main/docs/BLOG_DRAFT_KO.md)**

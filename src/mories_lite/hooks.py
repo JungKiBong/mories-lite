@@ -716,10 +716,12 @@ class EventHookStore:
                     )
             finally:
                 conn.close()
-            try:
-                os.chmod(self.db_path, 0o600)
-            except OSError as exc:
-                logger.warning("event_hooks_chmod_failed path=%s err=%s", self.db_path.name, type(exc).__name__)
+            for sidecar in (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-shm")):
+                if sidecar.exists() and not sidecar.is_symlink():
+                    try:
+                        os.chmod(sidecar, 0o600)
+                    except OSError as exc:
+                        logger.warning("event_hooks_chmod_failed path=%s err=%s", sidecar.name, type(exc).__name__)
             _INITIALIZED_DB_PATHS.add(self._path_key)
 
     @staticmethod

@@ -236,7 +236,7 @@ def render_pre_compact(
         conflicts = int(audit.get("conflicts_found", 0))
     reminder_lines = [
         f"[Mories Lite PreCompact Checkpoint — project={sanitize_untrusted_text(project_label)}]",
-        f"- Active items: {sum(int(v) for v in (st.get('item_counts') or {}).values())} | "
+        f"- Active items: {int((st.get('item_counts') or {}).get('active', 0))} | "
         f"working_state topics: {int(st.get('working_state_topics', 0))} | "
         f"structural conflicts: {conflicts}",
         "- Action before compaction: call `mories_lite_index(action='upsert_synthesis', topic=..., "

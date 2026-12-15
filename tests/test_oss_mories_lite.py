@@ -1243,3 +1243,74 @@ def test_v060_mcp_server_7_tools_and_no_auto_create_project(
         assert exp_res["ok"] is False and exp_res["error"] == "validation_error"
     finally:
         mcp_server.reset_engine_for_tests()
+
+
+def test_v061_minor_hardening_and_mcp_instructions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify v0.6.1 minor fixes: pinned session/handoff spoofing, eager pair_order validation, and MCP instructions."""
+    import json
+    from mories_lite import load_calibration_file
+
+    # 1) Eager pair_order enum validation on load_calibration_file
+    bad_cal = tmp_path / "bad_cal.json"
+    bad_cal.write_text(
+        json.dumps({
+            "schema_version": "mories.lite.calibration.v1",
+            "model_name": "custom/model",
+            "pair_order": "invalid_order",
+            "thresholds": {"0.01": 1.0},
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported pair_order"):
+        load_calibration_file(bad_cal)
+
+    # 2) FastMCP instructions mention v0.6 project isolation, promote_to_personal, and prime/pre-compact
+    pytest.importorskip("fastmcp")
+    import asyncio
+    from mories_lite import init_project, mcp_server
+
+    instr = str(getattr(mcp_server.mcp, "instructions", "") or "")
+    assert "project" in instr and "promote_to_personal" in instr and "mories-lite prime" in instr
+
+    # 3) Server-pinned MORIES_LITE_AGENT_ID also blocks secondary actor spoofing on sessions/handoffs
+    home = tmp_path / "mcp_v061_home"
+    monkeypatch.setenv("MORIES_LITE_HOME", str(home))
+    monkeypatch.delenv("MORIES_LITE_DB_PATH", raising=False)
+    monkeypatch.delenv("MORIES_LITE_PROJECT", raising=False)
+    monkeypatch.setenv("MORIES_LITE_AGENT_ID", "bob")
+    mcp_server.reset_engine_for_tests()
+    try:
+        init_project("beta", home=home)
+        s_spoof = asyncio.run(
+            mcp_server.mories_lite_index(
+                action="upsert_session",
+                project="beta",
+                session_id="sess-1",
+                conversation_id="conv-1",
+                agent_id="alice",
+            )
+        )
+        assert s_spoof["ok"] is False and s_spoof["error"] == "validation_error"
+        h_spoof = asyncio.run(
+            mcp_server.mories_lite_index(
+                action="post_handoff",
+                project="beta",
+                from_agent="alice",
+                to_agent="charlie",
+                topic="t",
+                summary_markdown="hi",
+            )
+        )
+        assert h_spoof["ok"] is False and h_spoof["error"] == "validation_error"
+        p_spoof = asyncio.run(
+            mcp_server.mories_lite_index(
+                action="poll_handoffs",
+                project="beta",
+                to_agent="alice",
+            )
+        )
+        assert p_spoof["ok"] is False and p_spoof["error"] == "validation_error"
+    finally:
+        mcp_server.reset_engine_for_tests()

@@ -74,10 +74,16 @@ def _resolve_crypto_flag(db_path: Path, explicit_crypto: bool) -> bool:
 def _load_calibration_negatives_jsonl(
     path: Path, *, premise_hypothesis_order: bool
 ) -> List[Tuple[str, str]]:
-    if not path.is_file() or path.is_symlink():
-        raise ValueError(f"Invalid negatives JSONL file: {path}")
+    from .conformal import _validate_calibration_path
+
+    target = _validate_calibration_path(path)
+    if not target.is_file():
+        raise ValueError(f"Invalid negatives JSONL file: {target}")
+    max_bytes = 20 * 1024 * 1024
+    if target.stat().st_size > max_bytes:
+        raise ValueError(f"Negatives JSONL file exceeds {max_bytes} bytes: {target}")
     pairs: List[Tuple[str, str]] = []
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, raw in enumerate(target.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line:
             continue

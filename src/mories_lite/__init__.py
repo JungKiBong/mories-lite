@@ -60,7 +60,7 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 __all__ = [
     "BUNDLE_SCHEMA_VERSION",

@@ -14,7 +14,7 @@ from fastmcp import FastMCP
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
@@ -129,7 +129,8 @@ def get_engine(project: Optional[str] = None):
             old_key, old_eng = _ENGINE_POOL.popitem(last=False)
             _ENGINE_META.pop(old_key, None)
             try:
-                old_eng.close()
+                with old_eng._lock:
+                    old_eng.close()
             except Exception:
                 pass
         return eng
@@ -161,11 +162,16 @@ mcp = FastMCP(
     version=__version__,
     instructions=(
         "Zero-Docker local multi-agent Mories Personal Lite (7 tools). "
-        "Manage sessions/conversations/handoffs via mories_lite_index "
-        "(index|reflect|upsert_synthesis|project_state_dag|sessions|upsert_session|close_session|post_handoff|poll_handoffs). "
-        "Write memories in 1 step via mories_lite_remember (with agent_id/session_id/conversation_id/visibility; "
-        "inspect possible_supersedes_candidates hints to link SUPERSEDES or CONTRADICTS). "
-        "Recall via mories_lite_search with positive-intent queries and optional c3_mode='prune'|'prune_and_hydrate'."
+        "Scope memories cleanly per repository via optional `project` (isolated ~/.mories/lite/projects/<slug>.db "
+        "alongside global personal.db; initialize new projects via `mories-lite project init <slug> --bind-cwd`). "
+        "Manage Turn-0 pointers, working_state, sessions, handoffs, 0-LLM audit, and Obsidian wiki export via "
+        "mories_lite_index (index|reflect|upsert_synthesis|project_state_dag|sessions|upsert_session|close_session|"
+        "post_handoff|poll_handoffs|audit|wiki_export). "
+        "Write memories in 1 step via mories_lite_remember (inspect possible_supersedes_candidates hints to link "
+        "SUPERSEDES or CONTRADICTS; keep working_state out-of-band). "
+        "Recall via mories_lite_search with positive-intent queries and c3_mode='prune'|'prune_and_hydrate'. "
+        "Promote reusable project decisions to global personal.db via mories_lite_item(action='promote_to_personal'). "
+        "Use `mories-lite prime` (SessionStart) and `mories-lite pre-compact` (PreCompact) hooks for automatic 0-LLM priming."
     ),
 )
 
@@ -248,6 +254,16 @@ async def mories_lite_index(
                     allow_plaintext_export=eff_allow_plain,
                 )
             )
+        eff_agent = agent_id
+        eff_from = from_agent
+        eff_to = to_agent
+        if os.environ.get("MORIES_LITE_AGENT_ID", "").strip():
+            if act_low in ("upsert_session", "close_session"):
+                eff_agent = _resolve_mcp_agent(agent_id, field_name="agent_id")
+            elif act_low == "post_handoff":
+                eff_from = _resolve_mcp_agent(from_agent, field_name="from_agent")
+            elif act_low == "poll_handoffs":
+                eff_to = _resolve_mcp_agent(to_agent, field_name="to_agent")
         return await asyncio.to_thread(
             lambda: get_engine(project=project).memory_index(
                 action=action,
@@ -258,12 +274,12 @@ async def mories_lite_index(
                 working_state=working_state,
                 evidence_ids=evidence_ids,
                 memory_kind=memory_kind,
-                agent_id=agent_id,
+                agent_id=eff_agent,
                 session_id=session_id,
                 conversation_id=conversation_id,
                 viewer_agent_id=eff_viewer,
-                from_agent=from_agent,
-                to_agent=to_agent,
+                from_agent=eff_from,
+                to_agent=eff_to,
                 title=title,
                 status=status,
                 after_seq=after_seq,

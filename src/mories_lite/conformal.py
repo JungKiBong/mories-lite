@@ -140,11 +140,17 @@ def load_calibration_file(path: str | Path) -> Dict[str, Any]:
         if not (0.0 < kf <= 0.5) or not math.isfinite(vf):
             raise ValueError(f"Invalid threshold entry in {target}: {k!r}={v!r}")
         parsed[kf] = vf
+    pair_order_val = str(raw.get("pair_order") or "auto").strip().lower()
+    if pair_order_val not in ("auto", "premise_hypothesis", "query_passage"):
+        raise ValueError(
+            f"Unsupported pair_order {pair_order_val!r} in {target}; "
+            "expected 'auto', 'premise_hypothesis', or 'query_passage'"
+        )
     return {
         "schema_version": CALIBRATION_SCHEMA_VERSION,
         "calibrated_at": str(raw.get("calibrated_at") or ""),
         "model_name": str(raw.get("model_name") or DEFAULT_CONFORMAL_MODEL),
-        "pair_order": str(raw.get("pair_order") or "auto"),
+        "pair_order": pair_order_val,
         "n_cal_negatives": raw.get("n_cal_negatives"),
         "thresholds": parsed,
     }
