@@ -625,7 +625,7 @@ def _fetch_https_bytes_pinned(
                 req_path,
                 headers={
                     "Host": parsed.netloc,
-                    "User-Agent": "mories-lite-pack/0.9.1",
+                    "User-Agent": "mories-lite-pack/0.9.2",
                     "Accept": "application/octet-stream, application/json;q=0.9",
                     "Accept-Encoding": "identity",
                     "Connection": "close",
@@ -854,7 +854,7 @@ def _extract_sanitized_pack_snapshot(
                 "content": content[:MAX_CONTENT_CHARS],
                 "valid_time": it.get("valid_time"),
                 "created_at": it.get("created_at"),
-                "subject_id": it.get("subject_id"),
+                "subject_id": None,
                 "agent_id": f"pack:{pack_name}",
                 "visibility": "shared_local",
                 "state": "active",

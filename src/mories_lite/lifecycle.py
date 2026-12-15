@@ -79,7 +79,11 @@ def _collect_section_lines(
         ).fetchall()
         for r in ws_rows:
             tkey = str(r["topic_key"])
-            topic = sanitize_untrusted_text(str(r["topic"])).replace("\n", " ")[:100]
+            try:
+                raw_topic = engine._decrypt_working_state_topic_locked(conn, namespace, r)
+            except Exception:
+                continue
+            topic = sanitize_untrusted_text(str(raw_topic)).replace("\n", " ")[:100]
             raw_ws = str(r["working_state_json"] or "")
             if engine.crypto_enabled and raw_ws.startswith("ENC_V1:"):
                 try:
@@ -231,14 +235,16 @@ def render_pre_compact(
     """Deterministic PreCompact reminder & 0-LLM audit check (never auto-dumps raw chat logs)."""
     st = engine.status()
     conflicts = 0
-    if not engine.crypto_enabled:
+    audit_skipped_encrypted = bool(engine.crypto_enabled)
+    if not audit_skipped_encrypted:
         audit = audit_store_conflicts(engine, namespace=namespace, viewer_agent_id=viewer_agent_id)
         conflicts = int(audit.get("conflicts_found", 0))
+    conflict_label = "skipped (encrypted)" if audit_skipped_encrypted else str(conflicts)
     reminder_lines = [
         f"[Mories Lite PreCompact Checkpoint — project={sanitize_untrusted_text(project_label)}]",
         f"- Active items: {int((st.get('item_counts') or {}).get('active', 0))} | "
         f"working_state topics: {int(st.get('working_state_topics', 0))} | "
-        f"structural conflicts: {conflicts}",
+        f"structural conflicts: {conflict_label}",
         "- Action before compaction: call `mories_lite_index(action='upsert_synthesis', topic=..., "
         "summary_markdown=..., working_state={current_state, discovered_rules, blocked_paths, next_actions})` "
         "and record any changed spec with `mories_lite_remember(..., supersedes_item_id=...)`.",
@@ -252,6 +258,7 @@ def render_pre_compact(
         "project": project_label,
         "namespace": namespace,
         "conflicts_found": conflicts,
+        "audit_skipped_encrypted": audit_skipped_encrypted,
         "working_state_topics": int(st.get("working_state_topics", 0)),
         "reminder_text": "\n".join(reminder_lines),
     }
@@ -354,7 +361,7 @@ def compact_store(
         if engine._fts5_enabled and not engine.crypto_enabled:
             conn.execute("INSERT INTO lite_items_fts(lite_items_fts) VALUES('optimize')")
             fts5_optimized = True
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        wal_ok = engine._checkpoint_truncate_wal_locked(conn)
         conn.execute("VACUUM")
         conn.execute("PRAGMA optimize")
         engine._chmod_db_family_0600()
@@ -369,6 +376,6 @@ def compact_store(
         "acked_inbox_pruned": acked_pruned,
         "closed_sessions_pruned": sessions_pruned,
         "fts5_optimized": fts5_optimized,
-        "wal_truncated": True,
+        "wal_truncated": wal_ok,
         "vacuumed": True,
     }

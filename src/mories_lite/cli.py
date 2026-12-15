@@ -723,7 +723,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             os.environ["MORIES_LITE_DB_PATH"] = str(db_path)
         elif eff_project:
             os.environ["MORIES_LITE_PROJECT"] = eff_project
-        if crypto_enabled:
+        if args.crypto:
             os.environ["MORIES_LITE_CRYPTO"] = "1"
         try:
             from . import mcp_server

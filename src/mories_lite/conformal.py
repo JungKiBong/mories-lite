@@ -276,6 +276,14 @@ class SplitConformalVerifier:
 
     def load_calibration(self, path: str | Path) -> Dict[float, float]:
         data = load_calibration_file(path)
+        cal_model = str(data.get("model_name") or "").strip()
+        if cal_model and self.model_name and cal_model != self.model_name:
+            raise ValueError(
+                f"Calibration model mismatch: file calibrated for {cal_model!r}, verifier uses {self.model_name!r}"
+            )
+        cal_order = str(data.get("pair_order") or "").strip()
+        if cal_order in ("auto", "premise_hypothesis", "query_passage"):
+            self.pair_order = cal_order
         self._thresholds = dict(data["thresholds"])
         return dict(self._thresholds)
 
@@ -290,9 +298,10 @@ class SplitConformalVerifier:
             import torch  # type: ignore[import-not-found]
             from transformers import AutoModelForSequenceClassification, AutoTokenizer  # type: ignore[import-not-found]
 
+            allow_pickle = os.environ.get("MORIES_LITE_ALLOW_PICKLE_WEIGHTS", "0").strip().lower() in ("1", "true", "yes")
             tok = AutoTokenizer.from_pretrained(self.model_path, local_files_only=self.local_files_only)
             mdl = AutoModelForSequenceClassification.from_pretrained(
-                self.model_path, local_files_only=self.local_files_only
+                self.model_path, local_files_only=self.local_files_only, use_safetensors=(not allow_pickle)
             )
             mdl.eval()
             mdl.to(self.device)
@@ -368,6 +377,8 @@ class SplitConformalVerifier:
         alpha: float = 0.01,
         strict_atomic_split: bool = True,
     ) -> Dict[str, Any]:
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)) or not (0.0 < float(alpha) <= 0.5):
+            raise ValueError(f"alpha must be finite and in (0.0, 0.5], got {alpha!r}")
         q_hat = self._resolve_threshold(alpha)
         if q_hat is None:
             return {

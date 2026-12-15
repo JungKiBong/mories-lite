@@ -548,7 +548,7 @@ def import_bundle_into_lite(
             namespace=target_ns,
             memory_kind=kind,
             valid_time=_safe_valid_time(it.get("valid_time")),
-            subject_id=_safe_subject_id(it.get("subject_id")),
+            subject_id=None if pack_norm else _safe_subject_id(it.get("subject_id")),
             agent_id=(f"pack:{pack_norm}" if pack_norm else str(it.get("agent_id") or "default")),
             session_id=None if pack_norm else it.get("session_id"),
             conversation_id=None if pack_norm else it.get("conversation_id"),
@@ -871,7 +871,7 @@ def merge_lite_db(
             namespace=tgt_ns,
             memory_kind=kind,
             valid_time=_safe_valid_time(it["valid_time"]),
-            subject_id=_safe_subject_id(it["subject_id"]),
+            subject_id=None,
             agent_id=f"pack:{pack_norm}",
             visibility="shared_local",
             metadata=meta,
@@ -1034,18 +1034,19 @@ def migrate_bundle_to_full(
                 "metadata": meta,
             },
         )
-        full_id = str(ing_res.get("item_id") or (ing_res.get("item") or {}).get("item_id") or "")
-        if not full_id:
-            raise RuntimeError(f"Full server ingest did not return item_id for lite item {orig_id}")
+        full_id = str(ing_res.get("item_id") or (ing_res.get("item") or {}).get("item_id") or "").strip()
+        if not full_id or not _ID_RE.match(full_id):
+            raise RuntimeError(f"Full server ingest returned invalid item_id for lite item {orig_id}")
         id_map[orig_id] = full_id
         ingested_ids.append((orig_id, full_id))
 
     if ingested_ids:
         _call("POST", "/api/v1/memory/basic/sync", {"project": project})
         for orig_id, full_id in ingested_ids:
+            safe_full_id = urllib.parse.quote(full_id, safe="")
             _call(
                 "POST",
-                f"/api/v1/memory/basic/items/{full_id}/promote",
+                f"/api/v1/memory/basic/items/{safe_full_id}/promote",
                 {
                     "project": project,
                     "expected_revision": 1,

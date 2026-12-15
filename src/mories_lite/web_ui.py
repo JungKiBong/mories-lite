@@ -23,7 +23,7 @@ import urllib.parse
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .dream_audit import audit_store_conflicts
-from .projects import list_projects, resolve_db_path, validate_project_slug
+from .projects import list_projects, resolve_db_path, resolve_lite_home, validate_project_slug
 from .store import (
     ALLOWED_DOC_TYPES,
     ALLOWED_MEMORY_KINDS,
@@ -130,12 +130,13 @@ def _overview_payload(
         topics: List[Dict[str, Any]] = []
         for r in ws_rows:
             try:
+                dec_topic = store._decrypt_working_state_topic_locked(conn, ns, r)
                 summary_txt, ws_obj = store._decrypt_working_state_row_locked(conn, ns, r)
             except PersonalLiteKeyDestroyedError:
                 continue
             topics.append(
                 {
-                    "topic": str(r["topic"]),
+                    "topic": str(dec_topic),
                     "summary_markdown": str(summary_txt or "")[:300],
                     "working_state": ws_obj if isinstance(ws_obj, Mapping) else None,
                     "updated_at": str(r["updated_at"] or ""),
@@ -1354,6 +1355,10 @@ class MoriesLiteUIServer(ThreadingHTTPServer):
         pers_path, _, _ = resolve_db_path(project="personal", home=self._ui_home)
         if pers_path.is_file() and not pers_path.is_symlink():
             out.append({"slug": "personal", "db_path": str(pers_path), "is_default": default_slug == "personal"})
+        else:
+            legacy_pers = resolve_lite_home(self._ui_home) / "mories_lite.db"
+            if legacy_pers.is_file() and not legacy_pers.is_symlink():
+                out.append({"slug": "personal", "db_path": str(legacy_pers), "is_default": default_slug == "personal"})
         proj_info = list_projects(home=self._ui_home)
         proj_list = proj_info.get("projects") if isinstance(proj_info, Mapping) else proj_info
         for p in (proj_list or ()):

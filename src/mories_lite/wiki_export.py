@@ -131,6 +131,8 @@ def export_markdown_wiki(
         raise ValueError(f"out_dir exists and is not a directory: {raw_root}")
 
     root = raw_root
+    managed_marker = root / ".mories-wiki-managed"
+    was_managed = managed_marker.is_file() and not managed_marker.is_symlink()
     root.mkdir(parents=True, exist_ok=True)
     topics_dir = root / "topics"
     _assert_no_symlink_components(topics_dir, label="topics_dir")
@@ -314,14 +316,16 @@ def export_markdown_wiki(
             _atomic_write_md(root / rel_path, "\n".join(t_lines))
             files_written.append(rel_path)
 
-    # Remove orphaned topic pages from prior exports (never follow symlinks)
-    expected_topic_names = {Path(rp).name for _, rp in topic_links}
-    for existing in topics_dir.iterdir():
-        if existing.suffix == ".md" and not existing.is_symlink() and existing.name not in expected_topic_names:
-            try:
-                existing.unlink()
-            except OSError:
-                pass
+    # Remove orphaned topic pages ONLY in directories previously initialized by Mories Wiki export
+    if was_managed:
+        expected_topic_names = {Path(rp).name for _, rp in topic_links}
+        for existing in topics_dir.iterdir():
+            if existing.suffix == ".md" and not existing.is_symlink() and existing.name not in expected_topic_names:
+                try:
+                    existing.unlink()
+                except OSError:
+                    pass
+    _atomic_write_md(managed_marker, "mories-lite-wiki-export-v1\n")
 
     _atomic_write_md(root / "WORKING_STATE.md", "\n".join(ws_lines).rstrip() + "\n")
     files_written.append("WORKING_STATE.md")

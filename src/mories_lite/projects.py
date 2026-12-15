@@ -168,10 +168,6 @@ def _save_bindings(bindings: Mapping[str, str], *, home: Optional[str | Path] = 
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, p)
-        try:
-            os.chmod(p, 0o600)
-        except OSError:
-            pass
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -179,6 +175,35 @@ def _save_bindings(bindings: Mapping[str, str], *, home: Optional[str | Path] = 
             pass
         raise
     return p
+
+
+def _bindings_lock(home: Optional[str | Path] = None):
+    from contextlib import contextmanager
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+
+    @contextmanager
+    def _cm():
+        p = _bindings_file(home)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lock_p = p.with_name(".bindings.json.lock")
+        if lock_p.is_symlink():
+            raise PersonalLiteValidationError("Symlinked bindings lockfile forbidden")
+        lfd = os.open(str(lock_p), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(lfd, _fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(lfd, _fcntl.LOCK_UN)
+            finally:
+                os.close(lfd)
+
+    return _cm()
 
 
 def bind_directory(
@@ -194,9 +219,10 @@ def bind_directory(
     resolved_dir = d.resolve()
     if not resolved_dir.is_dir():
         raise PersonalLiteValidationError(f"Bind target is not an existing directory: {resolved_dir}")
-    bindings = load_bindings(home=home)
-    bindings[str(resolved_dir)] = clean_slug
-    _save_bindings(bindings, home=home)
+    with _bindings_lock(home=home):
+        bindings = load_bindings(home=home)
+        bindings[str(resolved_dir)] = clean_slug
+        _save_bindings(bindings, home=home)
     return {"ok": True, "directory": str(resolved_dir), "project": clean_slug}
 
 
@@ -207,10 +233,11 @@ def unbind_directory(
 ) -> Dict[str, Any]:
     """Remove a directory binding from bindings.json."""
     d = Path(directory).expanduser().resolve()
-    bindings = load_bindings(home=home)
-    removed = bindings.pop(str(d), None)
-    if removed is not None:
-        _save_bindings(bindings, home=home)
+    with _bindings_lock(home=home):
+        bindings = load_bindings(home=home)
+        removed = bindings.pop(str(d), None)
+        if removed is not None:
+            _save_bindings(bindings, home=home)
     return {"ok": True, "directory": str(d), "removed_project": removed}
 
 

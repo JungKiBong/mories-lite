@@ -2,28 +2,57 @@
 
 Provides zero-dependency belief-revision pruning and positive-intent enforcement:
   1. `enforce_positive_intent_query`: rejects negative/exclusion clauses ("avoid",
-     "exclude", "do not", "제외", "피해", "말고", etc.) that cause dense/lexical
-     retrievers to retrieve the very blocked/superseded items the caller tried to avoid.
+     "exclude", "do not use", "instead of", "제외하고", "피해서", "말고", "빼고", etc.)
+     that cause dense/lexical retrievers to retrieve the very blocked/superseded items
+     the caller tried to avoid — without falsely rejecting benign technical queries such as
+     `"python try except handling"`, `"skip list algorithm"`, `"setup without docker"`,
+     or `"화재 피해 규모"`.
   2. `apply_c3_search_gate`: prunes `superseded_by_edge` items from active recall,
-     surfaces `CONFLICT_HOLD` warnings on contradicted records, and optionally hydrates
-     active replacement peers from the sealed state-DAG projection (`prune_and_hydrate`).
+     surfaces `CONFLICT_HOLD` warnings on contradicted records (including hydrated peers),
+     and optionally hydrates active non-superseded replacement tips transitively across
+     multi-hop `SUPERSEDES` chains (`prune_and_hydrate`).
 """
 from __future__ import annotations
 
+from collections import deque
 import re
+import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 _NEGATIVE_QUERY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("en_avoid", re.compile(r"\b(?:avoid|exclude|excluding|without|except|ignore|skip)\b", re.IGNORECASE)),
-    ("en_negation", re.compile(r"\b(?:do\s+not|don't|never\s+use|not\s+using|no\s+longer)\b", re.IGNORECASE)),
+    (
+        "en_avoid",
+        re.compile(
+            r"\b(?:avoid(?:ing)?|exclude|excluding|omit(?:ting)?)\b"
+            r"|\b(?:ignore|skip(?:ping)?)\s+(?:legacy|old|deprecated|blocked|port|config|rule|cache|endpoint|host|db|database|server|version|api|file|path|the\s+\w+)\b"
+            r"|\b(?:instead\s+of|rather\s+than|other\s+than|anything\s+but)\b"
+            r"|\b(?:without\s+(?:using|calling|hitting|touching|legacy|old|deprecated|port))\b"
+            r"|\b(?:except\s+(?:for|using|legacy|old|deprecated|port))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_negation",
+        re.compile(
+            r"\b(?:do\s+not|don't|never\s+use|not\s+using|no\s+longer|must\s+not|should\s+not|shouldn't|cannot\s+use|can't\s+use)\b",
+            re.IGNORECASE,
+        ),
+    ),
     ("en_blocked_paths", re.compile(r"\bblocked_paths?\b", re.IGNORECASE)),
-    ("ko_exclude", re.compile(r"(?:제외(?:하고|해|된)?|피해(?:서|라)?|말고|쓰지\s*마|사용\s*금지|사용하지\s*않)")),
+    (
+        "ko_exclude",
+        re.compile(
+            r"(?:제외(?:하고|해|된)?|피해(?:서|라|가)|말고|빼고|쓰지\s*마|사용\s*금지|사용하지\s*않)"
+        ),
+    ),
 )
+
+_CURLY_APOSTROPHE_TRANS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'", "\u2032": "'"})
 
 
 def enforce_positive_intent_query(query: str) -> Dict[str, Any]:
     """Verify a retrieval query expresses positive intent only (Anti-Pink-Elephant guard)."""
-    q = str(query or "").strip()
+    q = unicodedata.normalize("NFKC", str(query or "")).translate(_CURLY_APOSTROPHE_TRANS).strip()
     if not q:
         return {"ok": False, "reason": "Empty query", "matched_rules": []}
     matched: List[str] = []
@@ -55,7 +84,7 @@ def apply_c3_search_gate(
     dag_payload: Optional[Mapping[str, Any]] = None,
     peer_item_store: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Prune superseded items and optionally hydrate active replacements from state DAG."""
+    """Prune superseded items and optionally hydrate active replacement tips transitively from state DAG."""
     pos = enforce_positive_intent_query(query)
     if not pos.get("ok", False):
         return {
@@ -69,6 +98,7 @@ def apply_c3_search_gate(
     kept: List[Dict[str, Any]] = []
     pruned_ids: List[str] = []
     contradicted_ids: List[str] = []
+    contradicted_set: set[str] = set()
     seen_ids: set[str] = set()
 
     for item in raw_items:
@@ -78,16 +108,18 @@ def apply_c3_search_gate(
             if iid:
                 pruned_ids.append(iid)
             continue
-        if rec.get("has_active_contradiction") and iid:
+        if rec.get("has_active_contradiction") and iid and iid not in contradicted_set:
             contradicted_ids.append(iid)
+            contradicted_set.add(iid)
         kept.append(rec)
         if iid:
             seen_ids.add(iid)
 
     hydrated_ids: List[str] = []
     if c3_mode == "prune_and_hydrate" and pruned_ids and isinstance(dag_payload, Mapping) and peer_item_store:
-        pruned_set = set(pruned_ids)
-        replacement_ids: List[str] = []
+        # Build reverse SUPERSEDES adjacency (target -> [sources]) and BFS to non-superseded tips (multi-hop safe)
+        rev_sup: Dict[str, List[str]] = {}
+        all_sup_targets: set[str] = set()
         for edge in dag_payload.get("edges") or ():
             if not isinstance(edge, Mapping):
                 continue
@@ -96,9 +128,31 @@ def apply_c3_search_gate(
             ).strip().upper()
             src = str(edge.get("source") or edge.get("source_item_id") or edge.get("src") or "")
             dst = str(edge.get("target") or edge.get("target_item_id") or edge.get("dst") or "")
-            if rel == "SUPERSEDES" and dst in pruned_set and src and src not in seen_ids:
-                replacement_ids.append(src)
+            if rel == "SUPERSEDES" and src and dst:
+                rev_sup.setdefault(dst, []).append(src)
+                all_sup_targets.add(dst)
+
+        replacement_ids: List[str] = []
+        rep_seen: set[str] = set()
+        queue: deque[tuple[str, int]] = deque((pid, 0) for pid in pruned_ids)
+        visited_nodes: set[str] = set(pruned_ids)
+        while queue:
+            curr, depth = queue.popleft()
+            if depth >= 16:
+                continue
+            for nxt in rev_sup.get(curr, ()):
+                if nxt in visited_nodes:
+                    continue
+                visited_nodes.add(nxt)
+                if nxt in all_sup_targets:
+                    queue.append((nxt, depth + 1))
+                elif nxt not in seen_ids and nxt not in rep_seen:
+                    rep_seen.add(nxt)
+                    replacement_ids.append(nxt)
+
         for rid in replacement_ids:
+            if rid in seen_ids:
+                continue
             peer = peer_item_store.get(rid)
             if peer and not peer.get("superseded_by_edge"):
                 rec = dict(peer)
@@ -106,6 +160,9 @@ def apply_c3_search_gate(
                 kept.insert(0, rec)
                 seen_ids.add(rid)
                 hydrated_ids.append(rid)
+                if rec.get("has_active_contradiction") and rid not in contradicted_set:
+                    contradicted_ids.append(rid)
+                    contradicted_set.add(rid)
 
     final_items = kept[: max(1, int(limit))]
     status = "CONFLICT_HOLD" if contradicted_ids else ("PRUNED_AND_HYDRATED" if hydrated_ids else "CERTIFIED_ACTIVE")

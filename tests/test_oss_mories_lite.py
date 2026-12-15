@@ -2842,8 +2842,8 @@ def test_v090_redteam_pack_regressions_parity_ssrf_http_cli_and_caps(
     from mories_lite.pack import _fetch_https_bytes_pinned, _is_public_global_ip, _resolve_and_pin_public_ip
 
     # Version consistency across package surfaces
-    assert mories_lite.__version__ == "0.9.1"
-    assert store_mod.LITE_ENGINE_VERSION == "0.9.1"
+    assert mories_lite.__version__ == "0.9.2"
+    assert store_mod.LITE_ENGINE_VERSION == "0.9.2"
 
     # 1) BLOCKER-1: json_bundle pack creation scrubs secrets, private evidence_ids, session_id/conversation_id identically to sqlite
     src_db = tmp_path / "dirty_src.db"
@@ -3271,6 +3271,289 @@ def test_v090_pack_safe_defaults_scoped_filters_and_ui_composer(
         srv.shutdown()
         srv.server_close()
         t.join(timeout=2.0)
+
+
+def test_v092_full_codebase_security_and_reliability_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive v0.9.2 regressions for 2 CRITICAL + 8 HIGH + key MEDIUM full-codebase audit findings."""
+    import asyncio
+    import json
+    import sqlite3
+    from mories_lite import (
+        EventHookStore,
+        MoriesLiteStore,
+        SplitConformalVerifier,
+        apply_c3_search_gate,
+        audit_store_conflicts,
+        create_knowledge_pack,
+        create_ui_server,
+        detect_structural_conflict,
+        enforce_positive_intent_query,
+        export_markdown_wiki,
+        init_project,
+        install_knowledge_pack,
+        mcp_server,
+        parse_wiki_source,
+        render_pre_compact,
+    )
+    from mories_lite import hook_waiter as hw
+
+    # 1) [SEC-01] & [SEC-03] HMAC owner-binding bypass blocked in hooks.py AND Fail-Closed in hook_waiter SQLite mode
+    hdb = tmp_path / "hooks_sec.sqlite3"
+    hstore = EventHookStore(hdb)
+    hreg = hstore.register_hook(owner="mallory", project="p1", name="m-hook", event_types=["agent_handoff"])
+    hstore.emit_event(
+        owner="mallory",
+        project="p1",
+        event_type="agent_handoff",
+        from_agent="a",
+        to_agent="b",
+        topic="t",
+        item_ids=["i1"],
+    )
+    # Forge DB row: flip column owner='victim' and inject "owner":"mallory" inside payload_json
+    con = sqlite3.connect(str(hdb))
+    try:
+        row = con.execute("SELECT seq, payload_json FROM memory_hook_events LIMIT 1").fetchone()
+        assert row is not None
+        seq_f, raw_p = int(row[0]), json.loads(row[1])
+        raw_p["owner"] = "mallory"
+        con.execute(
+            "UPDATE memory_hook_events SET owner = 'victim', payload_json = ? WHERE seq = ?",
+            (json.dumps(raw_p, ensure_ascii=False), seq_f),
+        )
+        con.execute("UPDATE memory_hooks SET owner = 'victim' WHERE hook_id = ?", (hreg["hook_id"],))
+        con.commit()
+    finally:
+        con.close()
+
+    polled = hstore.poll_events(owner="victim", project="p1", hook_id=hreg["hook_id"], after_seq=0)
+    assert polled["events"] == [] and polled["tampered_dropped_count"] == 1 and polled["integrity_ok"] is False
+    with pytest.raises(hw.HookFatalError):
+        hw._query_sqlite_local(hdb, hreg["hook_id"], after_seq=0, owner="victim", project="p1")
+    with pytest.raises(hw.HookFatalError):
+        hw._query_sqlite_local(hdb, hreg["hook_id"], after_seq=-1, owner="victim", project="p1")
+
+    # 2) [SEC-02] MCP wiki_export confined under MORIES_LITE_WIKI_EXPORT_ROOT + unmanaged topics/*.md preserved
+    home = tmp_path / "lite_home"
+    monkeypatch.setenv("MORIES_LITE_HOME", str(home))
+    p_w = init_project("wiki-sec", home=home)
+    mcp_server.reset_engine_for_tests()
+    try:
+        outside = tmp_path / "outside_repo_docs"
+        outside.mkdir()
+        r_blk = asyncio.run(mcp_server.mories_lite_index(action="wiki_export", project="wiki-sec", out_dir=str(outside)))
+        assert r_blk["ok"] is False and r_blk["error"] == "validation_error"
+        # Inside default <home>/wiki_exports works cleanly
+        r_ok = asyncio.run(mcp_server.mories_lite_index(action="wiki_export", project="wiki-sec", out_dir="safe_sub"))
+        assert r_ok["ok"] is True and (home / "wiki_exports" / "safe_sub" / ".mories-wiki-managed").is_file()
+    finally:
+        mcp_server.reset_engine_for_tests()
+
+    # Unmanaged folder topics/*.md is NEVER deleted on first export
+    unmanaged = tmp_path / "user_docs"
+    (unmanaged / "topics").mkdir(parents=True)
+    user_note = unmanaged / "topics" / "my_handwritten_note.md"
+    user_note.write_text("# Keep me\n", encoding="utf-8")
+    st_w = MoriesLiteStore(db_path=p_w["db_path"], local_ml_mode="off")
+    try:
+        export_markdown_wiki(st_w, unmanaged)
+        assert user_note.is_file()
+    finally:
+        st_w.close()
+
+    # 3) [REL-01] Refcounted MCP engine pool keeps ALL 5 simultaneously borrowed engines open (no self-eviction!)
+    for idx in range(6):
+        init_project(f"pool-p{idx}", home=home)
+    mcp_server.reset_engine_for_tests()
+    try:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            borrowed = [stack.enter_context(mcp_server._borrow_engine(project=f"pool-p{idx}"))[0] for idx in range(5)]
+            # ALL 5 simultaneously borrowed engines (exceeding MAX_OPEN_ENGINES=4) MUST stay open & usable!
+            for eng_i in borrowed:
+                assert eng_i.status()["ok"] is True
+    finally:
+        mcp_server.reset_engine_for_tests()
+
+    # 4) [SEC-04] Honest wal_truncated check when another reader holds WAL snapshot
+    db_wal = tmp_path / "wal_honest.db"
+    st_wal = MoriesLiteStore(db_path=db_wal, local_ml_mode="off")
+    try:
+        st_wal._require_conn().execute("PRAGMA busy_timeout = 50")
+        it_w = st_wal.remember("Sensitive record to shred", memory_kind="fact")
+        # Open a competing read transaction holding the old WAL frame
+        rcon = sqlite3.connect(str(db_wal))
+        try:
+            rcon.execute("BEGIN DEFERRED")
+            rcon.execute("SELECT COUNT(*) FROM lite_items").fetchone()
+            shred_busy = st_wal.shred_item(it_w["item_id"], confirmed=True)
+            assert shred_busy["ok"] is True
+            assert shred_busy["wal_truncated"] is False
+        finally:
+            rcon.close()
+    finally:
+        st_wal.close()
+
+    # 5) [SEC-05] Knowledge Pack strips GDPR subject_id on create & install
+    db_subj = tmp_path / "subj_src.db"
+    st_subj = MoriesLiteStore(db_path=db_subj, local_ml_mode="off")
+    try:
+        st_subj.remember("Clinical observation note", memory_kind="fact", subject_id="patient_1042")
+        pk_dir = tmp_path / "subj_pack"
+        create_knowledge_pack(st_subj, pk_dir, pack_name="clin-pack", artifact_format="json_bundle")
+        assert "patient_1042" not in (pk_dir / "pack.bundle.json").read_text(encoding="utf-8")
+    finally:
+        st_subj.close()
+
+    db_cons = tmp_path / "subj_cons.db"
+    st_cons = MoriesLiteStore(db_path=db_cons, local_ml_mode="off")
+    try:
+        install_knowledge_pack(st_cons, str(pk_dir))
+        rows_s = st_cons._require_conn().execute("SELECT subject_id FROM lite_items").fetchall()
+        assert all(r["subject_id"] is None for r in rows_s)
+    finally:
+        st_cons.close()
+
+    # 6) [REL-02] Korean Josa/compound noun recall does NOT miss behind common helper word
+    st_ko = MoriesLiteStore(db_path=tmp_path / "ko_josa.db", local_ml_mode="off")
+    try:
+        target_ko = st_ko.remember("결제서비스는 8080포트를 사용한다", memory_kind="decision")
+        st_ko.remember("로그 분석을 사용한다", memory_kind="experience")
+        rec_ko = st_ko.recall("결제서비스 포트 사용한다", limit=3)
+        assert rec_ko["items"] and rec_ko["items"][0]["item_id"] == target_ko["item_id"]
+    finally:
+        st_ko.close()
+
+    # 7) [REL-03] Positive-Intent Guard benign tech queries PASS, bypasses REJECT, 2-hop C->B->A hydration & CONFLICT_HOLD
+    for benign in (
+        "zero-docker setup without docker",
+        "python try except handling",
+        "skip list algorithm",
+        "화재 피해 규모",
+        "gitignore patterns",
+    ):
+        assert enforce_positive_intent_query(benign)["ok"] is True, f"False positive rejection on {benign!r}"
+    for neg in (
+        "don’t use port 8080",
+        "postgres instead of mysql",
+        "redis 빼고 postgres",
+        "8080 피해서 설정",
+        "avoid port 8080",
+    ):
+        assert enforce_positive_intent_query(neg)["ok"] is False, f"Bypass on negative query {neg!r}"
+
+    # Multi-hop C -> B -> A + duplicate A,B superseded by C + hydrated CONFLICT_HOLD
+    dag = {
+        "edges": [
+            {"relation": "SUPERSEDES", "source": "B", "target": "A"},
+            {"relation": "SUPERSEDES", "source": "C", "target": "B"},
+            {"relation": "SUPERSEDES", "source": "C", "target": "A2"},
+        ]
+    }
+    peers = {"C": {"item_id": "C", "content": "Latest C", "superseded_by_edge": False, "has_active_contradiction": True}}
+    gate_res = apply_c3_search_gate(
+        query="latest port config",
+        raw_items=[
+            {"item_id": "A", "superseded_by_edge": True},
+            {"item_id": "A2", "superseded_by_edge": True},
+        ],
+        c3_mode="prune_and_hydrate",
+        dag_payload=dag,
+        peer_item_store=peers,
+    )
+    assert [it["item_id"] for it in gate_res["items"]] == ["C"]
+    assert gate_res["track3_c3"]["epistemic_status"] == "CONFLICT_HOLD"
+    assert gate_res["track3_c3"]["active_contradiction_ids"] == ["C"]
+
+    # 8) [REL-04] poll_handoffs ack_up_to_seq respects from_agent filter
+    st_ho = MoriesLiteStore(db_path=tmp_path / "handoff_ack.db", local_ml_mode="off")
+    try:
+        st_ho.post_handoff(from_agent="agent_b", to_agent="coord", topic="t_b", summary="from B")
+        h_a = st_ho.post_handoff(from_agent="agent_a", to_agent="coord", topic="t_a", summary="from A")
+        st_ho.poll_handoffs(to_agent="coord", from_agent="agent_a", ack_up_to_seq=h_a["seq"])
+        rem_b = st_ho.poll_handoffs(to_agent="coord", from_agent="agent_b", after_seq=0)
+        assert len(rem_b["events"]) == 1 and rem_b["events"][0]["state"] == "unread"
+    finally:
+        st_ho.close()
+
+    # 9) [REL-05] & [REL-11] localhost:8080 port detection + string labels ConstitutionalAnchor + audit_truncated field
+    assert detect_structural_conflict("API runs on http://localhost:8080", "API runs on http://localhost:9090") is not None
+    st_aud = MoriesLiteStore(db_path=tmp_path / "aud_prot.db", local_ml_mode="off")
+    try:
+        st_aud.remember("API runs on http://localhost:8080", memory_kind="decision", metadata={"labels": "ConstitutionalAnchor"})
+        st_aud.remember("API runs on http://localhost:9090", memory_kind="decision")
+        ares = audit_store_conflicts(st_aud)
+        assert ares["conflicts_found"] == 1 and ares["audit_truncated"] is False
+        assert ares["conflicts"][0]["resolution_reason"] == "protected_anchor_conflict"
+    finally:
+        st_aud.close()
+
+    # 10) [REL-06] Conformal model_name mismatch & invalid alpha rejected
+    cal_file = tmp_path / "cal_other.json"
+    v_a = SplitConformalVerifier(model_name="model-a", scorer_fn=lambda pairs: [0.1 for _ in pairs])
+    v_a.calibrate_from_pairs([("e", "c")] * 25, alphas=[0.05])
+    v_a.save_calibration(cal_file)
+    v_b = SplitConformalVerifier(model_name="model-b", scorer_fn=lambda pairs: [0.1 for _ in pairs])
+    with pytest.raises(ValueError, match="model mismatch"):
+        v_b.load_calibration(cal_file)
+    with pytest.raises(ValueError, match="alpha"):
+        v_a.certify_claims("q", [{"text": "c", "evidence_ids": ["e1"]}], {"e1": "ev"}, alpha=1.0)
+
+    # 11) [REL-13] importers prunes secrets/ dir and parses 0-indented YAML lists
+    vdir = tmp_path / "yaml_vault"
+    (vdir / "secrets").mkdir(parents=True)
+    (vdir / "secrets" / "prod.md").write_text("# Prod Secret\nDo not import\n", encoding="utf-8")
+    (vdir / "note.md").write_text("---\ntags:\n- alpha\n- beta\n---\n# Clean Note\nVerified spec.\n", encoding="utf-8")
+    parsed_v = parse_wiki_source(vdir, profile="obsidian")
+    assert parsed_v.files_skipped_sensitive >= 1
+    assert len(parsed_v.records) == 1 and sorted(parsed_v.records[0].metadata.get("tags", [])) == ["alpha", "beta"]
+
+    # 12) [REL-09] Legacy mories_lite.db works with create_ui_server
+    leg_home = tmp_path / "legacy_home"
+    leg_home.mkdir()
+    st_leg = MoriesLiteStore(db_path=leg_home / "mories_lite.db", local_ml_mode="off")
+    try:
+        st_leg.remember("Legacy DB entry", memory_kind="fact")
+    finally:
+        st_leg.close()
+    srv_leg = create_ui_server(host="127.0.0.1", port=0, home=leg_home)
+    try:
+        slug, _ = srv_leg.get_store_for_project("personal")
+        assert slug == "personal"
+    finally:
+        srv_leg.server_close()
+
+    # 13) [SEC-06] & [REL-17] Encrypted DB encrypts working_state.topic, hides purged private items, flags pre-compact audit skipped
+    pytest.importorskip("cryptography")
+    db_enc = tmp_path / "enc_sec06.db"
+    st_e = MoriesLiteStore(db_path=db_enc, crypto_enabled=True, local_ml_mode="off")
+    try:
+        p_it = st_e.remember("Agent A secret", agent_id="agent-a", visibility="agent_private")
+        st_e.shred_item(p_it["item_id"], viewer_agent_id="agent-a", confirmed=True)
+        # Other agent MUST get not_found on purged private item (zero existence leak)
+        assert st_e.get_item(p_it["item_id"], viewer_agent_id="agent-b")["ok"] is False
+        st_e.memory_index(
+            action="upsert_synthesis",
+            topic="SECRET_TOPIC_NAME_42",
+            summary_markdown="Encrypted summary",
+            working_state={"current_state": "ok"},
+        )
+        raw_t = st_e._require_conn().execute("SELECT topic FROM lite_working_state LIMIT 1").fetchone()["topic"]
+        assert str(raw_t).startswith("ENC_V1:")
+        assert st_e.memory_index(action="reflect", topic="SECRET_TOPIC_NAME_42")["topic"] == "SECRET_TOPIC_NAME_42"
+        from mories_lite import render_session_prime
+
+        primed_enc = render_session_prime(st_e, project_label="enc-proj", allow_plaintext_stdout=True)
+        assert "SECRET_TOPIC_NAME_42" in primed_enc["rendered_context"]
+        assert "ENC_V1:" not in primed_enc["rendered_context"]
+        pc = render_pre_compact(st_e, project_label="enc-proj")
+        assert pc["audit_skipped_encrypted"] is True and "skipped (encrypted)" in pc["reminder_text"]
+    finally:
+        st_e.close()
+
 
 
 

@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -41,7 +42,10 @@ _CLAUSE_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _PORT_RE = re.compile(
-    r"(?:(?<!\w):(\d{4,5})\b|\bport\s*[:=]?\s*(\d{1,5})\b|포트\s*[:=]?\s*(\d{1,5}))",
+    r"(?:(?<!\w):(\d{4,5})\b"
+    r"|(?:localhost|(?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})\b"
+    r"|\bport\s*[:=]?\s*(\d{1,5})\b"
+    r"|포트\s*[:=]?\s*(\d{1,5}))",
     re.IGNORECASE,
 )
 _NON_PORT_PREFIX_RE = re.compile(r"(?:\b(?:error|err|errno|code|status|http|exit)\s*(?:code)?\s*)$", re.IGNORECASE)
@@ -223,9 +227,14 @@ def _is_protected_memory(item: Mapping[str, Any]) -> bool:
     meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
     if meta.get("protected") is True:
         return True
-    labels = list(item.get("labels") or ()) + list(meta.get("labels") or ())
-    if isinstance(item.get("labels"), str):
-        labels = [item["labels"]]
+    raw_item_labels = item.get("labels")
+    raw_meta_labels = meta.get("labels")
+    labels: List[Any] = []
+    for src_lbl in (raw_item_labels, raw_meta_labels):
+        if isinstance(src_lbl, str):
+            labels.append(src_lbl)
+        elif isinstance(src_lbl, (list, tuple, set)):
+            labels.extend(src_lbl)
     for lbl in labels:
         s = str(lbl).strip()
         if s in PROTECTED_MEMORY_LABELS or re.sub(r"[\s_-]+", "", s.lower()) in {
@@ -541,7 +550,10 @@ def _make_local_nli_contradiction_scorer(
         raise RuntimeError("Opt-in --nli requires `pip install 'mories-lite[local-ml]'`") from exc
 
     tok = AutoTokenizer.from_pretrained(snap, local_files_only=True)
-    mdl = AutoModelForSequenceClassification.from_pretrained(snap, local_files_only=True)
+    allow_pickle = os.environ.get("MORIES_LITE_ALLOW_PICKLE_WEIGHTS", "0").strip().lower() in ("1", "true", "yes")
+    mdl = AutoModelForSequenceClassification.from_pretrained(
+        snap, local_files_only=True, use_safetensors=(not allow_pickle)
+    )
     mdl.eval()
     device = "cpu"
     if torch.cuda.is_available():
@@ -634,6 +646,14 @@ def audit_store_conflicts(
         candidates.append(it)
 
     candidates.sort(key=lambda x: str(x["item_id"]))
+    max_audit_items = 2_000
+    max_audit_pairs = 25_000
+    max_nli_pairs = 512
+    audit_truncated = False
+    if len(candidates) > max_audit_items:
+        candidates = candidates[-max_audit_items:]
+        audit_truncated = True
+
     precomputed = [_precompute_audit_features(str(it.get("content") or "")) for it in candidates]
     topic_tokens = [_tokenize_topic(str(it.get("content") or "")) for it in candidates] if (use_nli or entailment_scorer) else []
 
@@ -645,30 +665,76 @@ def audit_store_conflicts(
     nli_candidate_pairs: List[Tuple[int, int]] = []
     pairs_evaluated = 0
 
-    for i in range(len(candidates)):
-        feat_a = precomputed[i]
-        has_det_a = bool(feat_a["specs"]) or any(
-            (a_f and not b_f) or (b_f and not a_f) for a_f, b_f, _ in feat_a["pol_flags"]
-        )
-        for j in range(i + 1, len(candidates)):
-            feat_b = precomputed[j]
-            has_det_b = bool(feat_b["specs"]) or any(
-                (a_f and not b_f) or (b_f and not a_f) for a_f, b_f, _ in feat_b["pol_flags"]
-            )
-            a = candidates[i]
-            b = candidates[j]
-            reason_code: Optional[str] = None
-            if has_det_a and has_det_b:
+    # Inverted bucket index by (family, attr_key) / polarity slot / topic tokens to avoid O(N^2) blowups
+    det_buckets: Dict[str, List[int]] = {}
+    for idx, feat in enumerate(precomputed):
+        keys: Set[str] = set()
+        for sp in feat["specs"]:
+            keys.add(f"sp:{sp['family']}:{sp['attr_key']}")
+        for p_idx, (a_f, b_f, _code) in enumerate(feat["pol_flags"]):
+            if (a_f and not b_f) or (b_f and not a_f):
+                keys.add(f"pol:{p_idx}")
+        for k in keys:
+            det_buckets.setdefault(k, []).append(idx)
+
+    seen_pair_idxs: Set[Tuple[int, int]] = set()
+    for bucket_idxs in det_buckets.values():
+        if len(bucket_idxs) < 2:
+            continue
+        # Cap pathological single-bucket fan-out cleanly
+        if len(bucket_idxs) > 400:
+            bucket_idxs = bucket_idxs[-400:]
+            audit_truncated = True
+        for bi in range(len(bucket_idxs)):
+            i = bucket_idxs[bi]
+            feat_a = precomputed[i]
+            for bj in range(bi + 1, len(bucket_idxs)):
+                j = bucket_idxs[bj]
+                pair_ij = (i, j) if i < j else (j, i)
+                if pair_ij in seen_pair_idxs:
+                    continue
+                if pairs_evaluated >= max_audit_pairs:
+                    audit_truncated = True
+                    break
+                seen_pair_idxs.add(pair_ij)
                 pairs_evaluated += 1
-                reason_code = _detect_conflict_from_features(feat_a, feat_b)
-            if reason_code is not None:
-                detected_pairs.append((a, b, reason_code))
-            elif active_scorer is not None:
-                ta, tb = topic_tokens[i], topic_tokens[j]
-                if ta and tb:
-                    overlap = len(ta & tb) / max(1, min(len(ta), len(tb)))
-                    if overlap >= DEFAULT_TOPICAL_OVERLAP_MIN:
-                        nli_candidate_pairs.append((i, j))
+                reason_code = _detect_conflict_from_features(precomputed[pair_ij[0]], precomputed[pair_ij[1]])
+                if reason_code is not None:
+                    detected_pairs.append((candidates[pair_ij[0]], candidates[pair_ij[1]], reason_code))
+            if pairs_evaluated >= max_audit_pairs:
+                break
+        if pairs_evaluated >= max_audit_pairs:
+            break
+
+    if active_scorer is not None:
+        tok_buckets: Dict[str, List[int]] = {}
+        for idx, toks in enumerate(topic_tokens):
+            for t in toks:
+                tok_buckets.setdefault(t, []).append(idx)
+        nli_seen: Set[Tuple[int, int]] = set(seen_pair_idxs)
+        for bucket_idxs in tok_buckets.values():
+            if len(bucket_idxs) < 2 or len(bucket_idxs) > 200:
+                continue
+            for bi in range(len(bucket_idxs)):
+                i = bucket_idxs[bi]
+                for bj in range(bi + 1, len(bucket_idxs)):
+                    j = bucket_idxs[bj]
+                    pair_ij = (i, j) if i < j else (j, i)
+                    if pair_ij in nli_seen:
+                        continue
+                    nli_seen.add(pair_ij)
+                    ta, tb = topic_tokens[pair_ij[0]], topic_tokens[pair_ij[1]]
+                    if ta and tb:
+                        overlap = len(ta & tb) / max(1, min(len(ta), len(tb)))
+                        if overlap >= DEFAULT_TOPICAL_OVERLAP_MIN:
+                            nli_candidate_pairs.append(pair_ij)
+                            if len(nli_candidate_pairs) >= max_nli_pairs:
+                                audit_truncated = True
+                                break
+                if len(nli_candidate_pairs) >= max_nli_pairs:
+                    break
+            if len(nli_candidate_pairs) >= max_nli_pairs:
+                break
 
     nli_backend = "none"
     if active_scorer is not None and nli_candidate_pairs:
@@ -775,6 +841,7 @@ def audit_store_conflicts(
         "items_scanned": len(candidates),
         "superseded_excluded": len(superseded_ids),
         "pairs_evaluated": pairs_evaluated,
+        "audit_truncated": audit_truncated,
         "conflicts_found": len(conflicts),
         "auto_link_contradicts": bool(auto_link_contradicts),
         "auto_linked_count": auto_linked_count,

@@ -1,9 +1,9 @@
 ---
 name: mories-lite
-description: Operating protocol for Mories Lite v0.9.0 — Zero-Docker bi-temporal SQLite WAL agent memory, R&D/general knowledge graph, shareable Knowledge Packs (`mories-lite pack`), and 0-LLM self-audit (7-tool MCP + Anti-Pink-Elephant hygiene + provenance citations).
+description: Operating protocol for Mories Lite v0.9.x — Zero-Docker bi-temporal SQLite WAL agent memory, R&D/general knowledge graph, shareable Knowledge Packs (`mories-lite pack`), and 0-LLM self-audit (7-tool MCP + Anti-Pink-Elephant hygiene + provenance citations).
 ---
 
-# Mories Lite Agent Memory Protocol (`v0.9.0`)
+# Mories Lite Agent Memory Protocol (`v0.9.x`)
 
 Use `mories-lite` as your externalized bi-temporal System of Record (SoR) instead of re-reading full transcripts or dumping mutable checklists into vector search.
 

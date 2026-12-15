@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.9.1"
+LITE_ENGINE_VERSION = "0.9.2"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -1548,30 +1548,31 @@ class MoriesPersonalLiteEngine:
         conn = self._require_conn()
         lineage_hints: List[Dict[str, Any]] = []
         with self._lock:
+            iid = _validate_id(item_id, field_name="item_id") if item_id else str(uuid.uuid4())
+            now = _now_utc_iso()
+            digest = _sha256_text(text)
+
+            # Fast pre-check before lineage hints computation (re-checked atomically inside BEGIN IMMEDIATE below)
             if req_id is not None:
-                existing = conn.execute(
+                existing_pre = conn.execute(
                     "SELECT item_id, content_sha256, state, revision, visibility, agent_id, conversation_id "
                     "FROM lite_items WHERE namespace = ? AND request_id = ?",
                     (ns, req_id),
                 ).fetchone()
-                if existing is not None:
+                if existing_pre is not None:
                     if not _is_item_visible_to_viewer(
-                        dict(existing), viewer_agent_id=ag_id, conversation_id=conv_id
+                        dict(existing_pre), viewer_agent_id=ag_id, conversation_id=conv_id
                     ):
                         raise PersonalLiteValidationError("request_id conflict")
                     return {
                         "ok": True,
                         "idempotent_replay": True,
-                        "item_id": str(existing["item_id"]),
+                        "item_id": str(existing_pre["item_id"]),
                         "namespace": ns,
-                        "state": str(existing["state"]),
-                        "revision": int(existing["revision"]),
-                        "content_sha256": str(existing["content_sha256"]),
+                        "state": str(existing_pre["state"]),
+                        "revision": int(existing_pre["revision"]),
+                        "content_sha256": str(existing_pre["content_sha256"]),
                     }
-
-            iid = _validate_id(item_id, field_name="item_id") if item_id else str(uuid.uuid4())
-            now = _now_utc_iso()
-            digest = _sha256_text(text)
 
             # Compute advisory lineage hints (O(1) when _lex_cache warm; bounded scan when crypto/cold)
             if detect_lineage_hints and not sup_target and not con_target:
@@ -1618,6 +1619,26 @@ class MoriesPersonalLiteEngine:
                     )
 
             with self._write_tx(conn):
+                if req_id is not None:
+                    existing_tx = conn.execute(
+                        "SELECT item_id, content_sha256, state, revision, visibility, agent_id, conversation_id "
+                        "FROM lite_items WHERE namespace = ? AND request_id = ?",
+                        (ns, req_id),
+                    ).fetchone()
+                    if existing_tx is not None:
+                        if not _is_item_visible_to_viewer(
+                            dict(existing_tx), viewer_agent_id=ag_id, conversation_id=conv_id
+                        ):
+                            raise PersonalLiteValidationError("request_id conflict")
+                        return {
+                            "ok": True,
+                            "idempotent_replay": True,
+                            "item_id": str(existing_tx["item_id"]),
+                            "namespace": ns,
+                            "state": str(existing_tx["state"]),
+                            "revision": int(existing_tx["revision"]),
+                            "content_sha256": str(existing_tx["content_sha256"]),
+                        }
                 if conn.execute("SELECT 1 FROM lite_items WHERE item_id = ?", (iid,)).fetchone() is not None:
                     raise PersonalLiteValidationError(f"Duplicate item_id: {iid}")
 
@@ -2198,11 +2219,19 @@ class MoriesPersonalLiteEngine:
         with self._lock:
             acked_count = 0
             if ack_seq is not None and ack_seq > 0:
+                ack_clauses = ["namespace = ?", "to_agent = ?", "seq <= ?", "state = 'unread'"]
+                ack_params: List[Any] = [_now_utc_iso(), ns, ta, ack_seq]
+                if fa is not None:
+                    ack_clauses.append("from_agent = ?")
+                    ack_params.append(fa)
+                if conv is not None:
+                    ack_clauses.append("conversation_id = ?")
+                    ack_params.append(conv)
                 with self._write_tx(conn):
                     cur = conn.execute(
-                        "UPDATE lite_agent_inbox SET state = 'acked', acked_at = ? "
-                        "WHERE namespace = ? AND to_agent = ? AND seq <= ? AND state = 'unread'",
-                        (_now_utc_iso(), ns, ta, ack_seq),
+                        f"UPDATE lite_agent_inbox SET state = 'acked', acked_at = ? "
+                        f"WHERE {' AND '.join(ack_clauses)}",
+                        tuple(ack_params),
                     )
                     acked_count = int(cur.rowcount)
 
@@ -2787,6 +2816,8 @@ class MoriesPersonalLiteEngine:
                 return {"ok": False, "error": "not_found", "item_id": iid}
             if ns_filter is not None and str(row["namespace"]) != ns_filter:
                 return {"ok": False, "error": "not_found", "item_id": iid}
+            if not _is_item_visible_to_viewer(dict(row), viewer_agent_id=viewer, conversation_id=conv):
+                return {"ok": False, "error": "not_found", "item_id": iid}
             if str(row["state"]) == "purged":
                 return {
                     "ok": True,
@@ -2796,8 +2827,6 @@ class MoriesPersonalLiteEngine:
                     "content": "",
                     "content_sha256": "",
                 }
-            if not _is_item_visible_to_viewer(dict(row), viewer_agent_id=viewer, conversation_id=conv):
-                return {"ok": False, "error": "not_found", "item_id": iid}
             item = self._row_to_item_dict(conn, row, include_content=True)
             vis_items = self._fetch_visible_items_locked(
                 conn, item["namespace"], viewer_agent_id=viewer, viewer_conversation_id=conv
@@ -2916,9 +2945,14 @@ class MoriesPersonalLiteEngine:
             scrubbed += 1
         return scrubbed
 
-    def _checkpoint_truncate_wal_locked(self, conn: sqlite3.Connection) -> None:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    def _checkpoint_truncate_wal_locked(self, conn: sqlite3.Connection) -> bool:
+        row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        truncated = False
+        if row is not None:
+            busy, log_frames, ckpt_frames = int(row[0]), int(row[1]), int(row[2])
+            truncated = busy == 0 and (log_frames <= 0 or ckpt_frames >= log_frames)
         self._chmod_db_family_0600()
+        return truncated
 
     def shred_item(
         self,
@@ -2980,7 +3014,7 @@ class MoriesPersonalLiteEngine:
                 inbox_scrubbed = self._scrub_inbox_purged_items_locked(conn, ns, {iid})
                 ws_scrubbed = self._scrub_working_state_purged_items_locked(conn, ns, {iid})
                 epoch_info = self._bump_epoch_locked(conn, ns, f"shred:{iid}")
-            self._checkpoint_truncate_wal_locked(conn)
+            wal_ok = self._checkpoint_truncate_wal_locked(conn)
         return {
             "ok": True,
             "item_id": iid,
@@ -2989,7 +3023,7 @@ class MoriesPersonalLiteEngine:
             "dek_destroyed": dek_destroyed,
             "inbox_scrubbed": inbox_scrubbed,
             "working_state_scrubbed": ws_scrubbed,
-            "wal_truncated": True,
+            "wal_truncated": wal_ok,
             "non_resurrection_enforced": True,
             "namespace_epoch": epoch_info["epoch"],
         }
@@ -3064,7 +3098,7 @@ class MoriesPersonalLiteEngine:
                 ws_scrubbed = self._scrub_working_state_purged_items_locked(conn, ns, set(item_ids))
                 hidden_remaining = len(rows) - len(visible_rows)
                 epoch_info = self._bump_epoch_locked(conn, ns, f"forget_subject:{len(item_ids)}")
-            self._checkpoint_truncate_wal_locked(conn)
+            wal_ok = self._checkpoint_truncate_wal_locked(conn)
         return {
             "ok": True,
             "namespace": ns,
@@ -3074,7 +3108,7 @@ class MoriesPersonalLiteEngine:
             "inbox_scrubbed": inbox_scrubbed,
             "working_state_scrubbed": ws_scrubbed,
             "hidden_items_remaining": hidden_remaining,
-            "wal_truncated": True,
+            "wal_truncated": wal_ok,
             "non_resurrection_enforced": hidden_remaining == 0,
             "namespace_epoch": epoch_info["epoch"],
         }
@@ -3750,11 +3784,13 @@ class MoriesPersonalLiteEngine:
             try:
                 ep_snapshot = self._get_namespace_epoch_locked(conn, ns)
                 apply_kind_prio = mode_norm == "standard" and mk_norm is None
+                has_cjk_query = bool(re.search(r"[\u3131-\u318e\uac00-\ud7a3\u4e00-\u9fff\u3040-\u30ff]", q))
                 fts_fast_rows: Optional[List[Dict[str, Any]]] = None
                 if (
                     as_of_iso is None
                     and not self.crypto_enabled
                     and self._fts5_enabled
+                    and not has_cjk_query
                     and lane_norm == "memory"
                     and q_model_id is None
                     and tag_norm is None
@@ -3857,7 +3893,7 @@ class MoriesPersonalLiteEngine:
 
                     # Pass A (non-starvable): hydrate SUPERSEDES / CONTRADICTS peers first so C1/C3 can NEVER be evicted by RELATED_TO
                     epistemic_rels = [r for r in raw_rels if str(r.get("rel_type") or "") in ("SUPERSEDES", "CONTRADICTS")]
-                    _hydrate_peer_subset(epistemic_rels, 2 if c3_norm == "prune_and_hydrate" else 1, cap=None)
+                    _hydrate_peer_subset(epistemic_rels, 3 if c3_norm == "prune_and_hydrate" else 1, cap=None)
                     # Pass B: hydrate RELATED_TO peers only when expand_hops > 0, then 1-hop epistemic peers for accurate C1 flags on related_items
                     if expand_hops > 0:
                         related_rels = [r for r in raw_rels if str(r.get("rel_type") or "") == "RELATED_TO"]
@@ -4060,7 +4096,7 @@ class MoriesPersonalLiteEngine:
                     c3_rels,
                     as_of_iso=as_of_iso,
                     seed_item_ids=seed_ids,
-                    max_hops=2,
+                    max_hops=3,
                     max_nodes=MAX_DAG_NODES,
                 )
             peer_item_store = {}
@@ -4411,6 +4447,13 @@ class MoriesPersonalLiteEngine:
     # ------------------------------------------------------------------
     # Turn-0 Index, Hindsight-Lite working_state, Sessions, and Handoffs
     # ------------------------------------------------------------------
+    def _decrypt_working_state_topic_locked(
+        self, conn: sqlite3.Connection, ns: str, row: sqlite3.Row
+    ) -> str:
+        tkey = str(row["topic_key"])
+        raw_topic = str(row["topic"] or "")
+        return self._decrypt_text(conn, raw_topic, aad=self._aad_for(ns, f"topic:{tkey}", "topic"))
+
     def _decrypt_working_state_row_locked(
         self, conn: sqlite3.Connection, ns: str, row: sqlite3.Row
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
@@ -4516,6 +4559,8 @@ class MoriesPersonalLiteEngine:
             )
 
         if act == "upsert_synthesis":
+            if str(topic or "").strip().startswith(_ENC_PREFIX):
+                raise PersonalLiteValidationError("topic must not start with internal encryption marker")
             tkey = _topic_key(topic)
             summary = str(summary_markdown or "").strip()
             if not summary:
@@ -4533,6 +4578,7 @@ class MoriesPersonalLiteEngine:
                 with self._write_tx(conn):
                     ep = self._get_namespace_epoch_locked(conn, ns)["epoch"]
                     now = _now_utc_iso()
+                    stored_topic = topic.strip()
                     stored_summary = summary
                     raw_ws_json = (
                         json.dumps(ws_norm, ensure_ascii=False, sort_keys=True) if ws_norm is not None else None
@@ -4540,6 +4586,9 @@ class MoriesPersonalLiteEngine:
                     stored_ws = raw_ws_json
                     if self.crypto_enabled:
                         dek_id, key = self._ensure_dek(conn, scope_type="topic", scope_ref=f"{ns}:{tkey}")
+                        stored_topic = self._encrypt_text(
+                            topic.strip(), dek_id=dek_id, key=key, aad=self._aad_for(ns, f"topic:{tkey}", "topic")
+                        )
                         stored_summary = self._encrypt_text(
                             summary, dek_id=dek_id, key=key, aad=self._aad_for(ns, f"topic:{tkey}", "summary")
                         )
@@ -4562,7 +4611,7 @@ class MoriesPersonalLiteEngine:
                             updated_at = excluded.updated_at
                         """,
                         (
-                            ns, tkey, topic.strip(), stored_summary, stored_ws,
+                            ns, tkey, stored_topic, stored_summary, stored_ws,
                             json.dumps(ev_list, ensure_ascii=False), ep, now,
                         ),
                     )
@@ -4599,13 +4648,14 @@ class MoriesPersonalLiteEngine:
                         "freshness": "missing",
                         "current_epoch": ep_now,
                     }
+                dec_topic = self._decrypt_working_state_topic_locked(conn, ns, row)
                 summary, ws_val = self._decrypt_working_state_row_locked(conn, ns, row)
                 src_ep = int(row["source_epoch"])
                 return {
                     "ok": True,
                     "action": "reflect",
                     "namespace": ns,
-                    "topic": str(row["topic"]),
+                    "topic": dec_topic,
                     "topic_key": tkey,
                     "found": True,
                     "summary_markdown": summary,
@@ -4750,12 +4800,13 @@ class MoriesPersonalLiteEngine:
                 ).fetchall()
                 for r in ws_rows:
                     try:
+                        dec_topic = self._decrypt_working_state_topic_locked(conn, ns, r)
                         summary, ws_val = self._decrypt_working_state_row_locked(conn, ns, r)
                     except PersonalLiteKeyDestroyedError:
                         continue
                     working_states.append(
                         {
-                            "topic": str(r["topic"]),
+                            "topic": dec_topic,
                             "summary_markdown": summary,
                             "working_state": ws_val,
                             "evidence_ids": json.loads(r["evidence_ids_json"] or "[]"),

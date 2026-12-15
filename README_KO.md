@@ -2,210 +2,244 @@
 
 # Mories Lite
 
-**자가감사·검증 가능한 양시간(Bi-Temporal) AI 에이전트 메모리 원장 (System of Record)**  
-*내부는 SQLite WAL + FTS5 · 사람이 열어볼 땐 Markdown Wiki View · Zero Docker*
+**구버전을 잊고 진실만 남기는 로컬 AI 메모리 — Zero Docker, Zero LLM Tax.**  
+*SQLite WAL + FTS5 엔진 · 비파괴 Obsidian / LLM-Wiki 연동 · GitHub URL 1줄 지식팩 공유*
 
 [![PyPI](https://img.shields.io/pypi/v/mories-lite.svg)](https://pypi.org/project/mories-lite/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30초-빠른-시작)
-[![Tests](https://img.shields.io/badge/Tests-33_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
-[![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp-및-에이전트-스킬-연동)
+[![Zero Docker](https://img.shields.io/badge/Core-Zero_Docker_%C2%B7_Pure_Stdlib-059669)](#30초-빠른-시작)
+[![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp-에이전트-스킬-및-10줄-python-sdk)
 
-**[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[아키텍처 문서](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 블로그 상세편](docs/BLOG_DRAFT_KO.md)**
+**[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[Changelog](CHANGELOG.md)** · **[아키텍처](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 해설](docs/BLOG_DRAFT_KO.md)**
 
 </div>
 
 ---
 
 <p align="center">
-  <img src="assets/demo.gif" alt="Mories Lite 실행 데모" width="960" />
+  <img src="assets/demo.gif" alt="Mories Lite 터미널 데모" width="920" />
 </p>
-
-## 왜 Mories Lite인가?
-
-Mem0, Zep/Graphiti, Letta, LLM-Wiki 같은 기존 에이전트 메모리 도구는 영구 저장·검색·시간 그래프·Markdown 정리를 대중화했습니다. 하지만 실제 장기 업무와 엔터프라이즈 환경에서는 여전히 **5가지 프로덕션 장애**가 조용히 터집니다.
-
-| 실전 장애 유형 | 일반 Append-Only RAG / 순수 Markdown Wiki | **Mories Lite (Apache-2.0)** |
-|---|---|---|
-| **1. 부정어 검색 붕괴 (Anti-Pink-Elephant)** | `blocked_paths`·*"8080 포트 제외"*를 Dense 쿼리에 넣으면 금지 문서가 1등으로 올라옴 (**Recall@1 `-70.8 ~ -95.8 pp` 붕괴**) | `working_state` 아웃오브밴드 분리 + Fail-Closed **Positive-Intent Guard** (`bge-m3` **`100.0%` R@1 / 유출 `0.0%`**) |
-| **2. 업데이트 체인 구버전 유출** | `LongMemEval-S` `knowledge-update` Top-5의 **`87.2%`**에서 폐기된 구버전 세션이 섞여 나옴 | 양시간 `SUPERSEDES` + **C3 `prune_and_hydrate`** (**`89.7%`** 최신 Top-5, 구버전 유출 **`0%`**, `as_of` 복원 **`85.9%`**) |
-| **3. 미보정 환각 단언** | 검색 Top-K를 통계적 오탐 상한 없이 주입 (`LoCoMo-10` 미보정 **FP `18.0%`**) | 유한 표본 **Split-Conformal NLI 게이트 (`certify`)** (`α=0.01` 실측 **FP `0.5%`**, `DeBERTa-v3` **Precision `97.7%`**) |
-| **4. 스펙 드리프트 & 멀티에이전트 덮어쓰기** | 에이전트 간 상충 스펙이 방치되고, Markdown 위키가 감사 없이 노후화됨 | **0-LLM 결정론적 자가감사(`mories-lite audit`)** (`100%` Precision, 옵션 `--nli`) + `collab_conflict`(`auto_mutated=False`) + **Markdown Wiki View** |
-| **5. 삭제 잔존 & 폴링 토큰 낭비** | SQLite `DELETE` 후에도 `.db` 원시 바이트에 평문 잔존; 크론 폴링은 대기 LLM 토큰 낭비·크래시 시 유실 | 항목별 **AES-256-GCM DEK Crypto-Shredding** (**디스크 평문 `0 bytes`** + 외부 KEK `MORIES_LITE_KEK_B64`) + **0-토큰 HMAC Pull 훅** (**`1.0 ms`**, `manual-ack`) |
-
----
-
-## 실제 공개 벤치마크 실측 결과 (공개 데이터셋 + 실제 신경망 모델)
-
-<p align="center">
-  <img src="assets/benchmarks.png" alt="Mories Lite 공개 벤치마크 요약" width="960" />
-</p>
-
-모든 수치는 Apple Silicon(`mps`) 로컬 환경에서 **실제 신경망 모델**과 **공개 벤치마크(`LoCoMo-10` ACL 2024, `LongMemEval-S` ICLR 2025)**로 직접 측정했으며, 원본 JSON은 [`benchmarks/results/`](benchmarks/results/)에 그대로 공개되어 있습니다.
-
-### 1. 실제 Dense 임베딩 Anti-Pink-Elephant 붕괴 ([`bench_anti_pink_elephant_dense.py`](benchmarks/bench_anti_pink_elephant_dense.py))
-*영/한 운영 제약 시나리오 24건 + 실제 LoCoMo-10 대화 방해문서 80건 (`corpus_size = 128`).*
-
-| 임베딩 모델 | 차원 | 부정어 쿼리 R@1 (유출률) | 정방향 쿼리 R@1 | 붕괴 폭 | Mories Lite 동일 128문서 R@1 (필터 없음) | Mories Lite `working_state` 분리 R@1 (유출률) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`BAAI/bge-m3`** | 1024 | 0.0% (**100.0%**) | 95.8% | **-95.8 pp** | **100.0%** (**0.0%**) | **100.0%** (**0.0%**) |
-| **`all-MiniLM-L6-v2`** | 384 | 4.2% (**95.8%**) | 75.0% (EN 85.0%) | **-70.8 pp** | 75.0% (16.7%) | **95.8%** (**0.0%**) |
-
-> **정직한 측정 범위 주석:** 에이전트가 `blocked_paths`/부정 절을 Dense 쿼리에 결합했을 때의 최악 붕괴 케이스를 실측합니다. `memory_kind` 필터 없는 동일 128문서에서도 소형 영문 모델 `MiniLM`은 정방향 쿼리 시 `16.7%` 유출이 남으며, `blocked_paths`를 `working_state`로 분리하면 유출 `0.0%` · R@1 `95.8%`로 해소됩니다.
-
-### 2. 공개 `LoCoMo-10` Split-Conformal NLI 인증 ([`bench_conformal_locomo.py`](benchmarks/bench_conformal_locomo.py))
-*800쌍 풀 중 **실제 600쌍 채점** (교정 음성 200쌍 + 홀드아웃 테스트 양성 200쌍·하드 네거티브 200쌍, 제로 리키지).*
-
-| 검증 모델 | 설정 | 임계값 | 테스트 Empirical FP | Grounded Recall | Precision | 기권율 |
-|---|---|---:|---:|---:|---:|---:|
-| `BAAI/bge-reranker-v2-m3` | 미보정 (`score > 0`) | `0.0000` | 18.0% (36/200) | 65.0% | 78.3% | 58.5% |
-| `BAAI/bge-reranker-v2-m3` | **Split-Conformal (`α = 0.01`)** | `5.0056` | **0.5% (1/200)** | 8.0% | 94.1% | 95.8% |
-| `DeBERTa-v3-base-mnli-fever-anli` | 미보정 (`log-odds > 0`) | `0.0000` | 5.0% (10/200) | 48.0% | 90.6% | 73.5% |
-| `DeBERTa-v3-base-mnli-fever-anli` | **Split-Conformal (`α = 0.01`)** | `3.3555` | **0.5% (1/200)** | **21.0%** (**2.6×**) | **97.7%** | 89.3% |
-
-### 3. 공개 `LongMemEval-S` `knowledge-update` Belief Revision ([`bench_longmemeval_updates.py`](benchmarks/bench_longmemeval_updates.py))
-*ICLR 2025 `LongMemEval-S` 전체 **78문항 (3,706개 실제 대화 세션)**, `BAAI/bge-m3` (1024d).*
-
-| 지표 (n = 78 멀티세션 업데이트 체인) | 결과 |
-|---|---:|
-| 순수 Dense `bge-m3` Recall@5 (전체 정답 / 최신 세션) | 96.2% / 89.7% |
-| 순수 Dense `bge-m3` Recall@1 (**최신 업데이트 세션**) | **55.1%** |
-| **Append-Only Dense Top-5 구버전 세션 유출률** | **87.2%** (68/78) |
-| **Mories Lite C3 프루닝 최신 Clean Top-5** (`SUPERSEDES`, 유출 `0%`) | **89.7%** (70/78) |
-| **Mories Lite `as_of` 업데이트 이전 트랜잭션 시점 복원 (Top-5)** | **85.9%** (67/78) |
-
-> **정직한 측정 범위 주석:** 순수 Dense는 전체 3,706세션을 대상으로 측정했고, `MoriesLiteStore` C3 프루닝은 문항당 Top-10 Dense 풀 + 정답 체인(`~10~12`세션)에 **Oracle `SUPERSEDES` 계보**를 적용한 저장소·프루닝 게이트 상한 검증입니다(`as_of`는 트랜잭션 시각 `created_at <= as_of` 기준). LLM 기반 업데이트 추출은 SoR과 분리해 두었으며, 운영 스펙 모순은 `mories-lite audit`으로 0-LLM 탐지합니다.
-
-### 4. 포렌식 삭제 · 0-토큰 Pull 훅 · SQLite 내장 FTS5 확장성
-
-| 항목 | 일반 베이스라인 | **Mories Lite** |
-|---|---|---|
-| 삭제 후 `.db` / `-wal` / `-shm` 원시 디스크 평문 잔존 | `naive_plain.db`에 **1건 잔존** | `forget_subject(..., confirmed=True)` 전후 **`0 bytes`** |
-| 1,000건 링: 노이즈 999건 뒤 타깃 1건 SQL pushdown | 전수 페이지 스캔 / 워터마크 유실 | **`1.0 ms`** 단일 조회 · 대기 LLM 토큰 **`0`** · 변조 Fail-Closed |
-| SQLite 내장 **FTS5** + **한·영 BM25** 검색 (`v0.7.0`, 한국어 조사/복합어/기술 ID, 정본 우선순위, 0-bit private 격리) | 일반 `.md` BM25: `44.4%` R@1, 구버전 `100%` 누출 | **`100%` R@1** (일지 50·500건 혼재), 구버전 누출 **`0%`**, 5k 기준 **`0.56 ms`** (`5k 쓰기 2.03s`) |
-
----
-
-## `v0.9.0` 신규 기능: 공유 지식팩 표준 (`mories-lite pack`) & 에이전트 자동 설치 스킬
-
-- **원커맨드 GitHub / HTTPS / 로컬 지식팩 표준 (`mories-lite pack`)**: 팀·연구자가 GitHub에 `manifest.json` + `pack.db`(또는 `pack.bundle.json`) + `README.md` 형태로 지식팩을 올려두면, 로컬 AI 에이전트가 주소 하나로 안전하게 검증·설치할 수 있는 표준 포맷(`mories.knowledge_pack.v1`)을 제공합니다.
-  - `mories-lite pack create`: `active` + `shared_local` 정본 지식(`decision`/`fact`/`synthesis`)만 선별해 새 `VACUUM` 단일 파일 `pack.db`(개인 DB·private·삭제 잔여 데이터·WAL 사이드카 0바이트, **기본값에서 `working_state` 작업기억과 `experience` 일지 자동 제외**, 암호화 DB 기본 차단)와 SHA-256 봉인 `manifest.json`·`README.md`를 생성합니다. 프로젝트 이력/인수인계나 선택 공유 시 `--include-experience`, `--include-working-states`, `--exclude-superseded`, `--exclude-external-packs`, `--doc-types`, `--include-tags`, `--include-ids`로 정밀 선택할 수 있습니다.
-  - **로컬 대시보드(`mories-lite ui`) 지식팩 내보내기·불러오기·볼트 마이그레이션 빌더**: 대시보드의 완전 읽기 전용 보안(쓰기 API 0개·CSRF 0%)을 유지한 채, 사람이 화면에서 기억을 체크박스·필터로 선택하거나 로컬 Obsidian/LLM-Wiki/R&D 폴더를 브라우저에서 미리보기(`webkitdirectory`, 업로드 0바이트·프로파일 자동 감지)하면 단일 따옴표 이스케이프 CLI 명령과 **에이전트 지시 프롬프트**를 1클릭 복사해 에이전트가 **내보내기(`pack create`) · 불러오기(`pack verify/install`) · 0-LLM 볼트 마이그레이션(`pipeline`/`import-graph`)**을 자동 수행하게 할 수 있습니다.
-  - `mories-lite pack verify <github-url-or-path>` & `mories-lite pack install <github-url-or-path>`: GitHub 저장소/트리/파일 URL과 HTTPS `manifest.json`/`.bundle.json`, SHA-256 고정 `.db` URL을 지원하며 **HTTPS 전용**, **공인 IP 고정 SSRF·DNS 리바인딩 차단**, **리다이렉트 검증**, **스트리밍 용량 제한**, **`manifest_sha256` + `artifact.sha256` + `size_bytes` 무결성 검증**, **`--dry-run` 미리보기**, `pack:<이름>` 출처 태깅 및 설치 후 0-LLM 모순 감사를 자동 수행합니다.
-  - `mories-lite pack list`: 현재 DB에 설치된 외부 지식팩 목록과 항목·문서 유형 통계를 조회합니다.
-- **번들 [`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md) `v0.9.0` 업그레이드**: Claude Code·Codex·Cursor·Antigravity가 GitHub 지식팩 주소를 받았을 때의 표준 절차(`pack verify` → `--dry-run` → `pack install` → 모순 보고), `tag="pack:..."`/`doc_type`/`expand_hops` 그래프 검색, `source_file:line_start-line_end` 출처 필수 인용 규칙을 내장했습니다.
-
-## `v0.8.0`: 공유 `.db` 병합 (`merge-db`) & 로컬 읽기 전용 대시보드 (`ui`)
-
-- **안전한 `.db` · JSON 지식팩 공유/병합 (`merge-db`, `import --source-pack`)**: 회사·동료의 Mories Lite `.db` 파일을 **완전 읽기 전용**(`?mode=ro`, `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`, `shared_local` 전용, 암호화 소스 DB 차단)으로 열어 `SUPERSEDES`/`CONTRADICTS`/`RELATED_TO` 관계와 함께 멱등 병합합니다. 모든 항목에 `source_pack`·`pack:<이름>` 태그·원본 DB SHA-256 출처를 자동 부착하고 `working_state`는 `pack/<이름>/...`로 격리하며, 병합 직후 내 기존 결정문과의 모순 여부를 0-LLM `audit`으로 자동 점검합니다.
-- **로컬 메모리 현황 대시보드 & 실시간 검색 UI (`mories-lite ui`)**: 외부 CDN·의존성 0개의 순수 stdlib 로컬 웹 화면(`127.0.0.1` 루프백 전용, `GET`/`HEAD` 읽기 전용, DNS 리바인딩 `Host` 차단, 엄격한 CSP, `textContent` DOM 렌더링, 암호화 DB 기본 차단)으로 프로젝트별 KPI·문서 유형·공유 팩·0-LLM 모순 현황과 한·영 BM25 검색(`doc_type`/`tag`/`C3`/`expand_hops=1..2` 연관 그래프 및 출처 카드)을 한눈에 조회할 수 있습니다.
-
-## `v0.7.0` 신규 기능: 범용·R&D 문서 자동 추출, 관계 그래프 & 0-LLM 마이그레이션
-
-`Mories Lite v0.7.0`은 AI 에이전트 메모리 원장뿐 아니라 **일반 문서·옵시디언·R&D(논문·특허·보고서·지식·이력·일지) 지식베이스**로도 외부 의존성과 LLM 호출 없이 바로 동작합니다.
-
-- **한·영 Okapi BM25 + 정본 우선 랭킹**: 기본 `recall()`에서 한국어 조사(`게이트웨이는`/`API는`)·복합어·기술 ID(`ISO-26262`, `v2.84`)를 지원하고, 수백 건의 최신 일일 로그(`experience`)가 쌓여도 핵심 `decision`/`fact`가 1순위를 유지합니다 (`shared_local` 전용 FTS5로 타 에이전트 private 항목 0-bit 오라클 차단).
-- **프론트매터 없는 일반 `.md`/`.txt` 자동 추출 (`--profile rd|obsidian|llm-wiki|claude-md`)**: 문서 유형(`paper`/`patent`/`report`/`decision`/`knowledge`/`history`/`log`), 인라인 `#태그`, `Key: Value`/2열 속성표, **다열 실험표**(`metadata.tables`), **LaTeX 수식**(`$$...$$`, `\begin{equation}`, 인라인 수식 → `metadata.formulas`), **물리 수치·단위**(`8.4 mS/cm`, `520°C`, `215 mAh/g` → `metadata.measurements`), **그래프/그림 참조**(`![Fig. 3](...)` → `metadata.figures`), DOI/arXiv/특허·규격 ID, 정확한 **`source_file`, `line_start`~`line_end`, `page` 출처 좌표**를 자동 추출합니다. 8,000자 분할 시 표와 수식 블록 중간이 잘리지 않도록 **블록 보호 청킹**을 적용하며, MCP 지침에 출처 필수 인용 규칙(`PROVENANCE RULE`)을 내장했습니다.
-- **`RELATED_TO` 관계 그래프 & `expand_hops=1..2` 동시 검색**: `[[WikiLink]]`, 볼트 내부 상대 링크(`[참고](../papers/foo.md)`), 공유 식별자/희귀 태그를 `RELATED_TO` 엣지로 자동 연결하고(`SUPERSEDES`/`CONTRADICTS` C3 프루닝과 완전 분리), `doc_type`/`tag` 필터 및 `related_items` 1~2홉 연관 검색을 지원합니다.
-- **0-LLM 마이그레이션 파이프라인 & 오프라인 그래프 연동**: `import-wiki` / `import-graph` / `export-graph` / `pipeline`으로 Obsidian, LLM-Wiki, `CLAUDE.md`(부정 제약 → `working_state.blocked_paths` 자동 분리), Neo4j APOC JSONL, Cypher, GraphML(XXE 차단), JSON-LD를 런타임 드라이버 없이 오프라인으로 입출력합니다.
-
----
 
 ## 30초 빠른 시작
 
-### 설치
+핵심 메모리 원장, 한·영 조사 BM25, 양시간 계보(`SUPERSEDES`), 0-LLM 자가감사, 공유 지식팩(`pack`), 0-토큰 Pull 훅, 로컬 읽기 전용 대시보드(`ui`)가 **순수 Python 3.10+ 표준 라이브러리(`dependencies = []`, Zero Docker)**만으로 즉시 동작합니다.
 
 ```bash
-# 코어 설치 (Zero Docker, 외부 필수 의존성 0개 — 순수 Python 3.10+ 표준 라이브러리)
-pip install mories-lite
+# 1) 설치 (Claude Code / Cursor / Codex 연동 시 [mcp] 포함)
+pip install "mories-lite[mcp]"
 
-# 선택 기능별 설치:
+# 2) 프로젝트별 격리 SQLite WAL DB 생성 & 워크스페이스 바인딩
+mories-lite project init my-app --bind-cwd
+mories-lite setup claude-code --project my-app     # cursor | codex 지원
+
+# 3) 로컬 읽기 전용 대시보드 열기 (기억 검색 · 지식팩 내보내기/불러오기 · 볼트 마이그레이션 빌더)
+mories-lite ui --project my-app --open
+```
+
+<details>
+<summary>선택 기능별 설치 및 <code>uvx</code> 무설치 MCP 실행</summary>
+
+```bash
+pip install mories-lite              # 순수 Python 3.10+ 표준 라이브러리 코어 (외부 의존성 0개)
 pip install "mories-lite[mcp]"       # 7-툴 stdio FastMCP 서버
-pip install "mories-lite[crypto]"    # AES-256-GCM DEK Crypto-Shredding + 외부 KEK 래핑
-pip install "mories-lite[local-ml]"  # 로컬 오프라인 bge-m3 + DeBERTa-v3 / bge-reranker
+pip install "mories-lite[crypto]"    # 항목별 AES-256-GCM DEK 포렌식 소각 + 외부 KEK 래핑
+pip install "mories-lite[local-ml]"  # 선택적 로컬 오프라인 bge-m3 + DeBERTa-v3 / bge-reranker
 pip install "mories-lite[dev]"       # Pytest 테스트 스위트
 
 # uvx 무설치 MCP 즉시 실행:
 uvx --from "mories-lite[mcp]" mories-lite serve
 ```
+</details>
 
-### CLI 한눈에 보기
+---
+
+## 1분 만에 보는 3대 핵심 워크플로우
+
+### 1. 장기 코딩 에이전트 (Claude Code / Cursor / Codex)
+```bash
+mories-lite project init my-app --bind-cwd
+mories-lite setup claude-code --project my-app
+mories-lite prime --project my-app        # SessionStart <50ms 0-LLM 자동 주입 (<untrusted_recalled_memory>)
+mories-lite audit --project my-app        # 포트·타임아웃·버전·극성 모순 0-LLM 결정론 감사
+```
+
+### 2. Obsidian / LLM-Wiki · R&D 마크다운 노트 — *사람은 Markdown, 에이전트는 SQLite*
+기존 옵시디언 볼트나 마크다운 폴더는 한 글자도 건드리지 않습니다. Mories Lite가 **LLM 토큰 0**으로 구조화·인덱싱·모순 감사를 맡고, 필요할 때 언제든 `[[WikiLink]]`가 살아있는 깨끗한 Markdown 위키(`wiki-export`)로 돌려줍니다.
+
+```text
+Your Obsidian / LLM-Wiki (.md / .txt)
+  ──[0-LLM pipeline (비파괴 수집)]─────▶ Mories Lite (SQLite WAL: C3 진실원장 · 감사 · MCP · 로컬 UI)
+  ──[wiki-export / pack create]────────▶ 깔끔한 Obsidian 위키 뷰 & GitHub 1줄 지식팩 공유
+```
 
 ```bash
-# 1) 프로젝트별 격리 DB 생성 & 워크스페이스 바인딩 (catalog.db 없음)
-mories-lite project init my-app --bind-cwd
-mories-lite projects
+mories-lite pipeline --from-wiki='./my-obsidian-vault' --profile='obsidian' --project='my-app' --dry-run
+mories-lite pipeline --from-wiki='./my-rd-md-notes' --profile='rd' --project='my-rd' --wiki-out='./clean-wiki'
+```
+*(안내: `importers`는 `.md`/`.txt` 전용입니다. PDF/DOCX 논문·특허는 `markitdown` 등으로 Markdown 변환 후 수집하세요.)*
 
-# 2) 0-LLM 라이프사이클 훅 (Claude Code / Cursor / Codex)
-mories-lite setup claude-code --project my-app
-mories-lite prime --project my-app            # SessionStart 자동 주입 (<50ms, 0 LLM 토큰)
-mories-lite pre-compact --project my-app      # 압축 직전 체크포인트 리마인드 + 0-LLM 모순 경고
+### 3. GitHub 기반 공유 지식팩 (`mories-lite pack`)
+팀·연구실의 `shared_local` 정본 지식만 깨끗하게 추출해(`personal.db`, 비공개 항목, `working_state`, `experience` 일지, `subject_id`, 시크릿은 **기본 자동 제외**) GitHub에 올리면, 다른 로컬 에이전트가 URL 한 줄로 검증·병합합니다.
 
-# 3) 자가감사 · Obsidian Markdown Wiki · 개인 교훈 승격 · In-DB 컴팩트
-mories-lite audit --project my-app --auto-link
-mories-lite audit --project my-app --nli      # 오프라인 로컬 DeBERTa-v3 의미 모순 감사
-mories-lite wiki-export --project my-app --out ./memory-wiki --include-superseded
-mories-lite promote <item_id> --from-project my-app
-mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
+```bash
+# 배포자: VACUUM 단일 파일 pack.db + SHA-256 봉인 manifest.json + README.md 생성
+mories-lite pack create --project='my-rd' --name='company-rd' --out='./company-rd-pack'
 
-# 4) 0-LLM 마이그레이션 · 공유 지식팩 표준 (`v0.9.0`) · 로컬 대시보드 UI
-mories-lite import-wiki --dir ./my-obsidian-wiki --project my-app --dry-run
-mories-lite pipeline --from-wiki ./my-rd-docs --profile rd --project my-rd --wiki-out ./clean-wiki --graph-out ./rd_graph.cypher
-mories-lite import-wiki --dir ./CLAUDE.md --profile claude-md --project my-app
-mories-lite import-graph --in ./neo4j_apoc.jsonl --project my-app
-mories-lite export-graph --project my-app --format cypher --out ./mories_graph.cypher
-mories-lite pack create --out ./dist/company-rd-pack --name company-rd --project my-rd --title "Company R&D Pack"
-mories-lite pack verify https://github.com/your-org/company-rd-pack
-mories-lite pack install https://github.com/your-org/company-rd-pack --project my-rd --dry-run
-mories-lite pack install https://github.com/your-org/company-rd-pack --project my-rd
-mories-lite pack list --project my-rd
-mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd --dry-run
-mories-lite ui --project my-rd --port 18480 --open
-
-# 5) 0-토큰 Pull 훅 CLI (별도 mories_event_hooks.sqlite3 버스) & 1-커맨드 Full 승급
-mories-lite hook register --name team-bus --event-types agent_handoff
-mories-lite migrate --from-project my-app --to-full https://mories.internal --dry-run
+# 수신자 / 에이전트: HTTPS 전용 · 공인 IP SSRF 차단 · SHA-256 검증 · 0-LLM 모순 감사
+mories-lite pack verify 'https://github.com/your-org/company-rd-pack'
+mories-lite pack install 'https://github.com/your-org/company-rd-pack' --project='my-rd' --dry-run
+mories-lite pack install 'https://github.com/your-org/company-rd-pack' --project='my-rd'
 ```
 
 ---
 
-## MCP 및 에이전트 스킬 연동
+## 경쟁 도구 대비 한눈에 보기
 
-**MCP (`mories-lite serve`, 7개 툴)**로 실행 계층을 연결하고, **[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)**로 에이전트 운영 규칙(Turn-0 `reflect`, 정방향 검색, `SUPERSEDES` 계보, 종료 시 `audit`·`wiki_export`)을 함께 적용하는 것을 권장합니다.
+| 항목 | 일반 Vector RAG | Mem0 / Zep (Graphiti) | Raw Obsidian / LLM-Wiki | **Mories Lite (Apache-2.0)** |
+|---|---|---|---|---|
+| **인프라 · 설치** | Vector DB + API | Docker / Cloud / Graph DB | 로컬 `.md` 파일 | **Zero Docker · 단일 SQLite WAL (Stdlib 코어)** |
+| **구버전 스펙 처리** | 누적 저장 (구버전 누출) | 쓰기마다 LLM 추출/병합 | 수동 / LLM 재작성 | **양시간 `SUPERSEDES` + C3** (명시적 엣지 기준 구버전 `0%`) |
+| **유지보수 LLM 비용** | 중~높음 | 높음 (쓰기마다 LLM 호출) | 높음 (위키 정리마다 호출) | **0-LLM** 수집·그래프·스펙 감사·Turn-0 주입 |
+| **Obsidian / Markdown 연동** | 미지원 | 미지원 | 네이티브 에디터 | **비파괴 양방향 연동 + `wiki-export` + 라인 출처** |
+| **부정 제약 검색 안전성** | 붕괴 (`-70~95 pp` R@1) | 밀집 검색 무방비 | 키워드 검색만 | **`working_state` 분리 + Positive-Intent Guard** |
+| **로컬 보안 · 포렌식 삭제** | 디스크 평문 잔존 | 논리 삭제 | 파일 삭제 | **Fail-Closed 보안 + AES-256-GCM DEK (`0 bytes`)** |
+| **팀 · GitHub 지식 공유** | 어려움 | 클라우드/테넌트 종속 | 폴더 통째 복사 | **GitHub 1줄 SHA-256 검증 지식팩 (`pack`)** |
 
-`mories-lite setup claude-code --project my-app`으로 `mcpServers` + `SessionStart`(`prime`) / `PreCompact`(`pre-compact`) 설정을 바로 생성할 수 있습니다:
+---
 
+## 핵심 기능 4대 축
+
+1. **양시간 진실 원장 & 한·영 BM25 (`store.py`, `c3_gate.py`)**
+   - `SUPERSEDES`/`CONTRADICTS` 계보, 다중 홉 `c3_mode="prune_and_hydrate"` 최신 본 복원, `as_of` 과거 시점 조회 지원.
+   - `working_state` JSON(`<= 2 KiB`)을 검색 공간과 물리 분리해 Pink-Elephant 검색 붕괴를 방지하며, 기본 내장 한·영 BM25가 한국어 조사·기술 ID(`ISO-26262`, `v2.84`)·정본(`decision`/`fact`) 우선순위를 처리합니다.
+2. **0-LLM 볼트 마이그레이션 · 자동 구조화 & 읽기 전용 로컬 UI (`importers.py`, `pipeline.py`, `web_ui.py`)**
+   - 프론트매터 없는 `.md`/`.txt`에서도 `doc_type`, `#태그`, 속성, 다열 표, LaTeX 수식, 물리 수치/단위, 그림 경로, DOI/arXiv/특허 ID, `source_file:line_start-line_end` 출처를 결정론적으로 추출(표·수식 블록 보호 청킹 + `RELATED_TO` 1~2홉 그래프 검색).
+   - `mories-lite ui`는 쓰기 API 0개(`GET`/`HEAD` 전용 · `POST` `405` · 루프백 전용 · 외부 CDN 0개 · 엄격 CSP)의 **완전 읽기 전용** 대시보드로, **Export Pack · Import Pack · Migrate Docs/Vault**(브라우저 `webkitdirectory` 클라이언트 폴더 미리보기, 업로드 0바이트) CLI·에이전트 프롬프트를 1클릭 생성합니다.
+3. **공유 지식팩 표준 & 오프라인 그래프 연동 (`pack.py`, `migration.py`, `graph_interop.py`)**
+   - `pack create`는 기본값에서 비공개·작업기억(`working_state`)·일지(`experience`)·`subject_id`·시크릿을 자동 제외하며, 프로젝트 인수인계나 선택 공유 시 `--include-experience`, `--include-working-states`, `--exclude-superseded`, `--doc-types`, `--include-tags`, `--include-ids` 옵션을 제공합니다.
+   - `pack verify`/`install`은 HTTPS/TLS `>= 1.2`, 공인 IP 고정 SSRF/DNS 리바인딩 방어, 단일 fd 로컬 복사(미검증 `-wal` 차단), 설치 후 0-LLM 모순 감사를 강제합니다. Neo4j APOC JSONL · Cypher · GraphML(XXE 차단) · JSON-LD 오프라인 입출력을 드라이버 0개로 지원합니다.
+4. **Fail-Closed 로컬 보안 · 포렌식 소각 & 0-토큰 Pull 훅 (`hooks.py`, `hook_waiter.py`, `conformal.py`)**
+   - 선택적 항목별 AES-256-GCM DEK Crypto-Shredding(`forget_subject(..., confirmed=True)` 후 원시 디스크 `0 bytes`, 외부 `MORIES_LITE_KEK_B64` 지원), HMAC-SHA256 검증 0-토큰 Pull 훅(`flock` + `manual-ack`), 선택적 Split-Conformal NLI 검증(`certify`, `[local-ml]`).
+
+---
+
+## 실측 벤치마크 요약
+
+<p align="center">
+  <img src="assets/benchmarks.png" alt="Mories Lite 실측 벤치마크" width="920" />
+</p>
+
+| 벤치마크 (공개 데이터셋 + 실제 신경망 모델) | 베이스라인 | **Mories Lite** | 정직한 측정 범위 주석 |
+|---|---|---|---|
+| **Anti-Pink-Elephant 붕괴** (`BAAI/bge-m3`, 128건) | `0.0%` R@1 (`100%` 누출) | **`100.0%` R@1 (`0.0%` 누출)** | `working_state` 분리 + Positive-Intent Guard |
+| **LongMemEval-S `knowledge-update`** (`n=78`, `bge-m3`) | Top-5 구버전 `87.2%` 누출 | **`89.7%` 최신 Clean (`0%` 누출) · `85.9%` `as_of`** | **명시적/Oracle `SUPERSEDES` 엣지** 전제 평가 |
+| **LoCoMo-10 Split-Conformal NLI** (`DeBERTa-v3`, `α=0.01`) | 미보정 `5.0%`~`18.0%` FP | **`0.5%` Empirical FP (`97.7%` 정밀도)** | 선택적 `[local-ml]` + 보정 필요 (**기권율 `89.3%` / Recall `21.0%`**) |
+| **한·영 BM25 + 정본 우선순위** (일지 50~500건 혼재) | 일반 `.md` BM25: `44.4%` R@1, 구버전 `100%` | **`100%` R@1 (`9/9`), 구버전 `0%`, `0.56 ms` @ 5k** | 기본 순수 stdlib 설치(신경망 의존성 0) |
+| **포렌식 소각 & 0-토큰 Pull 훅** (1,000건 링) | `DELETE` 후 디스크 평문 잔존 | **`0 bytes` · `1.0 ms` 적중 · 대기 LLM 토큰 `0`** | AES-256-GCM DEK (`[crypto]`) + SQLite WAL pushdown |
+
+<details>
+<summary>세부 벤치마크 표 및 재현 스크립트 (<code>benchmarks/results/</code>)</summary>
+
+모든 수치는 Apple Silicon(`mps`)에서 공개 데이터셋(`LoCoMo-10` ACL 2024, `LongMemEval-S` ICLR 2025)으로 직접 측정했으며 원시 JSON 결과는 [`benchmarks/results/`](benchmarks/results/)에 커밋되어 있습니다.
+
+1. **Anti-Pink-Elephant (`bench_anti_pink_elephant_dense.py`, 한·영 24시나리오 + LoCoMo-10 80건)**:
+   - `BAAI/bge-m3`: 부정절 R@1 `0.0%` (`100%` 누출) → Mories Lite `working_state` `100.0%` R@1 (`0.0%` 누출).
+   - `all-MiniLM-L6-v2`: 부정절 R@1 `4.2%` (`95.8%` 누출) → Mories Lite `working_state` `95.8%` R@1 (`0.0%` 누출).
+2. **Split-Conformal NLI (`bench_conformal_locomo.py`, `n_cal=200` 음성, `n_test=200+200`)**:
+   - `BAAI/bge-reranker-v2-m3`: 미보정 `18.0%` FP → `α=0.01` `0.5%` FP (`94.1%` 정밀도, `8.0%` 재현율, `95.8%` 기권).
+   - `DeBERTa-v3-base-mnli-fever-anli`: 미보정 `5.0%` FP → `α=0.01` `0.5%` FP (`97.7%` 정밀도, `21.0%` 재현율, `89.3%` 기권).
+3. **LongMemEval-S `knowledge-update` (`bench_longmemeval_updates.py`, 78체인 / 3,706세션)**:
+   - 순수 Dense `bge-m3`: 최신 Top-5 `89.7%`이나 구버전 세션 `87.2%` 유출.
+   - Mories Lite C3 (Oracle `SUPERSEDES`): 최신 Clean Top-5 `89.7%` (유출 `0%`), `as_of` 복원 `85.9%`.
+</details>
+
+---
+
+## MCP, 에이전트 스킬 및 10줄 Python SDK
+
+### Claude Code / Cursor / Codex 연동 (`7`개 고정 MCP 도구)
 ```json
 {
   "mcpServers": {
     "mories-lite": {
       "command": "uvx",
       "args": ["--from", "mories-lite[mcp]", "mories-lite", "serve"],
-      "env": {
-        "MORIES_LITE_PROJECT": "my-app"
-      }
+      "env": { "MORIES_LITE_PROJECT": "my-app" }
     }
   },
   "hooks": {
-    "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "mories-lite prime --project my-app" }] }
-    ],
-    "PreCompact": [
-      { "hooks": [{ "type": "command", "command": "mories-lite pre-compact --project my-app" }] }
-    ]
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "mories-lite prime --project my-app" }] }],
+    "PreCompact": [{ "hooks": [{ "type": "command", "command": "mories-lite pre-compact --project my-app" }] }]
   }
 }
 ```
+[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)를 `~/.claude/skills/mories-lite/SKILL.md` (또는 `~/.agents/skills/mories-lite/SKILL.md`)에 복사해 함께 사용하세요.
 
-- **프로젝트별 격리 (`v0.6.0`)**: `~/.mories/lite/projects/<slug>.db`와 전역 `~/.mories/lite/personal.db`를 분리 유지하며, 사용자 소유 `0600` `bindings.json`만 신뢰합니다 *(레포 내 설정 파일 미신뢰)*. `mories-lite prime`은 0-LLM·`<50 ms`로 C3 최신 결정 + `working_state` + `[Personal Guardrails]`를 `<untrusted_recalled_memory>` 래핑으로 안전하게 주입합니다.
-- **제공 7-툴 (상한 불변)**: `mories_lite_status`, `mories_lite_index` (`index`/`reflect`/`upsert_synthesis`/`audit`/`wiki_export`/세션/핸드오프), `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item` (`detail`/`revoke`/`link_relation`/`unlink_relation`/`shred`/`forget_subject`/`promote_to_personal`), `mories_lite_export`.
-- **스킬 적용**: [`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)를 사용 중인 에이전트 스킬 폴더(예: `~/.agents/skills/mories-lite/SKILL.md` 또는 `.claude/skills/mories-lite/SKILL.md`)에 복사하세요.
+- **7개 MCP 도구**: `mories_lite_status`, `mories_lite_index`, `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
+- **4-Way Memory Taxonomy**: 활성 진실(`fact`/`decision` + `SUPERSEDES`) · 문서 지식(`corpus` 레인) · 작업 이력(`experience`/`lite_sessions`) · 에이전트 작업상태(`working_state` JSON `<= 2 KiB`).
+
+### Python SDK (10줄)
+```python
+from mories_lite import MoriesLiteStore, audit_store_conflicts, export_markdown_wiki
+
+store = MoriesLiteStore("~/.mories/lite/mories_lite.db", local_ml_mode="off")
+v1 = store.remember("결제 게이트웨이 포트 8080 사용", memory_kind="decision", valid_time="2026-01-01T00:00:00Z")
+v2 = store.remember("결제 게이트웨이 TLS 1.3 포트 9443 변경", memory_kind="decision",
+                    valid_time="2026-03-01T00:00:00Z", supersedes_item_id=v1["item_id"])
+
+res = store.recall("결제 게이트웨이는 몇 번 포트인가요?", c3_mode="prune_and_hydrate")
+audit = audit_store_conflicts(store, auto_link_contradicts=True)
+export_markdown_wiki(store, "./memory-wiki", include_superseded=True)
+store.close()
+```
+
+<details>
+<summary>전체 CLI 치트시트 (프로젝트 · 지식팩 · 볼트/그래프 · 훅 · 보정 · Full 승급)</summary>
+
+```bash
+# 프로젝트 & 라이프사이클
+mories-lite project init my-app --bind-cwd
+mories-lite projects
+mories-lite prime --project my-app
+mories-lite pre-compact --project my-app
+mories-lite promote <item_id> --from-project my-app
+mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
+
+# 공유 지식팩 & 직접 .db 병합
+mories-lite pack create --project my-rd --name team-rd --out ./team-rd-pack [--include-experience] [--include-working-states]
+mories-lite pack verify 'https://github.com/org/team-rd-pack'
+mories-lite pack install 'https://github.com/org/team-rd-pack' --project my-rd --dry-run
+mories-lite pack list --project my-rd
+mories-lite merge-db --from ./colleague.db --project my-rd --source-pack colleague --dry-run
+
+# 볼트/그래프 마이그레이션 & 자가감사
+mories-lite pipeline --from-wiki ./vault --profile obsidian --project my-app --wiki-out ./clean-wiki --graph-out ./graph.cypher
+mories-lite import-wiki --dir ./CLAUDE.md --profile claude-md --project my-app
+mories-lite import-graph --in ./neo4j_apoc.jsonl --project my-app
+mories-lite export-graph --project my-app --format cypher --out ./graph.cypher
+mories-lite audit --project my-app --auto-link [--nli]
+
+# 0-토큰 Pull 훅, Split-Conformal 보정 & Mories Full 승급
+mories-lite hook register --name team-bus --event-types agent_handoff
+mories-lite calibrate --negatives ./domain_negatives.jsonl --out ~/.mories/lite/calibration.json
+mories-lite migrate --from-project my-app --to-full https://mories.internal --dry-run
+```
+</details>
 
 ---
 
-## 정직한 범위 및 라이선스
+## 명확한 비목표 (Explicit Non-Goals)
 
-- **단일 노드 SQLite WAL**: 내장 FTS5로 평문 2만 건까지 밀리초대(`0.13~1.02 ms`, 하이브리드 `38.4 ms`, 5k 연속 쓰기 `~2.2s`, R@1 `100%`)를 지원합니다. 수십만 건 분산 ANN(pgvector/Qdrant/RaBitQ), Neo4j 온톨로지, 외부 Vault KMS, Ed25519 PoP/RBAC 멀티테넌시가 필요해지면 `mories-lite migrate --from-project <slug> --to-full <url>`로 무손실 승급할 수 있습니다.
-- **암호화 모델**: `crypto_enabled=True`는 삭제 후 복구 차단(DEK Crypto-Shredding, `0 bytes`)을 보장하며, 활성 `.db` 파일 탈취까지 방어하려면 32바이트 외부 KEK(`MORIES_LITE_KEK_B64` / `kek_bytes=`)를 전달해 DEK를 AES-256-GCM 래핑하세요.
-- **라이선스**: **Apache License 2.0** — [LICENSE](LICENSE) 참조.
+Mories Lite는 의도적으로 **지루하고, 결정론적이며, 로컬 우선인 원장**을 지향합니다:
+- **내장 LLM 자동 추출 / 추론 엔진이 아님**: 쓰기 시 LLM API를 호출하지 않습니다. 호스트 코딩 에이전트가 이미 LLM을 갖고 있으며, Mories Lite는 0-LLM `possible_supersedes_candidates` 힌트와 결정론적 진실 원장 역할에 집중합니다.
+- **PDF / Office 바이너리 파서가 아님**: 순수 stdlib(`dependencies = []`)과 파서 CVE 차단을 위해 `importers.py`는 `.md`/`.txt`만 처리합니다(파일당 512 KiB). PDF/DOCX는 `markitdown`·`docling` 등으로 변환 후 수집하세요.
+- **Obsidian 에디터 대체재가 아님**: `mories-lite ui`는 브라우저 쓰기 공격면 0%를 위해 의도적으로 **완전 읽기 전용**입니다. 글쓰기는 Obsidian에서, 에이전트 기억 관리는 Mories Lite에서 분업하세요.
+- **분산 멀티테넌트 서버가 아님**: SQLite WAL 기반 단일 머신 스토리지(`~2만~5만` 건 규모)입니다. 대규모 멀티테넌트 RBAC·PostgreSQL+pgvector ANN·KMS/Vault가 필요하면 `mories-lite migrate`로 Mories Full로 승급하세요.
+- **기본 설치 vs 선택적 ML**: 기본 `pip install mories-lite`는 순수 stdlib BM25+FTS5(`local_ml_mode="off"`)로 동작하며, `bge-m3` 밀집 검색과 Split-Conformal NLI `certify()`는 `[local-ml]` 추가 설치 및 도메인 보정이 필요합니다(`α=0.01`에서 높은 기권율 전제).
+
+---
+
+## 라이선스
+
+Apache License 2.0 — [`LICENSE`](LICENSE) 참조.

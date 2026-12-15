@@ -30,29 +30,41 @@ ALLOWED_LOCAL_ML_MODES: frozenset[str] = frozenset({"off", "auto", "embedded"})
 MAX_EMBED_INPUT_CHARS = 16_384
 
 
+def _has_symlink_ancestor(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    for anc in path.parents:
+        if str(anc) in ("/var", "/tmp", "/etc"):
+            continue
+        if anc.is_symlink():
+            return True
+    return False
+
+
 def _resolve_hf_local_snapshot(model_name: str) -> Optional[Path]:
     """Return local directory or cached HuggingFace Hub snapshot path without network I/O."""
     raw = str(model_name or "").strip()
-    if not raw or "\x00" in raw:
+    if not raw or "\x00" in raw or ".." in Path(raw).parts:
         return None
     direct = Path(raw).expanduser()
-    if direct.is_dir() and not direct.is_symlink():
+    if direct.is_dir() and not _has_symlink_ancestor(direct):
         if (direct / "config.json").is_file() or (direct / "model.onnx").is_file():
             return direct.resolve()
     cache_dir_name = "models--" + raw.replace("/", "--")
     hub_root = Path(os.environ.get("HF_HUB_CACHE") or (Path.home() / ".cache" / "huggingface" / "hub"))
     snap_root = hub_root / cache_dir_name / "snapshots"
-    if snap_root.is_dir():
+    if snap_root.is_dir() and not _has_symlink_ancestor(snap_root):
         snaps = sorted(
-            [d for d in snap_root.iterdir() if d.is_dir() and (d / "config.json").is_file()],
+            [d for d in snap_root.iterdir() if d.is_dir() and not d.is_symlink() and (d / "config.json").is_file()],
             key=lambda d: d.stat().st_mtime,
             reverse=True,
         )
+        allow_pickle = os.environ.get("MORIES_LITE_ALLOW_PICKLE_WEIGHTS", "0").strip().lower() in ("1", "true", "yes")
         for snap in snaps:
             if (
-                (snap / "pytorch_model.bin").is_file()
-                or (snap / "model.safetensors").is_file()
+                (snap / "model.safetensors").is_file()
                 or (snap / "model.onnx").is_file()
+                or (allow_pickle and (snap / "pytorch_model.bin").is_file())
             ):
                 return snap.resolve()
     return None
@@ -62,8 +74,8 @@ def _validate_onnx_dir(onnx_dir: Optional[str | Path]) -> Optional[Path]:
     if onnx_dir is None or not str(onnx_dir).strip():
         return None
     p = Path(str(onnx_dir).strip()).expanduser()
-    if p.is_symlink():
-        raise ValueError("onnx_model_dir must not be a symlink")
+    if ".." in p.parts or _has_symlink_ancestor(p):
+        raise ValueError("onnx_model_dir must not contain '..' or symlinks")
     resolved = p.resolve()
     if not resolved.is_dir():
         raise ValueError(f"onnx_model_dir does not exist: {resolved}")
@@ -208,8 +220,9 @@ class LocalEmbeddedEmbedder:
                     dev = "mps"
                 else:
                     dev = "cpu"
+            allow_pickle = os.environ.get("MORIES_LITE_ALLOW_PICKLE_WEIGHTS", "0").strip().lower() in ("1", "true", "yes")
             tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True)
-            mdl = AutoModel.from_pretrained(str(snap), local_files_only=True)
+            mdl = AutoModel.from_pretrained(str(snap), local_files_only=True, use_safetensors=(not allow_pickle))
             mdl.eval()
             mdl.to(dev)
             self._hf_engine = (tok, mdl, dev)

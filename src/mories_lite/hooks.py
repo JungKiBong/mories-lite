@@ -189,10 +189,12 @@ def _compute_event_mac(hmac_key: bytes, owner: str, payload: Mapping[str, Any]) 
     else:
         # v1.3+: sign EVERY payload field except transport/verification envelope keys
         # (covers reason, namespace_epoch, revision, caller_id, memory_kind, etc.).
-        canonical_obj = {"owner": owner}
+        # Force canonical_obj["owner"] AFTER payload copy so payload["owner"] can NEVER override owner binding.
+        canonical_obj = {}
         for k, v in payload.items():
             if k not in _NON_MAC_ENVELOPE_KEYS:
                 canonical_obj[k] = v
+        canonical_obj["owner"] = owner
     msg = json.dumps(canonical_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()
 
@@ -510,15 +512,60 @@ class EventHookStore:
         if is_enterprise_strict():
             _resolve_hook_hmac_key(self.db_path)
 
+    def _chmod_db_family_0600(self) -> None:
+        for p in (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-shm")):
+            try:
+                if p.exists() and not p.is_symlink():
+                    os.chmod(p, 0o600)
+            except OSError:
+                pass
+
     def _connect(self, *, readonly_pragmas: bool = False) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        try:
+            os.chmod(self.db_path.parent, 0o700)
+        except OSError:
+            pass
+        if not self.db_path.exists():
+            try:
+                fd = os.open(
+                    str(self.db_path),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                os.close(fd)
+            except FileExistsError:
+                pass
+            except OSError:
+                pass
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
         if not readonly_pragmas:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA secure_delete=ON")
+            self._chmod_db_family_0600()
         return conn
+
+    def _write_tx(self, conn: sqlite3.Connection):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _cm():
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                self._chmod_db_family_0600()
+
+        return _cm()
 
     def _ensure_initialized(self) -> None:
         if self._path_key in _INITIALIZED_DB_PATHS and self.db_path.is_file():
@@ -528,7 +575,7 @@ class EventHookStore:
                 return
             conn = self._connect()
             try:
-                with conn:
+                with self._write_tx(conn):
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS memory_hooks (
@@ -885,7 +932,7 @@ class EventHookStore:
 
         conn = self._connect()
         try:
-            with conn:
+            with self._write_tx(conn):
                 existing = conn.execute(
                     "SELECT owner, project, enabled FROM memory_hooks WHERE owner=? AND project=? AND hook_id=?",
                     (clean_owner, clean_proj, hid),
@@ -984,7 +1031,7 @@ class EventHookStore:
         now = _now_rfc3339()
         conn = self._connect()
         try:
-            with conn:
+            with self._write_tx(conn):
                 cur = conn.execute(
                     "UPDATE memory_hooks SET enabled=?, updated_at=? WHERE hook_id=? AND owner=? AND project=?",
                     (1 if enabled else 0, now, clean_hid, clean_owner, clean_proj),
@@ -1020,7 +1067,7 @@ class EventHookStore:
         clean_hid = _clean_ident(hook_id, "hook_id")
         conn = self._connect()
         try:
-            with conn:
+            with self._write_tx(conn):
                 cur = conn.execute(
                     "DELETE FROM memory_hooks WHERE hook_id=? AND owner=? AND project=?",
                     (clean_hid, clean_owner, clean_proj),
@@ -1253,7 +1300,7 @@ class EventHookStore:
 
         conn = self._connect()
         try:
-            with conn:
+            with self._write_tx(conn):
                 # 만료된 Cooldown 행을 기회적으로 정리해 테이블 무한 팽창 방지
                 conn.execute(
                     "DELETE FROM memory_hook_cooldowns WHERE last_fired_epoch < ?",
@@ -1539,6 +1586,15 @@ class EventHookStore:
                     continue
                 if not isinstance(ev, dict):
                     tampered_dropped += 1
+                    continue
+                if "owner" in ev:
+                    tampered_dropped += 1
+                    logger.warning(
+                        "hook_event_owner_spoof_detected seq=%s hook_id=%s owner=%s",
+                        seq_val,
+                        r["hook_id"],
+                        clean_owner,
+                    )
                     continue
                 # v2.80.10 (Major #5): 필터 이전에 컬럼-페이로드 일치 및 HMAC 무결성 먼저 검증
                 if str(ev.get("project") or "") != clean_proj or str(ev.get("hook_id") or "") != str(r["hook_id"]):

@@ -193,8 +193,8 @@ def parse_yaml_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
     for raw_line in fm_block.splitlines():
         if not raw_line.strip() or raw_line.lstrip().startswith("#"):
             continue
-        if cur_list_key is not None and re.match(r"^\s+-\s+", raw_line):
-            item_val = _strip_quotes(re.sub(r"^\s+-\s+", "", raw_line, count=1))
+        if cur_list_key is not None and re.match(r"^\s*-\s+", raw_line):
+            item_val = _strip_quotes(re.sub(r"^\s*-\s+", "", raw_line, count=1))
             if item_val:
                 meta.setdefault(cur_list_key, []).append(item_val)
             continue
@@ -1092,7 +1092,9 @@ def parse_wiki_source(
             kept_dirs: List[str] = []
             for d in sorted(dirnames):
                 child = dp / d
-                if d in _SKIP_DIRS or d.startswith("."):
+                if d in _SKIP_DIRS or d.startswith(".") or _SENSITIVE_NAME_RE.search(d):
+                    if _SENSITIVE_NAME_RE.search(d):
+                        bundle.files_skipped_sensitive += 1
                     continue
                 if child.is_symlink():
                     bundle.files_skipped_symlink += 1

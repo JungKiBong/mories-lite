@@ -263,20 +263,25 @@ def _query_sqlite_local(
                 try:
                     ev_r = json.loads(raw_r)
                 except Exception:
-                    continue
+                    raise HookFatalError(f"Corrupted JSON in SQLite hook event seq={seq_r} (fail-closed)") from None
                 if not isinstance(ev_r, dict):
-                    continue
+                    raise HookFatalError(f"Malformed SQLite hook event seq={seq_r} (fail-closed)")
+                if "owner" in ev_r:
+                    raise HookFatalError(f"Forbidden 'owner' key in SQLite hook payload seq={seq_r} (fail-closed)")
+                if str(ev_r.get("hook_id") or "") != hook_id or (project and str(ev_r.get("project") or "") != project):
+                    raise HookFatalError(f"SQLite hook event binding mismatch at seq={seq_r} (fail-closed)")
                 stored_mac = ev_r.get("event_mac")
                 if not isinstance(stored_mac, str):
-                    continue
+                    raise HookFatalError(f"Missing event_mac in SQLite hook event seq={seq_r} (fail-closed)")
                 exp_mac = _hooks_mod._compute_event_mac(hmac_key, str(owner_r or ""), ev_r)
                 mac_ok = hmac.compare_digest(stored_mac, exp_mac)
                 if not mac_ok and prev_hmac_key is not None:
                     mac_ok = hmac.compare_digest(
                         stored_mac, _hooks_mod._compute_event_mac(prev_hmac_key, str(owner_r or ""), ev_r)
                     )
-                if mac_ok:
-                    return int(seq_r), [], False
+                if not mac_ok:
+                    raise HookFatalError(f"SQLite hook event HMAC verification failed at seq={seq_r} (fail-closed)")
+                return int(seq_r), [], False
             return 0, [], False
         rows = cur.execute(
             f"SELECT seq, owner, payload_json FROM memory_hook_events WHERE {where} AND seq>? ORDER BY seq ASC LIMIT 50",
@@ -291,12 +296,16 @@ def _query_sqlite_local(
         try:
             ev = json.loads(raw)
         except Exception:
-            continue
+            raise HookFatalError(f"Corrupted JSON in SQLite hook event seq={seq_i} (fail-closed)") from None
         if not isinstance(ev, dict):
-            continue
+            raise HookFatalError(f"Malformed SQLite hook event seq={seq_i} (fail-closed)")
+        if "owner" in ev:
+            raise HookFatalError(f"Forbidden 'owner' key in SQLite hook payload seq={seq_i} (fail-closed)")
+        if str(ev.get("hook_id") or "") != hook_id or (project and str(ev.get("project") or "") != project):
+            raise HookFatalError(f"SQLite hook event binding mismatch at seq={seq_i} (fail-closed)")
         stored_mac = ev.get("event_mac")
         if not isinstance(stored_mac, str):
-            continue
+            raise HookFatalError(f"Missing event_mac in SQLite hook event seq={seq_i} (fail-closed)")
         exp_mac = _hooks_mod._compute_event_mac(hmac_key, str(row_owner or ""), ev)
         mac_ok = hmac.compare_digest(stored_mac, exp_mac)
         if not mac_ok and prev_hmac_key is not None:
@@ -304,7 +313,7 @@ def _query_sqlite_local(
                 stored_mac, _hooks_mod._compute_event_mac(prev_hmac_key, str(row_owner or ""), ev)
             )
         if not mac_ok:
-            continue
+            raise HookFatalError(f"SQLite hook event HMAC verification failed at seq={seq_i} (fail-closed)")
         ev["mac_verified"] = True
         if seq_i > max_seq:
             max_seq = seq_i
@@ -390,7 +399,10 @@ def _query_http(
     )
     try:
         with opener.open(req, timeout=max(8.0, effective_wait + 10.0)) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+            raw_body = resp.read(2 * 1024 * 1024 + 1)
+            if len(raw_body) > 2 * 1024 * 1024:
+                raise HookFatalError("HTTP hook poll response exceeded 2 MiB limit (fail-closed)")
+            body = json.loads(raw_body.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 401, 403, 404):
             raise HookFatalError(f"HTTP {exc.code} on hook poll (fail-closed)") from None
@@ -481,7 +493,10 @@ def _verify_matched_items_batch(
         )
         try:
             with opener.open(req, timeout=15.0) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
+                raw_body = resp.read(2 * 1024 * 1024 + 1)
+                if len(raw_body) > 2 * 1024 * 1024:
+                    raise HookFatalError("HTTP inspect-many response exceeded 2 MiB limit (fail-closed)")
+                body = json.loads(raw_body.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raise HookFatalError(f"HTTP {exc.code} on --verify-items inspect-many (fail-closed)") from None
         items_list = body.get("items") if isinstance(body, dict) else None
@@ -511,6 +526,11 @@ def _validate_cursor_path(path: str) -> Path:
         raise HookFatalError("Path traversal forbidden in --cursor-file")
     if p.is_symlink():
         raise HookFatalError("Refusing to use symlinked cursor file")
+    for anc in p.parents:
+        if str(anc) in ("/var", "/tmp", "/etc"):
+            continue
+        if anc.is_symlink():
+            raise HookFatalError("Refusing to use cursor file under symlinked directory")
     return p
 
 
@@ -559,10 +579,16 @@ def _read_cursor_file(path: Optional[str]) -> Optional[int]:
         return None
 
 
-def _write_cursor_file(path: Optional[str], seq: int) -> None:
+def _write_cursor_file(path: Optional[str], seq: int, *, _already_locked: bool = False) -> None:
     if not path:
         return
     p = _validate_cursor_path(path)
+    if not _already_locked:
+        with _cursor_lock(p):
+            existing = _read_cursor_file(path)
+            eff_seq = max(int(seq), existing) if existing is not None else int(seq)
+            _write_cursor_file(path, eff_seq, _already_locked=True)
+        return
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     fd: Optional[int] = None
@@ -599,7 +625,7 @@ def _seed_cursor_file_if_missing(path: Optional[str], seq: int) -> int:
         existing = _read_cursor_file(path)
         if existing is not None:
             return existing
-        _write_cursor_file(path, seq)
+        _write_cursor_file(path, seq, _already_locked=True)
         return seq
 
 
@@ -634,7 +660,7 @@ def _commit_ack_cursor(path: str, ack_seq: int, *, force: bool = False) -> Dict[
                 "updated": False,
                 "reason": "already_acked",
             }
-        _write_cursor_file(path, ack_seq)
+        _write_cursor_file(path, ack_seq, _already_locked=True)
         return {
             "status": "CURSOR_ACKED",
             "cursor_file": str(p),
