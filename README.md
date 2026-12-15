@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/JungKiBong/mories-lite/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://github.com/JungKiBong/mories-lite/blob/main/pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30-second-quickstart)
-[![Tests](https://img.shields.io/badge/Tests-17_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-22_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp--agent-skill-setup)
 
 **[English](https://github.com/JungKiBong/mories-lite/blob/main/README.md)** · **[한국어 (Korean)](https://github.com/JungKiBong/mories-lite/blob/main/README_KO.md)** · **[Architecture](https://github.com/JungKiBong/mories-lite/blob/main/docs/ARCHITECTURE.md)** · **[Agent Skill](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)** · **[Technical Deep-Dive (KO)](https://github.com/JungKiBong/mories-lite/blob/main/docs/BLOG_DRAFT_KO.md)**
@@ -131,24 +131,31 @@ store.close()
 ### CLI Workflows
 
 ```bash
-# 1) Initialize, inspect & audit (0-LLM default or opt-in --nli)
-mories-lite init
-mories-lite status
-mories-lite audit --auto-link
-mories-lite audit --nli                       # Opt-in offline DeBERTa-v3 semantic conflict check
+# 1) Initialize per-project isolated DB & bind workspace (zero catalog.db)
+mories-lite project init my-app --bind-cwd
+mories-lite projects
 
-# 2) Render SQLite WAL -> Human-Readable Markdown Wiki View (Obsidian / GitHub)
-mories-lite wiki-export --out ./memory-wiki --include-superseded
+# 2) Automatic 0-LLM Turn-0 Priming & PreCompact Hooks (Claude Code / Cursor / Codex)
+mories-lite setup claude-code --project my-app
+mories-lite prime --project my-app            # Untrusted-framed SessionStart context (<50ms, 0 LLM tokens)
+mories-lite pre-compact --project my-app      # Checkpoint reminder + 0-LLM conflict alert
 
-# 3) 1-Command Split-Conformal Calibration (save q_hat for embedded verify)
+# 3) Audit, Markdown Wiki View, Promote & In-DB Compact
+mories-lite audit --project my-app --auto-link
+mories-lite audit --project my-app --nli      # Opt-in offline DeBERTa-v3 semantic conflict check
+mories-lite wiki-export --project my-app --out ./memory-wiki --include-superseded
+mories-lite promote <item_id> --from-project my-app   # Idempotent local copy -> personal.db
+mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
+
+# 4) 0-Token Pull Hooks CLI (separate mories_event_hooks.sqlite3 bus)
+mories-lite hook register --name team-bus --event-types agent_handoff
+mories-lite hook list
+
+# 5) 1-Command Split-Conformal Calibration & Direct Project -> Mories Full Upgrade
 mories-lite calibrate --negatives ./domain_negatives.jsonl \
   --out ~/.mories/lite/calibration.json \
   --model MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli
-
-# 4) SHA-256 Backup, Idempotent Restore & 1-Command Lite -> Mories Full Migration
-mories-lite export --out ./backup.json
-mories-lite import --in ./backup.json --dry-run
-MORIES_API_KEY=... mories-lite migrate --in ./backup.json --to-full https://mories.internal --dry-run
+mories-lite migrate --from-project my-app --to-full https://mories.internal --dry-run
 ```
 
 ### Run Bundled Examples
@@ -165,9 +172,16 @@ python examples/03_self_audit_and_wiki.py     # 0-LLM self-audit, multi-agent qu
 
 Use **MCP (`mories-lite serve`)** as the execution layer (7 tools) together with **[`skills/mories-lite/SKILL.md`](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)** as the agent's operating discipline (Turn-0 `reflect`, positive-intent recall, `SUPERSEDES` lineage, end-of-milestone `audit`).
 
-### Claude Code / Cursor / Codex / Antigravity (`mcpServers` JSON)
+### Claude Code / Cursor / Codex / Antigravity (`mcpServers` + Lifecycle Hooks)
 
-Zero-install via `uvx` (recommended) or use `"command": "mories-lite", "args": ["serve"]` after `pip install "mories-lite[mcp]"`:
+Generate a ready-to-paste config (including `SessionStart` auto-priming and `PreCompact` reminders for Claude Code) with:
+
+```bash
+mories-lite project init my-app --bind-cwd
+mories-lite setup claude-code --project my-app   # also supports: cursor | codex
+```
+
+Zero-install MCP + automatic 0-LLM Turn-0 priming (`~/.claude/settings.json`):
 
 ```json
 {
@@ -176,21 +190,31 @@ Zero-install via `uvx` (recommended) or use `"command": "mories-lite", "args": [
       "command": "uvx",
       "args": ["--from", "mories-lite[mcp]", "mories-lite", "serve"],
       "env": {
-        "MORIES_LITE_DB_PATH": "~/.mories/lite/mories_lite.db"
+        "MORIES_LITE_PROJECT": "my-app"
       }
     }
+  },
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "mories-lite prime --project my-app" }] }
+    ],
+    "PreCompact": [
+      { "hooks": [{ "type": "command", "command": "mories-lite pre-compact --project my-app" }] }
+    ]
   }
 }
 ```
 
-**7 Exposed MCP Tools:**
-- `mories_lite_status` — DB stats, FTS5/crypto/KEK flags, active agents & RSS
+> **Per-Project Isolation (v0.6.0):** Each project lives in its own isolated SQLite WAL database (`~/.mories/lite/projects/<slug>.db`) alongside your global `~/.mories/lite/personal.db`, routed via explicit `--project` / `MORIES_LITE_PROJECT` or user-owned `0600` `~/.mories/lite/bindings.json` (repo-local config files are never trusted). `mories-lite prime` injects C3-pruned active truth + `working_state` + `[Personal Guardrails]` in `< 50 ms` at **0 LLM tokens** inside `<untrusted_recalled_memory>` framing (failing closed on `crypto_enabled=True` DBs).
+
+**7 Exposed MCP Tools (Unchanged Ceiling):**
+- `mories_lite_status` — Project binding, DB stats, FTS5/crypto/KEK flags, active agents & RSS
 - `mories_lite_index` — Turn-0 pointer catalog, `reflect` / `upsert_synthesis`, DAG projection, sessions, handoff inbox, `action="audit"`, and `action="wiki_export"`
-- `mories_lite_remember` — Store `fact` / `decision` / `experience` / `synthesis` with `supersedes_item_id`, `valid_time`, and `visibility`
+- `mories_lite_remember` — Store `fact` / `decision` / `experience` / `synthesis` with `project`, `supersedes_item_id`, `valid_time`, and `visibility`
 - `mories_lite_search` — Positive-Intent Guard + FTS5/Hybrid + C3 `prune` / `prune_and_hydrate` + `as_of`
 - `mories_lite_certify` — Fail-Closed Split-Conformal NLI claim verification
-- `mories_lite_item` — `detail`, `revoke`, `link_relation`, `unlink_relation`, `shred`, `forget_subject` (visibility-isolated)
-- `mories_lite_export` — SHA-256-sealed `mories.personal_lite.export.v2` bundle
+- `mories_lite_item` — `detail`, `revoke`, `link_relation`, `unlink_relation`, `shred`, `forget_subject`, and `promote_to_personal` (visibility-isolated; enforces server-pinned `MORIES_LITE_AGENT_ID` when configured)
+- `mories_lite_export` — SHA-256-sealed `mories.personal_lite.export.v2` bundle (fails closed on `crypto_enabled=True` unless `MORIES_LITE_MCP_ALLOW_PLAINTEXT_EXPORT=1`)
 
 ### Install the Companion Agent Skill
 
@@ -213,7 +237,7 @@ Mories Lite enforces clean separation between four often-conflated concepts (see
 
 ## Honest Scope & Limitations
 
-- **Single-Node SQLite WAL**: Built-in SQLite FTS5 handles plaintext lexical recall in `1.8–38.4 ms` up to 20k items (`100%` R@1) with zero extra dependencies; distributed pgvector/Qdrant/RaBitQ ANN, Neo4j ontology, enterprise KMS/Vault, and Ed25519 PoP/RBAC live in Mories Full (`mories-lite migrate --to-full <url>`).
+- **Single-Node SQLite WAL**: Built-in SQLite FTS5 handles plaintext lexical recall in `0.13–1.02 ms` (`1.8–38.4 ms` hybrid) up to 20k items (`100%` R@1) with `~2.2s` for 5k sequential writes and zero extra dependencies; distributed pgvector/Qdrant/RaBitQ ANN, Neo4j ontology, enterprise KMS/Vault, and Ed25519 PoP/RBAC live in Mories Full (`mories-lite migrate --from-project <slug> --to-full <url>`).
 - **DEK Crypto-Shredding vs. At-Rest Confidentiality**: `crypto_enabled=True` encrypts every record with a dedicated `AES-256-GCM` DEK and disables plaintext caches/FTS5/vectors so `shred_item()`/`forget_subject()` leaves **0 raw plaintext bytes** on disk. Supply a 32-byte external KEK via `MORIES_LITE_KEK_B64` (or `kek_bytes=`) to wrap DEKs against active `.db` file exfiltration.
 - **Calibration Honesty**: Uncalibrated conformal verifiers fail closed (`uncalibrated_fail_closed`). Run `mories-lite calibrate` on domain negatives and pass `MORIES_LITE_CALIBRATION_FILE` (or `conformal_thresholds=`) before relying on `certified=True`.
 

@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.5.1"
+LITE_ENGINE_VERSION = "0.6.0"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -217,13 +217,23 @@ def _validate_loopback_url(
     return raw
 
 
+_OS_SYSTEM_ROOT_SYMLINKS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
+
+
 def _validate_db_path(raw_path: str | Path) -> Path:
     s = str(raw_path or "").strip()
     if not s or "\x00" in s or s == ":memory:":
         raise PersonalLiteValidationError("db_path must be a concrete filesystem path")
     p = Path(s).expanduser()
+    if ".." in p.parts:
+        raise PersonalLiteValidationError("db_path must not contain '..' traversal segments")
     if p.is_symlink():
         raise PersonalLiteValidationError("db_path must not be a symlink")
+    for anc in p.parents:
+        if str(anc) in _OS_SYSTEM_ROOT_SYMLINKS:
+            continue
+        if anc.is_symlink():
+            raise PersonalLiteValidationError(f"db_path ancestor directory must not be a symlink: {anc}")
     for suffix in ("-wal", "-shm"):
         if Path(f"{p}{suffix}").is_symlink():
             raise PersonalLiteValidationError(f"db sidecar {suffix} must not be a symlink")
@@ -621,6 +631,10 @@ class MoriesPersonalLiteEngine:
                 if len(raw_kek) != 32:
                     raise PersonalLiteValidationError("MORIES_LITE_KEK_B64 must decode to exactly 32 bytes")
                 resolved_kek = raw_kek
+        if resolved_kek is not None and not self.crypto_enabled:
+            raise PersonalLiteValidationError(
+                "kek_bytes / MORIES_LITE_KEK_B64 requires crypto_enabled=True (refusing plaintext DB with KEK)"
+            )
         self._kek_bytes: Optional[bytes] = resolved_kek
         self.embedding_base_url = _validate_loopback_url(
             embedding_base_url, allow_non_loopback=allow_non_loopback_sidecars, label="embedding_base_url"
@@ -639,6 +653,11 @@ class MoriesPersonalLiteEngine:
         self.onnx_embed_dir = str(onnx_embed_dir).strip() if onnx_embed_dir else None
         self._local_embedder: Any = None
         self._local_conformal: Any = None
+        cal_path_raw = conformal_calibration_path or os.environ.get("MORIES_LITE_CALIBRATION_FILE", "").strip()
+        if cal_path_raw and self.local_ml_mode == "off" and not conformal_thresholds:
+            raise PersonalLiteValidationError(
+                "conformal_calibration_path / MORIES_LITE_CALIBRATION_FILE requires local_ml_mode='auto' or 'embedded'"
+            )
         if self.local_ml_mode in ("auto", "embedded"):
             from . import local_ml as _ml_mod
             try:
@@ -648,19 +667,29 @@ class MoriesPersonalLiteEngine:
                 )
             except ValueError as exc:
                 raise PersonalLiteValidationError(str(exc)) from exc
-            eff_conf_model = conformal_model
+            eff_conf_model = str(conformal_model).strip() if conformal_model else None
             eff_conf_thresholds = dict(conformal_thresholds) if conformal_thresholds else None
-            cal_path_raw = conformal_calibration_path or os.environ.get("MORIES_LITE_CALIBRATION_FILE", "").strip()
+            eff_pair_order = "auto"
             if cal_path_raw and not eff_conf_thresholds:
                 from .conformal import load_calibration_file
 
-                cal_data = load_calibration_file(cal_path_raw)
+                try:
+                    cal_data = load_calibration_file(cal_path_raw)
+                except (ValueError, FileNotFoundError, OSError) as exc:
+                    raise PersonalLiteValidationError(f"Invalid conformal calibration file: {exc}") from exc
+                cal_model = str(cal_data.get("model_name") or "").strip()
+                if eff_conf_model and cal_model and eff_conf_model != cal_model:
+                    raise PersonalLiteValidationError(
+                        f"conformal_model {eff_conf_model!r} does not match calibration file model {cal_model!r}"
+                    )
                 eff_conf_thresholds = cal_data["thresholds"]
-                if not eff_conf_model and cal_data.get("model_name"):
-                    eff_conf_model = str(cal_data["model_name"])
+                eff_pair_order = str(cal_data.get("pair_order") or "auto")
+                if not eff_conf_model and cal_model:
+                    eff_conf_model = cal_model
             self._local_conformal = _ml_mod.LocalEmbeddedConformalCertifier(
                 model_name=eff_conf_model or _ml_mod.DEFAULT_CONFORMAL_MODEL,
                 thresholds=eff_conf_thresholds,
+                pair_order=eff_pair_order,
             )
         self._fts5_enabled = False
         self._embed_fn = embed_fn
@@ -2583,6 +2612,32 @@ class MoriesPersonalLiteEngine:
             scrubbed += 1
         return scrubbed
 
+    def _scrub_working_state_purged_items_locked(
+        self, conn: sqlite3.Connection, ns: str, purged_ids: Set[str]
+    ) -> int:
+        """Remove purged item_ids from lite_working_state.evidence_ids_json."""
+        if not purged_ids:
+            return 0
+        rows = conn.execute(
+            "SELECT topic_key, evidence_ids_json FROM lite_working_state WHERE namespace = ?",
+            (ns,),
+        ).fetchall()
+        scrubbed = 0
+        for r in rows:
+            try:
+                ids = json.loads(r["evidence_ids_json"] or "[]")
+            except Exception:
+                continue
+            if not isinstance(ids, list) or not any(str(x) in purged_ids for x in ids):
+                continue
+            remaining = [str(x) for x in ids if str(x) not in purged_ids]
+            conn.execute(
+                "UPDATE lite_working_state SET evidence_ids_json = ? WHERE namespace = ? AND topic_key = ?",
+                (json.dumps(remaining, ensure_ascii=False), ns, str(r["topic_key"])),
+            )
+            scrubbed += 1
+        return scrubbed
+
     def _checkpoint_truncate_wal_locked(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self._chmod_db_family_0600()
@@ -2645,6 +2700,7 @@ class MoriesPersonalLiteEngine:
                     (now, ns, iid, iid),
                 )
                 inbox_scrubbed = self._scrub_inbox_purged_items_locked(conn, ns, {iid})
+                ws_scrubbed = self._scrub_working_state_purged_items_locked(conn, ns, {iid})
                 epoch_info = self._bump_epoch_locked(conn, ns, f"shred:{iid}")
             self._checkpoint_truncate_wal_locked(conn)
         return {
@@ -2654,6 +2710,7 @@ class MoriesPersonalLiteEngine:
             "state": "purged",
             "dek_destroyed": dek_destroyed,
             "inbox_scrubbed": inbox_scrubbed,
+            "working_state_scrubbed": ws_scrubbed,
             "wal_truncated": True,
             "non_resurrection_enforced": True,
             "namespace_epoch": epoch_info["epoch"],
@@ -2726,6 +2783,8 @@ class MoriesPersonalLiteEngine:
                         (now, ns, iid, iid),
                     )
                 inbox_scrubbed = self._scrub_inbox_purged_items_locked(conn, ns, set(item_ids))
+                ws_scrubbed = self._scrub_working_state_purged_items_locked(conn, ns, set(item_ids))
+                hidden_remaining = len(rows) - len(visible_rows)
                 epoch_info = self._bump_epoch_locked(conn, ns, f"forget_subject:{len(item_ids)}")
             self._checkpoint_truncate_wal_locked(conn)
         return {
@@ -2735,8 +2794,10 @@ class MoriesPersonalLiteEngine:
             "purged_count": len(item_ids),
             "destroyed_deks": len(dek_ids),
             "inbox_scrubbed": inbox_scrubbed,
+            "working_state_scrubbed": ws_scrubbed,
+            "hidden_items_remaining": hidden_remaining,
             "wal_truncated": True,
-            "non_resurrection_enforced": True,
+            "non_resurrection_enforced": hidden_remaining == 0,
             "namespace_epoch": epoch_info["epoch"],
         }
 

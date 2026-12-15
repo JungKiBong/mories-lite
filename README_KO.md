@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30초-빠른-시작)
-[![Tests](https://img.shields.io/badge/Tests-17_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-22_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp-및-에이전트-스킬-연동)
 
 **[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[아키텍처 문서](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 블로그 상세편](docs/BLOG_DRAFT_KO.md)**
@@ -108,24 +108,25 @@ uvx --from "mories-lite[mcp]" mories-lite serve
 ### CLI 한눈에 보기
 
 ```bash
-# 1) 초기화 · 상태 · 자가감사 (기본 0-LLM, 옵션 --nli)
-mories-lite init
-mories-lite status
-mories-lite audit --auto-link
-mories-lite audit --nli                       # 오프라인 로컬 DeBERTa-v3 의미 모순 감사
+# 1) 프로젝트별 격리 DB 생성 & 워크스페이스 바인딩 (catalog.db 없음)
+mories-lite project init my-app --bind-cwd
+mories-lite projects
 
-# 2) SQLite WAL → Obsidian / GitHub용 Markdown Wiki View 렌더링
-mories-lite wiki-export --out ./memory-wiki --include-superseded
+# 2) 0-LLM 라이프사이클 훅 (Claude Code / Cursor / Codex)
+mories-lite setup claude-code --project my-app
+mories-lite prime --project my-app            # SessionStart 자동 주입 (<50ms, 0 LLM 토큰)
+mories-lite pre-compact --project my-app      # 압축 직전 체크포인트 리마인드 + 0-LLM 모순 경고
 
-# 3) 1-커맨드 Split-Conformal 도메인 교정
-mories-lite calibrate --negatives ./domain_negatives.jsonl \
-  --out ~/.mories/lite/calibration.json \
-  --model MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli
+# 3) 자가감사 · Obsidian Markdown Wiki · 개인 교훈 승격 · In-DB 컴팩트
+mories-lite audit --project my-app --auto-link
+mories-lite audit --project my-app --nli      # 오프라인 로컬 DeBERTa-v3 의미 모순 감사
+mories-lite wiki-export --project my-app --out ./memory-wiki --include-superseded
+mories-lite promote <item_id> --from-project my-app
+mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# 4) SHA-256 백업 · 멱등 복원 · Mories Full 원클릭 마이그레이션
-mories-lite export --out ./backup.json
-mories-lite import --in ./backup.json --dry-run
-MORIES_API_KEY=... mories-lite migrate --in ./backup.json --to-full https://mories.internal --dry-run
+# 4) 0-토큰 Pull 훅 CLI (별도 mories_event_hooks.sqlite3 버스) & 1-커맨드 Full 승급
+mories-lite hook register --name team-bus --event-types agent_handoff
+mories-lite migrate --from-project my-app --to-full https://mories.internal --dry-run
 ```
 
 ---
@@ -134,7 +135,7 @@ MORIES_API_KEY=... mories-lite migrate --in ./backup.json --to-full https://mori
 
 **MCP (`mories-lite serve`, 7개 툴)**로 실행 계층을 연결하고, **[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)**로 에이전트 운영 규칙(Turn-0 `reflect`, 정방향 검색, `SUPERSEDES` 계보, 종료 시 `audit`·`wiki_export`)을 함께 적용하는 것을 권장합니다.
 
-`uvx` 무설치 방식(권장) 또는 `pip install "mories-lite[mcp]"` 후 `"command": "mories-lite", "args": ["serve"]` 사용:
+`mories-lite setup claude-code --project my-app`으로 `mcpServers` + `SessionStart`(`prime`) / `PreCompact`(`pre-compact`) 설정을 바로 생성할 수 있습니다:
 
 ```json
 {
@@ -143,20 +144,29 @@ MORIES_API_KEY=... mories-lite migrate --in ./backup.json --to-full https://mori
       "command": "uvx",
       "args": ["--from", "mories-lite[mcp]", "mories-lite", "serve"],
       "env": {
-        "MORIES_LITE_DB_PATH": "~/.mories/lite/mories_lite.db"
+        "MORIES_LITE_PROJECT": "my-app"
       }
     }
+  },
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "mories-lite prime --project my-app" }] }
+    ],
+    "PreCompact": [
+      { "hooks": [{ "type": "command", "command": "mories-lite pre-compact --project my-app" }] }
+    ]
   }
 }
 ```
 
-- **제공 7-툴**: `mories_lite_status`, `mories_lite_index` (`index`/`reflect`/`upsert_synthesis`/`audit`/`wiki_export`/세션/핸드오프), `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
+- **프로젝트별 격리 (`v0.6.0`)**: `~/.mories/lite/projects/<slug>.db`와 전역 `~/.mories/lite/personal.db`를 분리 유지하며, 사용자 소유 `0600` `bindings.json`만 신뢰합니다 *(레포 내 설정 파일 미신뢰)*. `mories-lite prime`은 0-LLM·`<50 ms`로 C3 최신 결정 + `working_state` + `[Personal Guardrails]`를 `<untrusted_recalled_memory>` 래핑으로 안전하게 주입합니다.
+- **제공 7-툴 (상한 불변)**: `mories_lite_status`, `mories_lite_index` (`index`/`reflect`/`upsert_synthesis`/`audit`/`wiki_export`/세션/핸드오프), `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item` (`detail`/`revoke`/`link_relation`/`unlink_relation`/`shred`/`forget_subject`/`promote_to_personal`), `mories_lite_export`.
 - **스킬 적용**: [`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)를 사용 중인 에이전트 스킬 폴더(예: `~/.agents/skills/mories-lite/SKILL.md` 또는 `.claude/skills/mories-lite/SKILL.md`)에 복사하세요.
 
 ---
 
 ## 정직한 범위 및 라이선스
 
-- **단일 노드 SQLite WAL**: 내장 FTS5로 평문 2만 건까지 밀리초대(`38.4 ms`, R@1 `100%`) 검색을 지원합니다. 수십만 건 분산 ANN(pgvector/Qdrant/RaBitQ), Neo4j 온톨로지, 외부 Vault KMS, Ed25519 PoP/RBAC 멀티테넌시가 필요해지면 `mories-lite export` → `mories-lite migrate --to-full <url>`로 무손실 승급할 수 있습니다.
+- **단일 노드 SQLite WAL**: 내장 FTS5로 평문 2만 건까지 밀리초대(`0.13~1.02 ms`, 하이브리드 `38.4 ms`, 5k 연속 쓰기 `~2.2s`, R@1 `100%`)를 지원합니다. 수십만 건 분산 ANN(pgvector/Qdrant/RaBitQ), Neo4j 온톨로지, 외부 Vault KMS, Ed25519 PoP/RBAC 멀티테넌시가 필요해지면 `mories-lite migrate --from-project <slug> --to-full <url>`로 무손실 승급할 수 있습니다.
 - **암호화 모델**: `crypto_enabled=True`는 삭제 후 복구 차단(DEK Crypto-Shredding, `0 bytes`)을 보장하며, 활성 `.db` 파일 탈취까지 방어하려면 32바이트 외부 KEK(`MORIES_LITE_KEK_B64` / `kek_bytes=`)를 전달해 DEK를 AES-256-GCM 래핑하세요.
 - **라이선스**: **Apache License 2.0** — [LICENSE](LICENSE) 참조.

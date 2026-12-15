@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mories Lite CLI (`init | status | doctor | audit | wiki-export | calibrate | export | import | migrate | serve`)."""
+"""Mories Lite CLI (`init | status | doctor | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | calibrate | export | import | migrate | serve`)."""
 from __future__ import annotations
 
 import argparse
@@ -9,26 +9,40 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 from typing import List, Optional, Sequence, Tuple
 import urllib.parse
 
 from .conformal import DEFAULT_CONFORMAL_MODEL, SplitConformalVerifier
 from .dream_audit import audit_store_conflicts
+from . import hook_waiter as _hook_waiter
+from .hooks import EventHookStore
+from .lifecycle import (
+    DEFAULT_PRIME_CHARS,
+    compact_store,
+    render_pre_compact,
+    render_session_prime,
+    render_setup_snippet,
+)
 from .local_ml import _resolve_hf_local_snapshot
 from .migration import (
     export_bundle_to_file,
     import_bundle_into_lite,
     migrate_bundle_to_full,
 )
-from .store import MoriesPersonalLiteEngine
+from .projects import (
+    bind_directory,
+    init_project,
+    list_projects,
+    project_db_path,
+    promote_item_to_personal,
+    resolve_db_path,
+    resolve_lite_home,
+    unbind_directory,
+    validate_project_slug,
+)
+from .store import MoriesPersonalLiteEngine, PersonalLiteValidationError
 from .wiki_export import export_markdown_wiki
-
-
-def _default_db_path() -> Path:
-    raw = os.environ.get("MORIES_LITE_DB_PATH", "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    return Path.home() / ".mories" / "lite" / "mories_lite.db"
 
 
 def _detect_existing_crypto_mode(db_path: Path) -> Optional[bool]:
@@ -46,6 +60,15 @@ def _detect_existing_crypto_mode(db_path: Path) -> Optional[bool]:
     except Exception:
         return None
     return None
+
+
+def _resolve_crypto_flag(db_path: Path, explicit_crypto: bool) -> bool:
+    if explicit_crypto:
+        return True
+    if os.environ.get("MORIES_LITE_CRYPTO", "0").strip().lower() in ("1", "true", "yes"):
+        return True
+    detected = _detect_existing_crypto_mode(db_path)
+    return bool(detected) if detected is not None else False
 
 
 def _load_calibration_negatives_jsonl(
@@ -73,51 +96,134 @@ def _load_calibration_negatives_jsonl(
     return pairs
 
 
+def _hooks_db_path(explicit_hooks_db: str, *, home: Optional[Path]) -> Path:
+    if explicit_hooks_db.strip():
+        return Path(explicit_hooks_db.strip()).expanduser()
+    env_hooks = os.environ.get("MORIES_EVENT_HOOKS_DB", "").strip()
+    if env_hooks:
+        return Path(env_hooks).expanduser()
+    return resolve_lite_home(home) / "mories_event_hooks.sqlite3"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="mories-lite", description="Zero-Docker Certified Agent Memory CLI")
-    ap.add_argument("--db-path", default="", help="SQLite WAL database path")
+    ap.add_argument("--db-path", default="", help="Explicit SQLite WAL database path (overrides --project)")
+    ap.add_argument("--project", default="", help="Named project store slug (e.g. 'personal' or 'my-app')")
+    ap.add_argument("--home", default="", help="Mories Lite home directory (default: MORIES_LITE_HOME or ~/.mories/lite)")
     ap.add_argument("--crypto", action="store_true", help="Enable AES-256-GCM DEK crypto-shredding mode")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("init", help="Initialize a local Mories Lite SQLite WAL database")
-    sub.add_parser("status", help="Show local memory database status")
-    sub.add_parser("doctor", help="Check runtime & optional dependencies")
 
+    p_init = sub.add_parser("init", help="Initialize a local Mories Lite SQLite WAL database")
+    p_init.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_st = sub.add_parser("status", help="Show local memory database status")
+    p_st.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_st.add_argument("--check-ml", action="store_true", help="Also validate configured MORIES_LITE_LOCAL_ML / calibration")
+    p_doc = sub.add_parser("doctor", help="Check runtime & optional dependencies")
+    p_doc.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+
+    # Project management (zero catalog.db)
+    p_proj = sub.add_parser("project", help="Manage isolated per-project SQLite databases and 0600 directory bindings")
+    proj_sub = p_proj.add_subparsers(dest="proj_cmd", required=True)
+    p_pinit = proj_sub.add_parser("init", help="Create an isolated projects/<slug>.db store")
+    p_pinit.add_argument("slug", help="Lowercase project slug (^[a-z0-9][a-z0-9_-]{0,63}$ or 'personal')")
+    p_pinit.add_argument("--bind-cwd", action="store_true", help="Bind current working directory to this project in bindings.json")
+    p_pbind = proj_sub.add_parser("bind", help="Bind a directory to a project slug in user-owned 0600 bindings.json")
+    p_pbind.add_argument("slug", help="Target project slug")
+    p_pbind.add_argument("--dir", dest="bind_dir", default=".", help="Directory to bind (default: current directory)")
+    p_punbind = proj_sub.add_parser("unbind", help="Remove a directory binding from bindings.json")
+    p_punbind.add_argument("--dir", dest="bind_dir", default=".", help="Directory to unbind (default: current directory)")
+    sub.add_parser("projects", help="List personal and per-project SQLite stores via directory scan")
+
+    # 0-LLM Agent Lifecycle Helpers
+    p_prime = sub.add_parser("prime", help="Render untrusted-framed Turn-0 context for SessionStart hooks (0 LLM tokens)")
+    p_prime.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_prime.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_prime.add_argument("--max-chars", type=int, default=DEFAULT_PRIME_CHARS, help="Max output chars (cap 4096)")
+    p_prime.add_argument("--allow-plaintext-stdout", action="store_true", help="Permit decrypted stdout from crypto DB")
+    p_prime.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON instead of raw prompt block")
+
+    p_pre = sub.add_parser("pre-compact", help="Emit deterministic PreCompact checkpoint reminder & 0-LLM conflict count")
+    p_pre.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_pre.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_pre.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON")
+
+    p_setup = sub.add_parser("setup", help="Print copy-pasteable MCP + lifecycle hook config (never clobbers user files)")
+    p_setup.add_argument("client", choices=("claude-code", "cursor", "codex"), help="Target agent client")
+    p_setup.add_argument("--project", dest="cmd_project", default="", help="Optional project slug to pin in config")
+
+    # In-DB Maintenance & Single-User Promotion
+    p_comp = sub.add_parser("compact", help="Run In-DB SQLite WAL truncate, VACUUM, and FTS5 optimize (preserves all lineage)")
+    p_comp.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_comp.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_comp.add_argument("--prune-acked-inbox", action="store_true", help="Delete already-acked rows from lite_agent_inbox")
+    p_comp.add_argument("--prune-closed-sessions", action="store_true", help="Delete already-closed rows from lite_sessions")
+
+    p_prom = sub.add_parser("promote", help="Idempotently copy one active fact/decision from a project DB to personal.db")
+    p_prom.add_argument("item_id", help="Active item_id in the source project DB")
+    p_prom.add_argument("--from-project", required=True, help="Source project slug")
+    p_prom.add_argument("--namespace", default="default", help="Source namespace (default: default)")
+    p_prom.add_argument("--allow-private", action="store_true", help="Explicitly permit promoting non-shared visibility items")
+
+    # 0-Token Pull Hooks CLI (separate SQLite bus: mories_event_hooks.sqlite3)
+    p_hook = sub.add_parser("hook", help="Manage 0-token HMAC-verified pull hooks on separate mories_event_hooks.sqlite3")
+    p_hook.add_argument("--hooks-db", default="", help="Explicit hooks SQLite path")
+    hook_sub = p_hook.add_subparsers(dest="hook_cmd", required=True)
+    p_hreg = hook_sub.add_parser("register", help="Register a pull-only 0-token watch hook")
+    p_hreg.add_argument("--owner", default="local-user", help="Owner scope (default: local-user)")
+    p_hreg.add_argument("--project", dest="hook_project", default="personal", help="Project scope (default: personal)")
+    p_hreg.add_argument("--name", required=True, help="Hook name")
+    p_hreg.add_argument("--event-types", default="agent_handoff", help="Comma-separated event types")
+    p_hreg.add_argument("--target-agent", default="", help="Optional target agent filter")
+
+    p_hlist = hook_sub.add_parser("list", help="List registered 0-token hooks")
+    p_hlist.add_argument("--owner", default="local-user")
+    p_hlist.add_argument("--project", dest="hook_project", default="personal")
+
+    p_hdel = hook_sub.add_parser("delete", help="Delete a registered hook")
+    p_hdel.add_argument("hook_id")
+    p_hdel.add_argument("--owner", default="local-user")
+    p_hdel.add_argument("--project", dest="hook_project", default="personal")
+
+    p_hemit = hook_sub.add_parser("emit", help="Emit a 0-PII signed event onto the pull hook bus")
+    p_hemit.add_argument("--owner", default="local-user")
+    p_hemit.add_argument("--project", dest="hook_project", default="personal")
+    p_hemit.add_argument("--event-type", default="agent_handoff")
+    p_hemit.add_argument("--from-agent", required=True)
+    p_hemit.add_argument("--to-agent", required=True)
+    p_hemit.add_argument("--topic", default="handoff")
+    p_hemit.add_argument("--item-ids", default="", help="Comma-separated item IDs")
+
+    p_hpoll = hook_sub.add_parser("poll", help="Poll verified events with SQL consumer filter pushdown")
+    p_hpoll.add_argument("hook_id")
+    p_hpoll.add_argument("--owner", default="local-user")
+    p_hpoll.add_argument("--project", dest="hook_project", default="personal")
+    p_hpoll.add_argument("--after-seq", type=int, default=0)
+    p_hpoll.add_argument("--to-agent", default="")
+    p_hpoll.add_argument("--from-agent", default="")
+    p_hpoll.add_argument("--limit", type=int, default=20)
+
+    p_hwait = hook_sub.add_parser("wait", help="Run 0-token blocking waiter until a matching event arrives")
+    p_hwait.add_argument("waiter_args", nargs=argparse.REMAINDER, help="Arguments forwarded to mories-hook-waiter")
+
+    p_hack = hook_sub.add_parser("ack", help="Atomically acknowledge cursor seq via flock-guarded manual-ack")
+    p_hack.add_argument("--cursor-file", required=True)
+    p_hack.add_argument("--seq", type=int, required=True)
+
+    # Audit, Wiki, Calibrate, Backup/Migrate, Serve
     p_audit = sub.add_parser("audit", help="Run 0-LLM deterministic (or opt-in --nli) conflict audit")
+    p_audit.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_audit.add_argument("--namespace", default="default", help="Target namespace (default: default)")
-    p_audit.add_argument(
-        "--auto-link",
-        action="store_true",
-        help="Non-destructively add CONTRADICTS edges for detected conflicts",
-    )
-    p_audit.add_argument(
-        "--include-experience",
-        action="store_true",
-        help="Also scan chronological experience logs (excluded by default)",
-    )
-    p_audit.add_argument(
-        "--nli",
-        action="store_true",
-        help="Opt-in local offline 3-class NLI semantic contradiction check (requires local-ml extra)",
-    )
-    p_audit.add_argument(
-        "--nli-model",
-        default="MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli",
-        help="Local HuggingFace NLI model for --nli",
-    )
+    p_audit.add_argument("--auto-link", action="store_true", help="Non-destructively add CONTRADICTS edges for detected conflicts")
+    p_audit.add_argument("--include-experience", action="store_true", help="Also scan chronological experience logs")
+    p_audit.add_argument("--nli", action="store_true", help="Opt-in local offline 3-class NLI semantic contradiction check")
+    p_audit.add_argument("--nli-model", default="MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli", help="Local HF NLI model")
 
     p_wiki = sub.add_parser("wiki-export", help="Render SQLite WAL memory into a Markdown Wiki View folder")
+    p_wiki.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_wiki.add_argument("--out", required=True, help="Output directory for generated Markdown wiki files")
     p_wiki.add_argument("--namespace", default="default", help="Target namespace (default: default)")
-    p_wiki.add_argument(
-        "--include-superseded",
-        action="store_true",
-        help="Also emit SUPERSEDED_HISTORY.md alongside active views",
-    )
-    p_wiki.add_argument(
-        "--allow-plaintext-export",
-        action="store_true",
-        help="Explicitly permit exporting decrypted Markdown from a crypto_enabled=True database",
-    )
+    p_wiki.add_argument("--include-superseded", action="store_true", help="Also emit SUPERSEDED_HISTORY.md")
+    p_wiki.add_argument("--allow-plaintext-export", action="store_true", help="Permit decrypted export from crypto DB")
 
     p_cal = sub.add_parser("calibrate", help="Calibrate Split-Conformal thresholds from domain negative pairs JSONL")
     p_cal.add_argument("--negatives", required=True, help="JSONL file with {evidence, claim} or {premise, hypothesis} negative pairs")
@@ -127,49 +233,122 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_cal.add_argument("--pair-order", choices=("auto", "premise_hypothesis", "query_passage"), default="auto")
 
     p_exp = sub.add_parser("export", help="Export namespace to a SHA-256-sealed JSON bundle")
+    p_exp.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_exp.add_argument("--out", required=True, help="Output bundle JSON file path")
     p_exp.add_argument("--namespace", default="default", help="Target namespace (default: default)")
     p_exp.add_argument("--include-revoked", action="store_true", help="Include revoked items in export bundle")
     p_exp.add_argument("--allow-plaintext-export", action="store_true", help="Permit decrypted export from crypto DB")
 
     p_imp = sub.add_parser("import", help="Idempotently import a SHA-256-sealed JSON bundle into Mories Lite")
+    p_imp.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_imp.add_argument("--in", dest="in_path", required=True, help="Input bundle JSON file path")
     p_imp.add_argument("--namespace", default="", help="Optional target namespace override")
     p_imp.add_argument("--dry-run", action="store_true", help="Verify bundle and print import plan without writing")
 
-    p_mig = sub.add_parser("migrate", help="Idempotently migrate a Lite JSON bundle to a Mories Full server")
-    p_mig.add_argument("--in", dest="in_path", required=True, help="Input bundle JSON file path")
+    p_mig = sub.add_parser("migrate", help="Idempotently migrate a Lite JSON bundle or project DB to a Mories Full server")
+    p_mig.add_argument("--in", dest="in_path", default="", help="Input bundle JSON file path")
+    p_mig.add_argument("--from-project", default="", help="Directly export & migrate a local project DB slug (1-command)")
+    p_mig.add_argument("--namespace", default="default", help="Source namespace when using --from-project")
+    p_mig.add_argument("--allow-plaintext-export", action="store_true", help="Permit decrypted export from encrypted project DB")
     p_mig.add_argument("--to-full", required=True, help="Target Mories Full base URL (HTTPS required for non-loopback)")
-    p_mig.add_argument("--project", default="personal", help="Target Mories Full project (default: personal)")
+    p_mig.add_argument("--project", dest="full_project", default="personal", help="Target Mories Full project (default: personal)")
     p_mig.add_argument("--dry-run", action="store_true", help="Verify bundle and print migration plan without network writes")
     p_mig.add_argument("--allow-insecure-http", action="store_true", help="Explicitly allow HTTP for non-loopback host")
     p_mig.add_argument("--ca-bundle", default="", help="Optional PEM CA bundle path for enterprise HTTPS")
 
-    sub.add_parser("serve", help="Run the 7-tool stdio FastMCP server (requires `pip install mories-lite[mcp]`)")
+    p_srv = sub.add_parser("serve", help="Run the 7-tool stdio FastMCP server (requires `pip install mories-lite[mcp]`)")
+    p_srv.add_argument("--project", dest="cmd_project", default="", help="Optional project slug to pin")
+
     args = ap.parse_args(argv)
+    home_arg = Path(args.home).expanduser() if args.home else None
+    eff_project = (getattr(args, "cmd_project", "") or args.project or "").strip() or None
 
-    db_path = Path(args.db_path).expanduser() if args.db_path else _default_db_path()
-    env_crypto = os.environ.get("MORIES_LITE_CRYPTO", "0").strip().lower() in ("1", "true", "yes")
-    detected_crypto = _detect_existing_crypto_mode(db_path)
-    if args.crypto:
-        crypto_enabled = True
-    elif env_crypto:
-        crypto_enabled = True
-    elif detected_crypto is not None:
-        crypto_enabled = detected_crypto
-    else:
-        crypto_enabled = False
-
-    if args.cmd == "doctor":
-        deps = {}
-        for mod in ("sqlite3", "fastmcp", "cryptography", "numpy", "torch", "transformers", "onnxruntime"):
-            try:
-                m = importlib.import_module(mod)
-                deps[mod] = getattr(m, "__version__", "installed")
-            except Exception:
-                deps[mod] = None
-        print(json.dumps({"ok": True, "python": sys.version.split()[0], "db_path": str(db_path), "deps": deps}, indent=2))
+    # Commands that don't require opening a memory store directly
+    if args.cmd == "projects":
+        print(json.dumps(list_projects(home=home_arg), ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "project":
+        if args.proj_cmd == "init":
+            bind_dir = Path.cwd() if args.bind_cwd else None
+            res = init_project(
+                args.slug,
+                home=home_arg,
+                bind_dir=bind_dir,
+                crypto_enabled=bool(args.crypto),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.proj_cmd == "bind":
+            res = bind_directory(args.bind_dir, args.slug, home=home_arg)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.proj_cmd == "unbind":
+            res = unbind_directory(args.bind_dir, home=home_arg)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+    if args.cmd == "setup":
+        res = render_setup_snippet(args.client, project=eff_project)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "hook":
+        hdb = _hooks_db_path(args.hooks_db, home=home_arg)
+        if args.hook_cmd == "ack":
+            return _hook_waiter.main(["--cursor-file", args.cursor_file, "--ack-seq", str(args.seq)])
+        if args.hook_cmd == "wait":
+            forwarded = list(args.waiter_args or [])
+            if forwarded and forwarded[0] == "--":
+                forwarded = forwarded[1:]
+            if "--mode" not in forwarded:
+                forwarded = ["--mode", "sqlite", "--db-path", str(hdb), *forwarded]
+            return _hook_waiter.main(forwarded)
+        hstore = EventHookStore(hdb)
+        if args.hook_cmd == "register":
+            ev_types = [t.strip() for t in str(args.event_types).split(",") if t.strip()]
+            res = hstore.register_hook(
+                owner=args.owner,
+                project=args.hook_project,
+                name=args.name,
+                event_types=ev_types,
+                target_agent=(args.target_agent.strip() or None),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.hook_cmd == "list":
+            res = hstore.list_hooks(owner=args.owner, project=args.hook_project)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.hook_cmd == "delete":
+            res = hstore.delete_hook(owner=args.owner, project=args.hook_project, hook_id=args.hook_id)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.hook_cmd == "emit":
+            ids = [x.strip() for x in str(args.item_ids).split(",") if x.strip()]
+            res = hstore.emit_event(
+                owner=args.owner,
+                project=args.hook_project,
+                event_type=args.event_type,
+                from_agent=args.from_agent,
+                to_agent=args.to_agent,
+                topic=args.topic,
+                item_ids=ids,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.hook_cmd == "poll":
+            res = hstore.poll_events(
+                owner=args.owner,
+                project=args.hook_project,
+                hook_id=args.hook_id,
+                after_seq=args.after_seq,
+                to_agent=(args.to_agent.strip() or None),
+                from_agent=(args.from_agent.strip() or None),
+                limit=args.limit,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
 
     if args.cmd == "calibrate":
         alphas = [float(a.strip()) for a in str(args.alphas).split(",") if a.strip()]
@@ -196,10 +375,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.cmd == "migrate":
+        if bool(args.in_path) == bool(args.from_project):
+            print(
+                json.dumps({"ok": False, "error": "Specify exactly one of --in <bundle.json> or --from-project <slug>"}),
+                file=sys.stderr,
+            )
+            return 2
+        if args.from_project:
+            src_slug = validate_project_slug(args.from_project, allow_personal=True)
+            src_db = project_db_path(src_slug, home=home_arg)
+            if not src_db.is_file():
+                print(json.dumps({"ok": False, "error": f"Project DB not found: {src_db}"}), file=sys.stderr)
+                return 2
+            src_crypto = _resolve_crypto_flag(src_db, bool(args.crypto))
+            with tempfile.TemporaryDirectory(prefix="mories_mig_") as td:
+                tmp_bundle = Path(td) / f"{src_slug}.bundle.json"
+                eng = MoriesPersonalLiteEngine(db_path=src_db, crypto_enabled=src_crypto, local_ml_mode="off")
+                try:
+                    export_bundle_to_file(
+                        eng,
+                        tmp_bundle,
+                        namespace=args.namespace,
+                        allow_plaintext_export=bool(args.allow_plaintext_export),
+                    )
+                finally:
+                    eng.close()
+                res = migrate_bundle_to_full(
+                    tmp_bundle,
+                    full_base_url=args.to_full,
+                    project=args.full_project,
+                    dry_run=bool(args.dry_run),
+                    allow_insecure_http=bool(args.allow_insecure_http),
+                    ca_bundle=args.ca_bundle,
+                )
+            res["source_project"] = src_slug
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
         res = migrate_bundle_to_full(
             args.in_path,
             full_base_url=args.to_full,
-            project=args.project,
+            project=args.full_project,
             dry_run=bool(args.dry_run),
             allow_insecure_http=bool(args.allow_insecure_http),
             ca_bundle=args.ca_bundle,
@@ -207,29 +422,157 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
+    if args.cmd == "promote":
+        src_slug = validate_project_slug(args.from_project, allow_personal=False)
+        src_db = project_db_path(src_slug, home=home_arg)
+        if not src_db.is_file():
+            raise PersonalLiteValidationError(f"Source project DB not found: {src_db}")
+        pers_db = project_db_path("personal", home=home_arg)
+        src_eng = MoriesPersonalLiteEngine(
+            db_path=src_db, crypto_enabled=_resolve_crypto_flag(src_db, bool(args.crypto)), local_ml_mode="off"
+        )
+        pers_eng = MoriesPersonalLiteEngine(
+            db_path=pers_db, crypto_enabled=_resolve_crypto_flag(pers_db, bool(args.crypto)), local_ml_mode="off"
+        )
+        try:
+            res = promote_item_to_personal(
+                src_eng,
+                pers_eng,
+                item_id=args.item_id,
+                from_project=src_slug,
+                namespace=args.namespace,
+                allow_private=bool(args.allow_private),
+            )
+        finally:
+            src_eng.close()
+            pers_eng.close()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    db_path, proj_label, res_source = resolve_db_path(
+        db_path=(args.db_path or None),
+        project=eff_project,
+        home=home_arg,
+    )
+    crypto_enabled = _resolve_crypto_flag(db_path, bool(args.crypto))
+
+    if args.cmd == "doctor":
+        deps = {}
+        for mod in ("sqlite3", "fastmcp", "cryptography", "numpy", "torch", "transformers", "onnxruntime"):
+            try:
+                m = importlib.import_module(mod)
+                deps[mod] = getattr(m, "__version__", "installed")
+            except Exception:
+                deps[mod] = None
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "python": sys.version.split()[0],
+                    "project": proj_label,
+                    "resolution_source": res_source,
+                    "db_path": str(db_path),
+                    "deps": deps,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
     if args.cmd == "serve":
+        if home_arg is not None:
+            os.environ["MORIES_LITE_HOME"] = str(home_arg)
         if args.db_path:
             os.environ["MORIES_LITE_DB_PATH"] = str(db_path)
-        else:
-            os.environ.setdefault("MORIES_LITE_DB_PATH", str(db_path))
+        elif eff_project:
+            os.environ["MORIES_LITE_PROJECT"] = eff_project
         if crypto_enabled:
             os.environ["MORIES_LITE_CRYPTO"] = "1"
         try:
             from . import mcp_server
         except ImportError as exc:
-            print(json.dumps({"ok": False, "error": "Install optional MCP extra: pip install 'mories-lite[mcp]'", "detail": str(exc)}), file=sys.stderr)
+            print(
+                json.dumps(
+                    {"ok": False, "error": "Install optional MCP extra: pip install 'mories-lite[mcp]'", "detail": str(exc)}
+                ),
+                file=sys.stderr,
+            )
             return 2
         mcp_server.main()
         return 0
 
-    store = MoriesPersonalLiteEngine(db_path=db_path, crypto_enabled=crypto_enabled, local_ml_mode="off")
+    if args.cmd == "prime":
+        proj_eng = MoriesPersonalLiteEngine(db_path=db_path, crypto_enabled=crypto_enabled, local_ml_mode="off")
+        pers_eng: Optional[MoriesPersonalLiteEngine] = None
+        try:
+            pers_db = project_db_path("personal", home=home_arg)
+            if pers_db != db_path and pers_db.is_file():
+                pers_eng = MoriesPersonalLiteEngine(
+                    db_path=pers_db,
+                    crypto_enabled=_resolve_crypto_flag(pers_db, False),
+                    local_ml_mode="off",
+                )
+            res = render_session_prime(
+                proj_eng,
+                project_label=proj_label,
+                personal_engine=pers_eng,
+                namespace=args.namespace,
+                max_chars=args.max_chars,
+                allow_plaintext_stdout=bool(args.allow_plaintext_stdout),
+            )
+        finally:
+            proj_eng.close()
+            if pers_eng is not None:
+                pers_eng.close()
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res["rendered_context"])
+        return 0
+
+    local_ml_for_cmd = "off"
+    if args.cmd == "status" and getattr(args, "check_ml", False):
+        local_ml_for_cmd = os.environ.get("MORIES_LITE_LOCAL_ML", "off").strip().lower() or "off"
+
+    store = MoriesPersonalLiteEngine(db_path=db_path, crypto_enabled=crypto_enabled, local_ml_mode=local_ml_for_cmd)
     try:
         if args.cmd == "init":
             st = store.status()
-            print(json.dumps({"ok": True, "initialized": True, "db_path": str(db_path), "status": st}, indent=2))
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "initialized": True,
+                        "project": proj_label,
+                        "resolution_source": res_source,
+                        "db_path": str(db_path),
+                        "status": st,
+                    },
+                    indent=2,
+                )
+            )
             return 0
         if args.cmd == "status":
-            print(json.dumps(store.status(), indent=2))
+            st = store.status()
+            st["project"] = proj_label
+            st["resolution_source"] = res_source
+            print(json.dumps(st, indent=2))
+            return 0
+        if args.cmd == "pre-compact":
+            res = render_pre_compact(store, project_label=proj_label, namespace=args.namespace)
+            if args.as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(res["reminder_text"])
+            return 0
+        if args.cmd == "compact":
+            res = compact_store(
+                store,
+                namespace=args.namespace,
+                prune_acked_inbox=bool(args.prune_acked_inbox),
+                prune_closed_sessions=bool(args.prune_closed_sessions),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         if args.cmd == "audit":
             res = audit_store_conflicts(

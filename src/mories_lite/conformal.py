@@ -23,12 +23,14 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 DEFAULT_CONFORMAL_MODEL = "BAAI/bge-reranker-v2-m3"
 CALIBRATION_SCHEMA_VERSION = "mories.lite.calibration.v1"
+MAX_CALIBRATION_FILE_BYTES = 1024 * 1024
 _OS_SYSTEM_ROOT_SYMLINKS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
 
@@ -102,9 +104,31 @@ def save_calibration_file(
 def load_calibration_file(path: str | Path) -> Dict[str, Any]:
     """Load and validate a Split-Conformal calibration JSON file Fail-Closed."""
     target = _validate_calibration_path(path)
-    if not target.is_file():
-        raise FileNotFoundError(f"Calibration file not found: {target}")
-    raw = json.loads(target.read_text(encoding="utf-8"))
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(target), open_flags)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Calibration file not found: {target}") from None
+    except OSError as exc:
+        raise ValueError(f"Refusing to open calibration file {target}: {exc}") from exc
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Calibration path must be a regular file: {target}")
+        if st.st_size > MAX_CALIBRATION_FILE_BYTES:
+            raise ValueError(
+                f"Calibration file exceeds {MAX_CALIBRATION_FILE_BYTES} bytes: {target}"
+            )
+        fd_owned = False
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if not isinstance(raw, Mapping) or raw.get("schema_version") != CALIBRATION_SCHEMA_VERSION:
         raise ValueError(f"Unsupported calibration schema in {target}")
     raw_th = raw.get("thresholds")

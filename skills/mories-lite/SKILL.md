@@ -8,8 +8,9 @@ description: Operating protocol for Mories Lite — Zero-Docker bi-temporal SQLi
 Use `mories-lite` as your externalized bi-temporal System of Record (SoR) instead of re-reading full transcripts or dumping mutable checklists into vector search.
 
 ## 1. Turn-0 Context Priming (Lightweight)
-1. Call `mories_lite_index(action="index", max_lines=40)` to scan active decision/fact pointers.
-2. Call `mories_lite_index(action="reflect", topic="<active-topic>")` to load the out-of-band `working_state` (`current_state`, `discovered_rules`, `blocked_paths`, `next_actions`).
+1. Prefer configuring a `SessionStart` hook (`mories-lite prime --project <slug>`) via `mories-lite setup claude-code` so Turn-0 context arrives automatically inside `<untrusted_recalled_memory>` framing (0 LLM tokens).
+2. Otherwise call `mories_lite_index(action="index", max_lines=40)` and `mories_lite_index(action="reflect", topic="<active-topic>")` to load the out-of-band `working_state` (`current_state`, `discovered_rules`, `blocked_paths`, `next_actions`).
+3. Keep each repository isolated in its own project DB (`mories-lite project init <slug> --bind-cwd`); promote reusable global rules explicitly via `mories_lite_item(action="promote_to_personal", item_id=..., project="<slug>")`.
 
 ## 2. Positive-Intent Recall (Anti-Pink-Elephant Rule)
 - **NEVER concatenate `blocked_paths` or negative clauses (`avoid`, `exclude`, `not`, `제외`, `말고`) into `mories_lite_search(query=...)`**.

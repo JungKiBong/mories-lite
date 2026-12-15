@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import os
 from pathlib import Path
 import threading
 from typing import Any, Dict, List, Optional
+import urllib.parse
 
 from fastmcp import FastMCP
+from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
@@ -22,53 +25,125 @@ LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_export",
 })
 
-_ENGINE_SINGLETON: Optional[Any] = None
+MAX_OPEN_ENGINES = 4
+_ENGINE_POOL: "OrderedDict[str, Any]" = OrderedDict()
+_ENGINE_META: Dict[str, Dict[str, str]] = {}
 _ENGINE_LOCK = threading.Lock()
 
 
-def _default_db_path() -> Path:
-    raw = os.environ.get("MORIES_LITE_DB_PATH", "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    return Path.home() / ".mories" / "lite" / "mories_lite.db"
+def _default_db_path(project: Optional[str] = None) -> Path:
+    path, _, _ = _PROJ_MOD.resolve_db_path(project=project)
+    return path
 
 
 def _default_agent_id() -> str:
     return os.environ.get("MORIES_LITE_AGENT_ID", "default").strip() or "default"
 
 
-def get_engine():
-    global _ENGINE_SINGLETON
-    if _ENGINE_SINGLETON is not None:
-        return _ENGINE_SINGLETON
-    with _ENGINE_LOCK:
-        if _ENGINE_SINGLETON is None:
-            crypto = os.environ.get("MORIES_LITE_CRYPTO", "0").strip().lower() in ("1", "true", "yes")
-            emb_url = os.environ.get("MORIES_LITE_EMBEDDING_URL", "").strip() or None
-            emb_model = os.environ.get("MORIES_LITE_EMBEDDING_MODEL", "BAAI/bge-m3").strip() or "BAAI/bge-m3"
-            emb_key = os.environ.get("MORIES_LITE_EMBEDDING_API_KEY", "").strip() or None
-            conf_url = os.environ.get("MORIES_LITE_CONFORMAL_URL", "").strip() or None
-            local_ml = os.environ.get("MORIES_LITE_LOCAL_ML", "off").strip().lower() or "off"
-            onnx_dir = os.environ.get("MORIES_LITE_ONNX_EMBED_DIR", "").strip() or None
-            _ENGINE_SINGLETON = _LITE_MOD.MoriesPersonalLiteEngine(
-                db_path=_default_db_path(),
-                crypto_enabled=crypto,
-                embedding_base_url=emb_url,
-                embedding_model=emb_model,
-                embedding_api_key=emb_key,
-                conformal_sidecar_url=conf_url,
-                local_ml_mode=local_ml,
-                onnx_embed_dir=onnx_dir,
+def _resolve_mcp_agent(requested: Optional[str], *, field_name: str) -> str:
+    """Enforce server-pinned MORIES_LITE_AGENT_ID when configured; reject cross-agent spoofing."""
+    pinned = os.environ.get("MORIES_LITE_AGENT_ID", "").strip()
+    if pinned:
+        if requested is not None and str(requested).strip() and str(requested).strip() != pinned:
+            raise _LITE_MOD.PersonalLiteValidationError(
+                f"{field_name} cannot override server-pinned MORIES_LITE_AGENT_ID"
             )
-        return _ENGINE_SINGLETON
+        return pinned
+    if requested is not None and str(requested).strip():
+        return str(requested).strip()
+    return "default"
+
+
+def _mcp_allow_plaintext_export() -> bool:
+    return os.environ.get("MORIES_LITE_MCP_ALLOW_PLAINTEXT_EXPORT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _detect_existing_crypto(db_path: Path) -> bool:
+    if not db_path.is_file():
+        return False
+    import sqlite3
+
+    try:
+        quoted = urllib.parse.quote(str(db_path.resolve()), safe="/:")
+        conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT v FROM lite_meta WHERE k = 'crypto_enabled'"
+            ).fetchone()
+            return row is not None and str(row[0]).strip().lower() in ("1", "true", "yes")
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def get_engine(project: Optional[str] = None):
+    """Resolve and return a cached engine (LRU <= MAX_OPEN_ENGINES).
+
+    Security invariant: MCP never auto-creates arbitrary new project DB files on demand;
+    explicit non-'personal' projects must be initialized via `mories-lite project init <slug>`.
+    """
+    target_path, proj_label, source = _PROJ_MOD.resolve_db_path(project=project)
+    if project is not None and str(project).strip():
+        clean_proj = _PROJ_MOD.validate_project_slug(project, allow_personal=True)
+        if clean_proj != "personal" and not target_path.exists():
+            raise _LITE_MOD.PersonalLiteValidationError(
+                f"Project {clean_proj!r} is not initialized; run `mories-lite project init {clean_proj}` first"
+            )
+    key = str(target_path)
+    with _ENGINE_LOCK:
+        cached = _ENGINE_POOL.get(key)
+        if cached is not None:
+            _ENGINE_POOL.move_to_end(key)
+            return cached
+        env_crypto = os.environ.get("MORIES_LITE_CRYPTO", "0").strip().lower() in ("1", "true", "yes")
+        crypto = env_crypto or _detect_existing_crypto(target_path)
+        emb_url = os.environ.get("MORIES_LITE_EMBEDDING_URL", "").strip() or None
+        emb_model = os.environ.get("MORIES_LITE_EMBEDDING_MODEL", "BAAI/bge-m3").strip() or "BAAI/bge-m3"
+        emb_key = os.environ.get("MORIES_LITE_EMBEDDING_API_KEY", "").strip() or None
+        conf_url = os.environ.get("MORIES_LITE_CONFORMAL_URL", "").strip() or None
+        conf_model = os.environ.get("MORIES_LITE_CONFORMAL_MODEL", "").strip() or None
+        cal_file = os.environ.get("MORIES_LITE_CALIBRATION_FILE", "").strip() or None
+        local_ml = os.environ.get("MORIES_LITE_LOCAL_ML", "off").strip().lower() or "off"
+        onnx_dir = os.environ.get("MORIES_LITE_ONNX_EMBED_DIR", "").strip() or None
+        eng = _LITE_MOD.MoriesPersonalLiteEngine(
+            db_path=target_path,
+            crypto_enabled=crypto,
+            embedding_base_url=emb_url,
+            embedding_model=emb_model,
+            embedding_api_key=emb_key,
+            conformal_sidecar_url=conf_url,
+            conformal_model=conf_model,
+            conformal_calibration_path=cal_file,
+            local_ml_mode=local_ml,
+            onnx_embed_dir=onnx_dir,
+        )
+        _ENGINE_POOL[key] = eng
+        _ENGINE_META[key] = {"project": proj_label, "resolution_source": source}
+        _ENGINE_POOL.move_to_end(key)
+        while len(_ENGINE_POOL) > MAX_OPEN_ENGINES:
+            old_key, old_eng = _ENGINE_POOL.popitem(last=False)
+            _ENGINE_META.pop(old_key, None)
+            try:
+                old_eng.close()
+            except Exception:
+                pass
+        return eng
 
 
 def reset_engine_for_tests() -> None:
-    global _ENGINE_SINGLETON
     with _ENGINE_LOCK:
-        if _ENGINE_SINGLETON is not None:
-            _ENGINE_SINGLETON.close()
-            _ENGINE_SINGLETON = None
+        while _ENGINE_POOL:
+            _, eng = _ENGINE_POOL.popitem(last=False)
+            try:
+                eng.close()
+            except Exception:
+                pass
+        _ENGINE_META.clear()
 
 
 def _safe_error(exc: Exception) -> Dict[str, Any]:
@@ -96,10 +171,19 @@ mcp = FastMCP(
 
 
 @mcp.tool()
-async def mories_lite_status() -> Dict[str, Any]:
-    """Return Personal Lite runtime status, DB size, active agents/sessions, unread handoffs, and RSS."""
+async def mories_lite_status(project: Optional[str] = None) -> Dict[str, Any]:
+    """Return Personal Lite runtime status, project binding, DB size, active agents/sessions, unread handoffs, and RSS."""
     try:
-        return await asyncio.to_thread(lambda: get_engine().status())
+        def _run() -> Dict[str, Any]:
+            eng = get_engine(project=project)
+            st = eng.status()
+            meta = _ENGINE_META.get(str(eng.db_path), {})
+            if meta:
+                st["project"] = meta.get("project", "personal")
+                st["resolution_source"] = meta.get("resolution_source", "")
+            return st
+
+        return await asyncio.to_thread(_run)
     except Exception as exc:
         return _safe_error(exc)
 
@@ -108,6 +192,7 @@ async def mories_lite_status() -> Dict[str, Any]:
 async def mories_lite_index(
     action: str = "index",
     namespace: str = "default",
+    project: Optional[str] = None,
     prefix: str = "",
     topic: str = "",
     summary_markdown: Optional[str] = None,
@@ -133,15 +218,15 @@ async def mories_lite_index(
     allow_plaintext_export: bool = False,
 ) -> Dict[str, Any]:
     """Pointer catalog, working_state reflection, DAG projection, sessions, handoff inbox, 0-LLM audit, and wiki export."""
-    eff_viewer = viewer_agent_id if viewer_agent_id is not None else _default_agent_id()
     act_low = str(action or "index").strip().lower()
     try:
+        eff_viewer = _resolve_mcp_agent(viewer_agent_id, field_name="viewer_agent_id")
         if act_low == "audit":
             from .dream_audit import audit_store_conflicts
 
             return await asyncio.to_thread(
                 lambda: audit_store_conflicts(
-                    get_engine(),
+                    get_engine(project=project),
                     namespace=namespace,
                     viewer_agent_id=eff_viewer,
                     auto_link_contradicts=bool(auto_link),
@@ -152,17 +237,19 @@ async def mories_lite_index(
                 return {"ok": False, "error": "validation_error", "detail": "out_dir is required for action='wiki_export'"}
             from .wiki_export import export_markdown_wiki
 
+            # Never honor caller-supplied allow_plaintext_export=True without explicit server-side env opt-in
+            eff_allow_plain = bool(allow_plaintext_export) and _mcp_allow_plaintext_export()
             return await asyncio.to_thread(
                 lambda: export_markdown_wiki(
-                    get_engine(),
+                    get_engine(project=project),
                     out_dir,
                     namespace=namespace,
                     viewer_agent_id=eff_viewer,
-                    allow_plaintext_export=bool(allow_plaintext_export),
+                    allow_plaintext_export=eff_allow_plain,
                 )
             )
         return await asyncio.to_thread(
-            lambda: get_engine().memory_index(
+            lambda: get_engine(project=project).memory_index(
                 action=action,
                 namespace=namespace,
                 prefix=prefix,
@@ -195,6 +282,7 @@ async def mories_lite_index(
 async def mories_lite_remember(
     content: str,
     namespace: str = "default",
+    project: Optional[str] = None,
     memory_kind: str = "fact",
     valid_time: Optional[str] = None,
     subject_id: Optional[str] = None,
@@ -208,10 +296,10 @@ async def mories_lite_remember(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Store an active memory with agent/session/conversation scoping and advisory possible_supersedes_candidates hints."""
-    eff_agent = agent_id if agent_id is not None else _default_agent_id()
     try:
+        eff_agent = _resolve_mcp_agent(agent_id, field_name="agent_id")
         return await asyncio.to_thread(
-            lambda: get_engine().remember(
+            lambda: get_engine(project=project).remember(
                 content=content,
                 namespace=namespace,
                 memory_kind=memory_kind,
@@ -236,6 +324,7 @@ async def mories_lite_search(
     query: str,
     limit: int = 8,
     namespace: str = "default",
+    project: Optional[str] = None,
     memory_kind: Optional[str] = None,
     agent_id: Optional[str] = None,
     session_id: Optional[str] = None,
@@ -253,10 +342,10 @@ async def mories_lite_search(
     expand_hops: int = 0,
 ) -> Dict[str, Any]:
     """Recall memories (retrieval_lane='memory'|'corpus'|'auto') with bi-temporal C3 pruning, hybrid dense/lexical or BM25+RRF scoring, optional Cross-Encoder rerank, and visibility isolation."""
-    eff_viewer = viewer_agent_id if viewer_agent_id is not None else _default_agent_id()
     try:
+        eff_viewer = _resolve_mcp_agent(viewer_agent_id, field_name="viewer_agent_id")
         return await asyncio.to_thread(
-            lambda: get_engine().recall(
+            lambda: get_engine(project=project).recall(
                 query=query,
                 limit=limit,
                 namespace=namespace,
@@ -286,16 +375,17 @@ async def mories_lite_certify(
     question: str,
     claims: List[Dict[str, Any]],
     namespace: str = "default",
+    project: Optional[str] = None,
     viewer_agent_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
     as_of: Optional[str] = None,
     alpha: float = 0.01,
 ) -> Dict[str, Any]:
     """Verify claims against visible active evidence via Split-Conformal NLI verifier (fails closed honestly if unconfigured or uncalibrated)."""
-    eff_viewer = viewer_agent_id if viewer_agent_id is not None else _default_agent_id()
     try:
+        eff_viewer = _resolve_mcp_agent(viewer_agent_id, field_name="viewer_agent_id")
         return await asyncio.to_thread(
-            lambda: get_engine().certify(
+            lambda: get_engine(project=project).certify(
                 question=question,
                 claims=claims,
                 namespace=namespace,
@@ -314,6 +404,7 @@ async def mories_lite_item(
     action: str,
     item_id: Optional[str] = None,
     namespace: str = "default",
+    project: Optional[str] = None,
     target_id: Optional[str] = None,
     rel_type: Optional[str] = None,
     subject_id: Optional[str] = None,
@@ -322,13 +413,13 @@ async def mories_lite_item(
     reason: Optional[str] = None,
     confirmed: bool = False,
 ) -> Dict[str, Any]:
-    """Manage a memory item: 'detail', 'revoke', 'link_relation', 'unlink_relation', 'shred', or 'forget_subject'."""
+    """Manage a memory item: 'detail', 'revoke', 'link_relation', 'unlink_relation', 'shred', 'forget_subject', or 'promote_to_personal'."""
     act = str(action or "").strip().lower()
-    eff_viewer = viewer_agent_id if viewer_agent_id is not None else _default_agent_id()
     try:
+        eff_viewer = _resolve_mcp_agent(viewer_agent_id, field_name="viewer_agent_id")
         if act == "detail":
             return await asyncio.to_thread(
-                lambda: get_engine().get_item(
+                lambda: get_engine(project=project).get_item(
                     item_id or "",
                     namespace=namespace,
                     viewer_agent_id=eff_viewer,
@@ -337,7 +428,7 @@ async def mories_lite_item(
             )
         if act == "revoke":
             return await asyncio.to_thread(
-                lambda: get_engine().revoke_item(
+                lambda: get_engine(project=project).revoke_item(
                     item_id or "",
                     namespace=namespace,
                     viewer_agent_id=eff_viewer,
@@ -347,7 +438,7 @@ async def mories_lite_item(
             )
         if act == "link_relation":
             return await asyncio.to_thread(
-                lambda: get_engine().link_relation(
+                lambda: get_engine(project=project).link_relation(
                     source_id=item_id or "",
                     target_id=target_id or "",
                     rel_type=rel_type or "",
@@ -359,7 +450,7 @@ async def mories_lite_item(
             )
         if act == "unlink_relation":
             return await asyncio.to_thread(
-                lambda: get_engine().unlink_relation(
+                lambda: get_engine(project=project).unlink_relation(
                     source_id=item_id or "",
                     target_id=target_id or "",
                     rel_type=rel_type or "",
@@ -370,7 +461,7 @@ async def mories_lite_item(
             )
         if act == "shred":
             return await asyncio.to_thread(
-                lambda: get_engine().shred_item(
+                lambda: get_engine(project=project).shred_item(
                     item_id or "",
                     namespace=namespace,
                     viewer_agent_id=eff_viewer,
@@ -380,7 +471,7 @@ async def mories_lite_item(
             )
         if act == "forget_subject":
             return await asyncio.to_thread(
-                lambda: get_engine().forget_subject(
+                lambda: get_engine(project=project).forget_subject(
                     subject_id or "",
                     namespace=namespace,
                     viewer_agent_id=eff_viewer,
@@ -388,12 +479,32 @@ async def mories_lite_item(
                     confirmed=confirmed,
                 )
             )
+        if act == "promote_to_personal":
+            def _promote() -> Dict[str, Any]:
+                src_eng = get_engine(project=project)
+                meta = _ENGINE_META.get(str(src_eng.db_path), {})
+                src_proj = str(project or meta.get("project") or "").strip()
+                if not src_proj or src_proj in ("personal", "custom"):
+                    raise _LITE_MOD.PersonalLiteValidationError(
+                        "promote_to_personal requires a named project store (not 'personal' or 'custom')"
+                    )
+                pers_eng = get_engine(project="personal")
+                return _PROJ_MOD.promote_item_to_personal(
+                    src_eng,
+                    pers_eng,
+                    item_id=item_id or "",
+                    from_project=src_proj,
+                    namespace=namespace,
+                    viewer_agent_id=eff_viewer,
+                )
+
+            return await asyncio.to_thread(_promote)
         return {
             "ok": False,
             "error": "validation_error",
             "detail": (
                 f"Unsupported action {action!r}; expected "
-                "detail|revoke|link_relation|unlink_relation|shred|forget_subject"
+                "detail|revoke|link_relation|unlink_relation|shred|forget_subject|promote_to_personal"
             ),
         }
     except Exception as exc:
@@ -403,6 +514,7 @@ async def mories_lite_item(
 @mcp.tool()
 async def mories_lite_export(
     namespace: str = "default",
+    project: Optional[str] = None,
     include_revoked: bool = False,
     agent_id: Optional[str] = None,
     session_id: Optional[str] = None,
@@ -410,10 +522,17 @@ async def mories_lite_export(
     viewer_agent_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Export visible memories, relations, and working_state with SHA-256 integrity for backup or Enterprise promotion."""
-    eff_viewer = viewer_agent_id if viewer_agent_id is not None else _default_agent_id()
     try:
-        return await asyncio.to_thread(
-            lambda: get_engine().export_bundle(
+        eff_viewer = _resolve_mcp_agent(viewer_agent_id, field_name="viewer_agent_id")
+
+        def _export() -> Dict[str, Any]:
+            eng = get_engine(project=project)
+            if eng.crypto_enabled and not _mcp_allow_plaintext_export():
+                raise _LITE_MOD.PersonalLiteValidationError(
+                    "Refusing plaintext MCP export from crypto_enabled=True DB "
+                    "(use CLI `mories-lite export --allow-plaintext-export` or set MORIES_LITE_MCP_ALLOW_PLAINTEXT_EXPORT=1)"
+                )
+            return eng.export_bundle(
                 namespace=namespace,
                 include_revoked=include_revoked,
                 agent_id=agent_id,
@@ -421,7 +540,8 @@ async def mories_lite_export(
                 conversation_id=conversation_id,
                 viewer_agent_id=eff_viewer,
             )
-        )
+
+        return await asyncio.to_thread(_export)
     except Exception as exc:
         return _safe_error(exc)
 

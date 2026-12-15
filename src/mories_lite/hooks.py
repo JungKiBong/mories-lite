@@ -133,16 +133,16 @@ def _resolve_hook_hmac_key(db_path: Path) -> bytes:
         return hashlib.sha256(f"mories-hook-mac-v1:{explicit_sec}".encode("utf-8")).digest()
     if is_enterprise_strict():
         raise RuntimeError("MORIES_HOOK_HMAC_SECRET is required when MORIES_ENTERPRISE_STRICT=1")
-    app_sec = os.environ.get("SECRET_KEY", "").strip()
-    if app_sec and app_sec.lower() not in _WEAK_DEFAULT_SECRETS:
-        return hashlib.sha256(f"mories-hook-mac-v1:{app_sec}".encode("utf-8")).digest()
-    cache_key = str(db_path.parent.resolve())
+    parent_dir = _validate_safe_db_path(str(db_path.parent), "hooks_db_parent")
+    cache_key = str(parent_dir)
     with _HMAC_KEY_LOCK:
         cached = _HMAC_KEY_CACHE.get(cache_key)
         if cached is not None:
             return cached
-        key_file = db_path.parent / ".mories_hook_hmac.key"
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        key_file = parent_dir / ".mories_hook_hmac.key"
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        if key_file.is_symlink():
+            raise RuntimeError(f"Refusing symlink HMAC key file: {key_file}")
         if key_file.is_file():
             raw = key_file.read_bytes().strip()
             if len(raw) >= 32:
@@ -150,7 +150,7 @@ def _resolve_hook_hmac_key(db_path: Path) -> bytes:
                 _HMAC_KEY_CACHE[cache_key] = derived
                 return derived
         fresh = secrets.token_hex(32).encode("ascii")
-        tmp_file = db_path.parent / f".mories_hook_hmac.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        tmp_file = parent_dir / f".mories_hook_hmac.{os.getpid()}.{secrets.token_hex(4)}.tmp"
         fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             os.write(fd, fresh)
@@ -287,6 +287,9 @@ def _clean_short_text(value: Any, field: str, *, max_len: int = 128, allow_empty
     return cleaned
 
 
+_OS_SYSTEM_ROOT_SYMLINKS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
+
+
 def _validate_safe_db_path(raw: str, field_name: str) -> Path:
     if not isinstance(raw, str) or not raw.strip() or _has_control_chars(raw):
         raise ValueError(f"Invalid {field_name}")
@@ -295,7 +298,19 @@ def _validate_safe_db_path(raw: str, field_name: str) -> Path:
         raise ValueError(f"Path traversal forbidden in {field_name}")
     if p.is_symlink():
         raise ValueError(f"Symlink forbidden for {field_name}")
-    return p.resolve()
+    for anc in p.parents:
+        if str(anc) in _OS_SYSTEM_ROOT_SYMLINKS:
+            continue
+        if anc.is_symlink():
+            raise ValueError(f"Symlink parent directory forbidden for {field_name}: {anc}")
+    for suffix in ("-wal", "-shm"):
+        if Path(f"{p}{suffix}").is_symlink():
+            raise ValueError(f"Symlink sidecar {suffix} forbidden for {field_name}")
+    resolved = p.resolve()
+    for suffix in ("-wal", "-shm"):
+        if Path(f"{resolved}{suffix}").is_symlink():
+            raise ValueError(f"Resolved symlink sidecar {suffix} forbidden for {field_name}")
+    return resolved
 
 
 def _now_rfc3339() -> str:
