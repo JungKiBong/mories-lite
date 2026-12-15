@@ -44,7 +44,7 @@ def _safe_topic_slug(topic: str, used: Set[str]) -> str:
 
 
 def _escape_inline(text: str) -> str:
-    return re.sub(r"\s+", " ", str(text or "")).strip()
+    return re.sub(r"\s+", " ", str(text or "")).replace("`", "'").strip()
 
 
 def _escape_md_label(text: str) -> str:
@@ -152,6 +152,7 @@ def export_markdown_wiki(
     superseded_by: Dict[str, List[str]] = {}
     explicit_contradicts: List[Tuple[str, str, str]] = []
 
+    related_peers: Dict[str, List[str]] = {}
     for rel in relations:
         rtype = str(rel.get("rel_type") or "")
         src = str(rel.get("source_id") or "")
@@ -160,6 +161,9 @@ def export_markdown_wiki(
             superseded_by.setdefault(tgt, []).append(src)
         elif rtype == "CONTRADICTS" and src and tgt:
             explicit_contradicts.append((src, tgt, str(rel.get("created_at") or "")))
+        elif rtype == "RELATED_TO" and src and tgt:
+            related_peers.setdefault(src, []).append(tgt)
+            related_peers.setdefault(tgt, []).append(src)
 
     superseded_ids: Set[str] = set(superseded_by.keys())
     # Filter explicit contradicts where either side was already superseded
@@ -232,6 +236,20 @@ def export_markdown_wiki(
             dec_lines.append(f"## `{iid}` ({kind}){badge}")
             dec_lines.append("")
             dec_lines.append(f"- **Valid Time**: `{vt}` | **Agent**: `@{agent}` | **Visibility**: `{it.get('visibility', 'shared_local')}`")
+            meta = it.get("metadata") if isinstance(it.get("metadata"), Mapping) else {}
+            dt = str(meta.get("doc_type") or "").strip()
+            tags = [str(t) for t in (meta.get("tags") or [])[:12]] if isinstance(meta.get("tags"), list) else []
+            if dt or tags:
+                tag_str = " ".join(f"`#{_escape_inline(t)}`" for t in tags)
+                parts_m = []
+                if dt:
+                    parts_m.append(f"**Doc Type**: `{_escape_inline(dt)}`")
+                if tag_str:
+                    parts_m.append(f"**Tags**: {tag_str}")
+                dec_lines.append("- " + " | ".join(parts_m))
+            peers = [p for p in dict.fromkeys(related_peers.get(iid, ())) if p not in superseded_ids][:8]
+            if peers:
+                dec_lines.append("- **Related**: " + ", ".join(f"`{p}`" for p in peers))
             if it.get("subject_id"):
                 dec_lines.append(f"- **Subject**: `{it['subject_id']}`")
             dec_lines.append("")

@@ -14,7 +14,7 @@ from fastmcp import FastMCP
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
@@ -169,7 +169,11 @@ mcp = FastMCP(
         "post_handoff|poll_handoffs|audit|wiki_export). "
         "Write memories in 1 step via mories_lite_remember (inspect possible_supersedes_candidates hints to link "
         "SUPERSEDES or CONTRADICTS; keep working_state out-of-band). "
-        "Recall via mories_lite_search with positive-intent queries and c3_mode='prune'|'prune_and_hydrate'. "
+        "Recall via mories_lite_search with positive-intent queries, optional doc_type/tag filters, expand_hops=1..2 "
+        "(to include RELATED_TO papers/patents/reports in related_items), and c3_mode='prune'|'prune_and_hydrate'. "
+        "PROVENANCE RULE: When answering with numbers, tables, LaTeX formulas, or figures from recalled memories, "
+        "always cite source provenance from metadata (source_file, line_start-line_end, heading, page if present, "
+        "identifiers such as DOI/patent ID, and item_id); if metadata.figures is present, surface figure caption and path. "
         "Promote reusable project decisions to global personal.db via mories_lite_item(action='promote_to_personal'). "
         "Use `mories-lite prime` (SessionStart) and `mories-lite pre-compact` (PreCompact) hooks for automatic 0-LLM priming."
     ),
@@ -356,8 +360,10 @@ async def mories_lite_search(
     rerank_top_n: int = 12,
     ood_logit_floor: Optional[float] = None,
     expand_hops: int = 0,
+    tag: Optional[str] = None,
+    doc_type: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Recall memories (retrieval_lane='memory'|'corpus'|'auto') with bi-temporal C3 pruning, hybrid dense/lexical or BM25+RRF scoring, optional Cross-Encoder rerank, and visibility isolation."""
+    """Recall memories (retrieval_lane='memory'|'corpus'|'auto') with bi-temporal C3 pruning, hybrid dense/BM25 scoring, optional tag/doc_type filters, RELATED_TO graph expansion (expand_hops=1..2), and visibility isolation."""
     try:
         eff_viewer = _resolve_mcp_agent(viewer_agent_id, field_name="viewer_agent_id")
         return await asyncio.to_thread(
@@ -380,6 +386,8 @@ async def mories_lite_search(
                 rerank_top_n=rerank_top_n,
                 ood_logit_floor=ood_logit_floor,
                 expand_hops=expand_hops,
+                tag=tag,
+                doc_type=doc_type,
             )
         )
     except Exception as exc:

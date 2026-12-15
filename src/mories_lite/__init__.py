@@ -21,7 +21,15 @@ from .dream_audit import (
     detect_structural_conflict,
     extract_structured_specs,
 )
+from .graph_interop import (
+    export_graph_to_file,
+    parse_graph_file,
+    render_graph_cypher,
+    render_graph_graphml,
+    render_graph_jsonld,
+)
 from .hooks import EventHookStore, evaluate_epoch_gate, validate_zero_pii_event
+from .importers import ParsedRecord, ParsedWikiBundle, parse_wiki_source, parse_yaml_frontmatter
 from .lifecycle import (
     compact_store,
     render_pre_compact,
@@ -37,6 +45,7 @@ from .migration import (
     migrate_bundle_to_full,
     verify_bundle_integrity,
 )
+from .pipeline import ingest_parsed_bundle, run_migration_pipeline
 from .projects import (
     bind_directory,
     init_project,
@@ -60,7 +69,7 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 __all__ = [
     "BUNDLE_SCHEMA_VERSION",
@@ -71,6 +80,8 @@ __all__ = [
     "LocalEmbeddedEmbedder",
     "MoriesLiteStore",
     "MoriesPersonalLiteEngine",
+    "ParsedRecord",
+    "ParsedWikiBundle",
     "PersonalLiteError",
     "PersonalLiteKeyDestroyedError",
     "PersonalLiteValidationError",
@@ -86,9 +97,11 @@ __all__ = [
     "enforce_positive_intent_query",
     "evaluate_epoch_gate",
     "export_bundle_to_file",
+    "export_graph_to_file",
     "export_markdown_wiki",
     "extract_structured_specs",
     "import_bundle_into_lite",
+    "ingest_parsed_bundle",
     "init_project",
     "list_projects",
     "load_bindings",
@@ -96,14 +109,21 @@ __all__ = [
     "lookup_bound_project",
     "migrate_bundle_to_full",
     "normalize_agent_claim",
+    "parse_graph_file",
+    "parse_wiki_source",
+    "parse_yaml_frontmatter",
     "project_db_path",
     "promote_item_to_personal",
+    "render_graph_cypher",
+    "render_graph_graphml",
+    "render_graph_jsonld",
     "render_pre_compact",
     "render_session_prime",
     "render_setup_snippet",
     "resolve_db_path",
     "resolve_lite_home",
     "resolve_multi_agent_conflicts",
+    "run_migration_pipeline",
     "sanitize_untrusted_text",
     "save_calibration_file",
     "split_conformal_quantile",

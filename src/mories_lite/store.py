@@ -28,11 +28,14 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.6.1"
+LITE_ENGINE_VERSION = "0.7.0"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
-ALLOWED_REL_TYPES: frozenset[str] = frozenset({"SUPERSEDES", "CONTRADICTS"})
+ALLOWED_REL_TYPES: frozenset[str] = frozenset({"SUPERSEDES", "CONTRADICTS", "RELATED_TO"})
+ALLOWED_DOC_TYPES: frozenset[str] = frozenset(
+    {"paper", "patent", "report", "decision", "knowledge", "history", "log"}
+)
 ALLOWED_RECALL_MODES: frozenset[str] = frozenset({"standard", "fast_kv"})
 ALLOWED_RETRIEVAL_LANES: frozenset[str] = frozenset({"memory", "corpus", "auto"})
 ALLOWED_RERANK_MODES: frozenset[str] = frozenset({"none", "auto", "cross_encoder"})
@@ -347,10 +350,256 @@ def _cosine_scores(query_vec: Sequence[float], doc_vecs: Sequence[bytes]) -> Lis
         return out
 
 
+_KO_JOSA_SUFFIXES: Tuple[str, ...] = (
+    "에서는", "으로는", "부터는", "까지는", "인가요", "입니까", "입니다", "이라는",
+    "에서", "으로", "에게", "한테", "까지", "부터", "보다", "처럼", "같이", "인가", "인지", "이란",
+    "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만", "요",
+)
+_KO_PRIMARY_1CHAR_JOSA: frozenset[str] = frozenset({
+    "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만",
+})
+# State vs Episode canonical priority (all <= 1.0 so final scores remain cleanly in [0, 1])
+_CANONICAL_KIND_WEIGHTS: Mapping[str, float] = {
+    "decision": 1.00,
+    "fact": 0.96,
+    "synthesis": 0.93,
+    "experience": 0.72,
+}
+_SUPERSEDED_SOFT_DEMOTION = 0.35
+
+
+def _strip_ko_josa(tok: str, *, allow_1char_stem: bool = False) -> Optional[str]:
+    """Strip one trailing Korean particle/ending when present, returning the stem or None."""
+    tlen = len(tok)
+    if tlen < 2:
+        return None
+    for suf in _KO_JOSA_SUFFIXES:
+        slen = len(suf)
+        if tlen <= slen or not tok.endswith(suf):
+            continue
+        stem = tok[:-slen]
+        if len(stem) >= 2:
+            return stem
+        if allow_1char_stem and len(stem) == 1 and suf in _KO_PRIMARY_1CHAR_JOSA:
+            return stem
+    return None
+
+
+_SENSITIVE_ATTR_KEY_RE = re.compile(
+    r"(?:password|passwd|passphrase|pwd|secret|token|api[_ -]?key|private[_ -]?key|credential|"
+    r"access[_ -]?key|auth[_ -]?key|authorization|bearer|jwt|cookie|dsn|database[_ -]?url|"
+    r"connection[_ -]?string|webhook|ssh[_ -]?key|signing[_ -]?key|encryption[_ -]?key|"
+    r"master[_ -]?key|\bpat\b|\bkek\b|\bdek\b|비밀번호|토큰|시크릿|인증키|암호키)",
+    re.IGNORECASE,
+)
+_SENSITIVE_VALUE_RE = re.compile(
+    r"(?:"
+    r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:[^/\s@]{1,128}@"
+    r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}"
+    r"|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----"
+    r"|(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}"
+    r")"
+)
+
+
+def _is_sensitive_attr(key: str, val: str) -> bool:
+    return bool(_SENSITIVE_ATTR_KEY_RE.search(key) or _SENSITIVE_VALUE_RE.search(val))
+
+
+def _extract_searchable_meta_text(meta: Any, *, max_chars: int = 1536) -> str:
+    """Flatten searchable R&D metadata (doc_type, tags, identifiers, measurements, tables, formulas, figures, attributes) without altering content."""
+    if not isinstance(meta, Mapping) or not meta:
+        return ""
+    parts: List[str] = []
+    dt = meta.get("doc_type")
+    if isinstance(dt, str) and dt.strip():
+        parts.append(dt.strip())
+    tags = meta.get("tags")
+    if isinstance(tags, list):
+        for t in tags[:24]:
+            ts = str(t or "").strip().lstrip("#")
+            if ts and not _SENSITIVE_VALUE_RE.search(ts):
+                parts.append(ts)
+    idents = meta.get("identifiers")
+    if isinstance(idents, list):
+        for ident in idents[:16]:
+            is_str = str(ident or "").strip()
+            if is_str and not _SENSITIVE_VALUE_RE.search(is_str):
+                parts.append(is_str)
+    # Place high-signal R&D artifacts ahead of verbose attributes so dense attributes never starve tables/formulas/figures
+    measurements = meta.get("measurements")
+    if isinstance(measurements, list):
+        for mval in measurements[:16]:
+            ms = str(mval or "").strip()
+            if ms and not _SENSITIVE_VALUE_RE.search(ms):
+                parts.append(ms)
+    tables = meta.get("tables")
+    if isinstance(tables, list):
+        for tbl in tables[:4]:
+            if not isinstance(tbl, Mapping):
+                continue
+            cap = str(tbl.get("caption") or "").strip()
+            if cap and not _SENSITIVE_VALUE_RE.search(cap):
+                parts.append(cap)
+            hdrs = tbl.get("headers")
+            if isinstance(hdrs, list):
+                for h in hdrs[:8]:
+                    hs = str(h or "").strip()
+                    if hs and not _SENSITIVE_VALUE_RE.search(hs):
+                        parts.append(hs)
+    formulas = meta.get("formulas")
+    if isinstance(formulas, list):
+        for fexpr in formulas[:8]:
+            fs = str(fexpr or "").strip()
+            if fs and not _SENSITIVE_VALUE_RE.search(fs):
+                # Expose LaTeX command names & identifiers (e.g., \sigma -> sigma, E_a -> E_a) for lexical matching
+                cleaned = re.sub(r"[\\{}^$]", " ", fs)
+                parts.append(re.sub(r"\s+", " ", cleaned).strip())
+    figures = meta.get("figures")
+    if isinstance(figures, list):
+        for fig in figures[:8]:
+            if not isinstance(fig, Mapping):
+                continue
+            cap = str(fig.get("caption") or "").strip()
+            fpath = str(fig.get("path") or "").strip()
+            if cap and not _SENSITIVE_VALUE_RE.search(cap):
+                parts.append(cap)
+            if fpath and not _SENSITIVE_VALUE_RE.search(fpath) and not _SENSITIVE_ATTR_KEY_RE.search(fpath):
+                stem = Path(fpath).stem
+                if stem and stem not in (".", ".."):
+                    parts.append(stem)
+    attrs = meta.get("attributes")
+    if isinstance(attrs, Mapping):
+        attr_parts: List[str] = []
+        for k, v in list(attrs.items())[:24]:
+            ks = str(k or "").strip()
+            vs = str(v or "").strip()
+            if _is_sensitive_attr(ks, vs):
+                continue
+            if ks and vs:
+                attr_parts.append(f"{ks} {vs}")
+            elif vs:
+                attr_parts.append(vs)
+        if attr_parts:
+            parts.append(" ".join(attr_parts)[:512])
+    if not parts:
+        return ""
+    joined = " ".join(parts)
+    return joined[:max_chars]
+
+
+def _item_searchable_text(item: Mapping[str, Any]) -> str:
+    content = str(item.get("content") or "")
+    meta_txt = _extract_searchable_meta_text(item.get("metadata"))
+    return f"{content}\n{meta_txt}" if meta_txt else content
+
+
+def _item_matches_meta_filters(
+    item: Mapping[str, Any],
+    *,
+    tag_norm: Optional[str],
+    doc_type_norm: Optional[str],
+) -> bool:
+    if tag_norm is None and doc_type_norm is None:
+        return True
+    meta = item.get("metadata")
+    if not isinstance(meta, Mapping):
+        return False
+    if doc_type_norm is not None:
+        if str(meta.get("doc_type") or "").strip().lower() != doc_type_norm:
+            return False
+    if tag_norm is not None:
+        raw_tags = meta.get("tags")
+        if not isinstance(raw_tags, list):
+            return False
+        norm_tags = {str(t or "").strip().lstrip("#").lower() for t in raw_tags if str(t or "").strip()}
+        if tag_norm not in norm_tags:
+            return False
+    return True
+
+
+def _expand_related_items(
+    *,
+    seed_items: Sequence[Mapping[str, Any]],
+    all_visible_by_id: Mapping[str, Dict[str, Any]],
+    rels: Sequence[Mapping[str, Any]],
+    sup_set: Set[str],
+    con_set: Set[str],
+    max_hops: int,
+    prune_superseded: bool,
+    max_related: int = 8,
+) -> List[Dict[str, Any]]:
+    """Visibility-safe bounded BFS over RELATED_TO / CONTRADICTS / SUPERSEDES edges from recalled seeds."""
+    if max_hops <= 0 or not seed_items or not rels:
+        return []
+    seed_ids = [str(it["item_id"]) for it in seed_items if it.get("item_id")]
+    if not seed_ids:
+        return []
+    adj: Dict[str, List[Tuple[str, str, str]]] = {}
+    for r in rels:
+        s = str(r["source_id"])
+        t = str(r["target_id"])
+        if s not in all_visible_by_id or t not in all_visible_by_id:
+            continue
+        rtype = str(r.get("rel_type") or "RELATED_TO")
+        reason = str(r.get("reason") or "")
+        adj.setdefault(s, []).append((t, rtype, reason))
+        adj.setdefault(t, []).append((s, rtype, reason))
+    for k in adj:
+        adj[k].sort(key=lambda x: (0 if x[1] == "RELATED_TO" else 1, x[0]))
+
+    visited: Set[str] = set(seed_ids)
+    frontier: List[str] = list(seed_ids)
+    out: List[Dict[str, Any]] = []
+    for hop in range(1, max_hops + 1):
+        if len(out) >= max_related or not frontier:
+            break
+        next_frontier: List[str] = []
+        for cur in frontier:
+            for nb, rtype, reason in adj.get(cur, ()):
+                if nb in visited:
+                    continue
+                visited.add(nb)
+                if prune_superseded and nb in sup_set:
+                    continue
+                nb_item = all_visible_by_id.get(nb)
+                if nb_item is None:
+                    continue
+                entry = dict(nb_item)
+                entry["superseded_by_edge"] = nb in sup_set
+                entry["has_active_contradiction"] = nb in con_set
+                entry["relation_hop"] = hop
+                entry["relation_type"] = rtype
+                entry["via_item_id"] = cur
+                if reason:
+                    entry["relation_reason"] = reason
+                out.append(entry)
+                next_frontier.append(nb)
+                if len(out) >= max_related:
+                    break
+            if len(out) >= max_related:
+                break
+        frontier = next_frontier
+    return out
+
+
 def _tokenize_simple(text: str) -> Set[str]:
     # Preserve 1-char alphanumeric identifiers (e.g. A, B, X, 0, 1) while skipping stopwords
     raw = re.findall(r"[A-Za-z0-9_]+|[가-힣]{2,}", str(text or "").lower())
-    return {tok for tok in raw if tok not in _STOPWORDS}
+    out: Set[str] = set()
+    for tok in raw:
+        if tok not in _STOPWORDS:
+            out.add(tok)
+        if tok and "가" <= tok[0] <= "힣":
+            stem = _strip_ko_josa(tok, allow_1char_stem=False)
+            if stem and stem not in _STOPWORDS:
+                out.add(stem)
+    return out
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -468,7 +717,7 @@ class _LexicalNamespaceIndex:
     def _index_one(self, item: Dict[str, Any]) -> None:
         iid = str(item["item_id"])
         self.items_by_id[iid] = item
-        toks = _tokenize_simple(str(item.get("content") or ""))
+        toks = _tokenize_simple(_item_searchable_text(item))
         self.doc_tokens[iid] = toks
         for tok in toks:
             self.postings.setdefault(tok, []).append(iid)
@@ -503,15 +752,19 @@ class _LexicalNamespaceIndex:
         if not q_toks or not allowed_ids:
             return []
         scores: Counter[str] = Counter()
-        n_docs = max(1, self.doc_count)
+        # Scope corpus statistics (N, df) strictly to allowed_ids so hidden/private items
+        # can never shift Stage-1 prefilter IDF or candidate selection across viewers.
+        n_docs = max(1, len(allowed_ids))
         for tok in q_toks:
             plist = self.postings.get(tok)
             if not plist:
                 continue
-            idf = math.log(1.0 + (n_docs + 1.0) / (len(plist) + 1.0))
-            for iid in plist:
-                if iid in allowed_ids:
-                    scores[iid] += idf
+            visible_hits = [iid for iid in plist if iid in allowed_ids]
+            if not visible_hits:
+                continue
+            idf = math.log(1.0 + (n_docs + 1.0) / (len(visible_hits) + 1.0))
+            for iid in visible_hits:
+                scores[iid] += idf
         if not scores:
             return []
         return [iid for iid, _ in scores.most_common(top_k)]
@@ -1006,15 +1259,35 @@ class MoriesPersonalLiteEngine:
                             )
                             """
                         )
+                        # Never store private items in global lite_items_fts (eliminates cross-viewer FTS5 IDF/slot oracles)
+                        conn.execute(
+                            "DELETE FROM lite_items_fts WHERE item_id IN ("
+                            "SELECT item_id FROM lite_items WHERE visibility != 'shared_local')"
+                        )
                         fts_count = int(conn.execute("SELECT COUNT(*) FROM lite_items_fts").fetchone()[0])
                         act_count = int(
-                            conn.execute("SELECT COUNT(*) FROM lite_items WHERE state = 'active'").fetchone()[0]
+                            conn.execute(
+                                "SELECT COUNT(*) FROM lite_items WHERE state = 'active' AND visibility = 'shared_local'"
+                            ).fetchone()[0]
                         )
                         if fts_count == 0 and act_count > 0:
-                            conn.execute(
-                                "INSERT INTO lite_items_fts(item_id, namespace, content) "
-                                "SELECT item_id, namespace, content FROM lite_items WHERE state = 'active'"
-                            )
+                            active_rows = conn.execute(
+                                "SELECT item_id, namespace, content, metadata_json FROM lite_items "
+                                "WHERE state = 'active' AND visibility = 'shared_local'"
+                            ).fetchall()
+                            for ar in active_rows:
+                                fts_txt = str(ar["content"] or "")
+                                try:
+                                    m_obj = json.loads(str(ar["metadata_json"] or "{}"))
+                                except Exception:
+                                    m_obj = {}
+                                m_txt = _extract_searchable_meta_text(m_obj)
+                                if m_txt:
+                                    fts_txt = f"{fts_txt}\n{m_txt}"
+                                conn.execute(
+                                    "INSERT INTO lite_items_fts(item_id, namespace, content) VALUES (?, ?, ?)",
+                                    (str(ar["item_id"]), str(ar["namespace"]), fts_txt),
+                                )
                         self._fts5_enabled = True
                     except sqlite3.OperationalError:
                         self._fts5_enabled = False
@@ -1397,10 +1670,12 @@ class MoriesPersonalLiteEngine:
                         stored_meta, req_id, ag_id, sess_id, conv_id, vis,
                     ),
                 )
-                if self._fts5_enabled and not self.crypto_enabled:
+                if self._fts5_enabled and not self.crypto_enabled and vis == "shared_local":
+                    meta_fts = _extract_searchable_meta_text(meta_obj)
+                    fts_text = f"{text}\n{meta_fts}" if meta_fts else text
                     conn.execute(
                         "INSERT INTO lite_items_fts(item_id, namespace, content) VALUES (?, ?, ?)",
-                        (iid, ns, text),
+                        (iid, ns, fts_text),
                     )
 
                 created_relations: List[Dict[str, Any]] = []
@@ -1449,7 +1724,8 @@ class MoriesPersonalLiteEngine:
             else:
                 self._lex_cache.pop(ns, None)
             if existing_bm25 is not None and existing_bm25[0] == epoch_info["prev_epoch"]:
-                existing_bm25[1].upsert(iid, text)
+                meta_bm25 = _extract_searchable_meta_text(meta_obj)
+                existing_bm25[1].upsert(iid, f"{text}\n{meta_bm25}" if meta_bm25 else text)
                 self._bm25_cache[ns] = (epoch_info["epoch"], existing_bm25[1])
                 self._bm25_cache.move_to_end(ns)
             else:
@@ -2173,7 +2449,7 @@ class MoriesPersonalLiteEngine:
         if as_of_iso is None:
             rows = conn.execute(
                 """
-                SELECT r.rel_id, r.rel_type, r.source_id, r.target_id, r.created_at
+                SELECT r.rel_id, r.rel_type, r.source_id, r.target_id, r.reason, r.created_at
                 FROM lite_relations r
                 JOIN lite_items s ON s.item_id = r.source_id
                 JOIN lite_items t ON t.item_id = r.target_id
@@ -2187,7 +2463,7 @@ class MoriesPersonalLiteEngine:
         else:
             rows = conn.execute(
                 """
-                SELECT r.rel_id, r.rel_type, r.source_id, r.target_id, r.created_at
+                SELECT r.rel_id, r.rel_type, r.source_id, r.target_id, r.reason, r.created_at
                 FROM lite_relations r
                 JOIN lite_items s ON s.item_id = r.source_id
                 JOIN lite_items t ON t.item_id = r.target_id
@@ -2362,7 +2638,9 @@ class MoriesPersonalLiteEngine:
         conv = _validate_optional_id(conversation_id, field_name="conversation_id")
         conn = self._require_conn()
         with self._lock:
-            rels = self._active_relations_snapshot(conn, ns, as_of_iso=as_of_iso)
+            all_rels = self._active_relations_snapshot(conn, ns, as_of_iso=as_of_iso)
+            # Keep state_dag_projection.v1 strictly scoped to epistemic state transitions (SUPERSEDES / CONTRADICTS)
+            rels = [r for r in all_rels if str(r.get("rel_type") or "") in ("SUPERSEDES", "CONTRADICTS")]
             items = self._fetch_visible_items_locked(
                 conn, ns, as_of_iso=as_of_iso, viewer_agent_id=viewer, viewer_conversation_id=conv
             )
@@ -2805,12 +3083,34 @@ class MoriesPersonalLiteEngine:
     # Recall: Balanced Stage-1 Prefilter + Thread-Safe Cached Synapse + Track-3 C3
     # ------------------------------------------------------------------
     def _build_fts5_query(self, query: str) -> Optional[str]:
-        toks = [t for t in re.findall(r"[A-Za-z0-9_가-힣]{2,}", query.lower()) if t not in _STOPWORDS]
-        if not toks:
-            toks = re.findall(r"[A-Za-z0-9_가-힣]+", query.lower())
-        if not toks:
+        q_low = str(query or "").lower()
+        # Split on '_', '.', '-' so quoted literals NEVER trigger multi-thousand-term FTS5 phrase scans
+        raw_toks = re.findall(r"[A-Za-z0-9가-힣._-]+", q_low)
+        expanded: List[str] = []
+        for raw in raw_toks:
+            cleaned = raw.strip("._-")
+            if not cleaned:
+                continue
+            parts = [p for p in re.split(r"[._-]+", cleaned) if p]
+            for part in parts:
+                if len(part) > 64:
+                    continue
+                if part not in _STOPWORDS:
+                    expanded.append(part)
+                # Strip Korean particles on pure Hangul OR mixed ASCII+Hangul tokens (e.g. 'api는', '8080은')
+                if part and "가" <= part[-1] <= "힣":
+                    stem = _strip_ko_josa(part, allow_1char_stem=True)
+                    if stem and len(stem) <= 64 and stem not in _STOPWORDS:
+                        expanded.append(stem)
+        if not expanded:
+            expanded = [t for t in re.findall(r"[A-Za-z0-9가-힣]{1,64}", q_low) if t]
+        if not expanded:
             return None
-        dedup = list(dict.fromkeys(toks))[:24]
+        # Strictly whitelist single FTS5 word literals (no '_' phrase separators, max 64 chars)
+        safe = [t for t in expanded if re.fullmatch(r"[A-Za-z0-9가-힣]{1,64}", t)]
+        if not safe:
+            return None
+        dedup = list(dict.fromkeys(safe))[:32]
         return " OR ".join(f'"{t}"' for t in dedup)
 
     def _fts5_fetch_candidates_locked(
@@ -2820,25 +3120,70 @@ class MoriesPersonalLiteEngine:
         query: str,
         *,
         limit_rows: int = 128,
+        memory_kind: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        apply_kind_priority: bool = False,
         viewer_agent_id: Optional[str] = None,
         viewer_conversation_id: Optional[str] = None,
     ) -> Optional[List[Dict[str, Any]]]:
         fts_q = self._build_fts5_query(query)
         if not fts_q:
             return None
+        where_clauses = [
+            "f.namespace = ?",
+            "i.namespace = ?",
+            "i.state = 'active'",
+            "lite_items_fts MATCH ?",
+        ]
+        params: List[Any] = [ns, ns, fts_q]
+        # Push visibility enforcement directly into SQL BEFORE LIMIT
+        vis_clauses = ["i.visibility = 'shared_local'"]
+        if viewer_agent_id is not None:
+            vis_clauses.append("(i.visibility = 'agent_private' AND i.agent_id = ?)")
+            params.append(viewer_agent_id)
+        if viewer_conversation_id is not None:
+            vis_clauses.append("(i.visibility = 'conversation_private' AND i.conversation_id = ?)")
+            params.append(viewer_conversation_id)
+        where_clauses.append("(" + " OR ".join(vis_clauses) + ")")
+        if memory_kind is not None:
+            where_clauses.append("i.memory_kind = ?")
+            params.append(memory_kind)
+        if agent_id is not None:
+            where_clauses.append("i.agent_id = ?")
+            params.append(agent_id)
+        if session_id is not None:
+            where_clauses.append("i.session_id = ?")
+            params.append(session_id)
+        if conversation_id is not None:
+            where_clauses.append("i.conversation_id = ?")
+            params.append(conversation_id)
+
+        if apply_kind_priority and memory_kind is None:
+            # SQLite FTS5 bm25() is strictly negative (more negative = better match);
+            # boost canonical decision/fact/synthesis ahead of verbose experience logs.
+            order_sql = """(
+                bm25(lite_items_fts) * CASE i.memory_kind
+                    WHEN 'decision' THEN 1.25
+                    WHEN 'fact' THEN 1.15
+                    WHEN 'synthesis' THEN 1.10
+                    WHEN 'experience' THEN 0.80
+                    ELSE 1.0
+                END
+            ) ASC"""
+        else:
+            order_sql = "bm25(lite_items_fts) ASC"
+        params.append(int(limit_rows))
+        sql = (
+            "SELECT i.* FROM lite_items_fts f "
+            "JOIN lite_items i ON i.item_id = f.item_id "
+            f"WHERE {' AND '.join(where_clauses)} "
+            f"ORDER BY {order_sql} "
+            "LIMIT ?"
+        )
         try:
-            rows = conn.execute(
-                """
-                SELECT i.*
-                FROM lite_items_fts f
-                JOIN lite_items i ON i.item_id = f.item_id
-                WHERE f.namespace = ? AND i.namespace = ? AND i.state = 'active'
-                  AND lite_items_fts MATCH ?
-                ORDER BY bm25(lite_items_fts) ASC
-                LIMIT ?
-                """,
-                (ns, ns, fts_q, int(limit_rows)),
-            ).fetchall()
+            rows = conn.execute(sql, tuple(params)).fetchall()
         except sqlite3.OperationalError:
             return None
         if not rows:
@@ -2905,6 +3250,95 @@ class MoriesPersonalLiteEngine:
 
         return [by_id[iid] for iid in selected_ids[:STAGE1_TOTAL_CAP]], True
 
+    def _tokenize_bm25_memory(self, text: str) -> List[str]:
+        """Bilingual EN/alnum + tech-ID + Korean/CJK 2-gram + Josa-stem tokenizer for memory BM25."""
+        corpus_mod = self._load_corpus_rag_module()
+        s = str(text or "").strip().lower()
+        if not s:
+            return []
+        toks = corpus_mod.tokenize_corpus_text(s)
+        extra: List[str] = []
+        for run in re.findall(r"[a-z0-9가-힣]{2,}", s):
+            if "가" <= run[-1] <= "힣":
+                stem = _strip_ko_josa(run, allow_1char_stem=True)
+                if stem and stem not in corpus_mod._KO_STOPWORDS:
+                    extra.append(stem)
+        # Preserve 1-char ASCII letter identifiers (e.g. A, B, X) without double-counting digits 0-9
+        # (digits are already emitted by tokenize_corpus_text) and without dropping 'a'.
+        for ch in re.findall(r"(?<![a-z0-9_])[a-z](?![a-z0-9_])", s):
+            if ch not in _STOPWORDS:
+                extra.append(ch)
+        if extra:
+            toks.extend(extra)
+        return toks
+
+    def _score_candidates_bm25(
+        self,
+        query: str,
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        corpus_n: Optional[int] = None,
+        k1: float = 1.5,
+        b: float = 0.35,
+    ) -> List[float]:
+        """Compute viewer-scoped Okapi BM25 scores monotonically mapped to [0, 1)."""
+        n_cands = len(candidates)
+        if n_cands == 0:
+            return []
+        q_toks = self._tokenize_bm25_memory(query)
+        if not q_toks:
+            return [0.0] * n_cands
+        q_set = set(q_toks)
+
+        # Retain only query-term frequencies per doc (O(|Q|) memory instead of full vocab Counters)
+        doc_q_tfs: List[Dict[str, int]] = []
+        eff_lens: List[int] = []
+        df_counts: Counter[str] = Counter()
+        matched_eff_lens: List[int] = []
+        for it in candidates:
+            dtoks = self._tokenize_bm25_memory(_item_searchable_text(it))
+            # Apply a 24-token short-memory floor so concise 10-vs-15-token unlinked decision updates
+            # tie cleanly on BM25 (letting valid_time DESC prefer the newer spec), while longer
+            # verbose logs still receive normal BM25 length normalization.
+            elen = max(24, len(dtoks))
+            eff_lens.append(elen)
+            q_tf: Dict[str, int] = {}
+            for tok in dtoks:
+                if tok in q_set:
+                    q_tf[tok] = q_tf.get(tok, 0) + 1
+            doc_q_tfs.append(q_tf)
+            if q_tf:
+                matched_eff_lens.append(elen)
+                for qt in q_tf:
+                    df_counts[qt] += 1
+
+        if not matched_eff_lens:
+            return [0.0] * n_cands
+
+        # Use caller-supplied visible corpus size (viewer-scoped) and matched-set avgdl so
+        # FTS5 fast-path and in-memory fallback produce identical scores (zero private-presence oracle).
+        n_docs = max(len(matched_eff_lens), int(corpus_n) if corpus_n is not None else n_cands)
+        avgdl = max(24.0, sum(matched_eff_lens) / len(matched_eff_lens))
+        idfs: Dict[str, float] = {}
+        for qt, df in df_counts.items():
+            # Robertson-Sparck Jones IDF with +1 smoothing (strictly positive even at N=1)
+            idfs[qt] = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+
+        out: List[float] = []
+        for q_tf, dlen in zip(doc_q_tfs, eff_lens):
+            if not q_tf:
+                out.append(0.0)
+                continue
+            raw = 0.0
+            norm_len = k1 * (1.0 - b + b * (dlen / avgdl))
+            for qt, freq in q_tf.items():
+                idf = idfs.get(qt, 0.0)
+                if idf > 0.0:
+                    raw += idf * ((freq * (k1 + 1.0)) / (freq + norm_len))
+            # Monotonic saturation to [0, 1) without collapsing distinct ranks to 1.0
+            out.append(raw / (raw + 2.0) if raw > 0.0 else 0.0)
+        return out
+
     def _rank_candidates(
         self,
         namespace: str,
@@ -2918,6 +3352,9 @@ class MoriesPersonalLiteEngine:
         vec_by_id: Mapping[str, bytes],
         top_k: int,
         query_timestamp: Optional[str],
+        apply_kind_priority: bool = False,
+        superseded_ids: Optional[Set[str]] = None,
+        visible_corpus_n: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], bool, Dict[str, Any]]:
         if not visible_items:
             return [], True, {"engine": "empty", "abstained": True, "candidate_count": 0}
@@ -2938,14 +3375,25 @@ class MoriesPersonalLiteEngine:
                     ext_sem_scores[idx] = max(0.0, float(sim))
                 emb_used = True
 
-        q_tokens = _tokenize_simple(query)
+        bm25_scores = self._score_candidates_bm25(
+            query,
+            candidates,
+            corpus_n=visible_corpus_n if visible_corpus_n is not None else len(visible_items),
+        )
+        sup_set = superseded_ids or set()
         scored: List[Tuple[float, Dict[str, Any]]] = []
         for idx, it in enumerate(candidates):
-            d_tokens = _tokenize_simple(it["content"])
-            overlap = len(q_tokens & d_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
+            lex = bm25_scores[idx]
             sem = ext_sem_scores[idx] if ext_sem_scores is not None else 0.0
-            score = (0.78 * sem + 0.22 * overlap) if emb_used else overlap
-            if score > 0.0:
+            base_score = (0.78 * sem + 0.22 * lex) if emb_used else lex
+            if base_score > 0.0:
+                kind_mult = (
+                    _CANONICAL_KIND_WEIGHTS.get(str(it.get("memory_kind") or "fact"), 0.96)
+                    if apply_kind_priority
+                    else 1.0
+                )
+                sup_mult = _SUPERSEDED_SOFT_DEMOTION if it["item_id"] in sup_set else 1.0
+                score = base_score * kind_mult * sup_mult
                 item_copy = dict(it)
                 item_copy["score"] = round(score, 6)
                 scored.append((score, item_copy))
@@ -2953,11 +3401,12 @@ class MoriesPersonalLiteEngine:
         ordered = [pair[1] for pair in scored[:top_k]]
         abstained = len(ordered) == 0
         return ordered, abstained, {
-            "engine": "mories_lite_hybrid_dense_lexical" if emb_used else "mories_lite_lexical",
+            "engine": "mories_lite_hybrid_dense_bm25" if emb_used else "mories_lite_bm25",
             "abstained": abstained,
             "dense_embeddings_used": emb_used,
             "stage1_prefiltered": prefiltered,
-            "total_visible_count": len(visible_items),
+            "canonical_kind_priority": apply_kind_priority,
+            "total_visible_count": visible_corpus_n if visible_corpus_n is not None else len(visible_items),
             "candidate_count": len(candidates),
         }
 
@@ -2981,7 +3430,7 @@ class MoriesPersonalLiteEngine:
         for it in all_active_items:
             iid = str(it.get("item_id") or "")
             if iid:
-                idx.upsert(iid, str(it.get("content") or ""))
+                idx.upsert(iid, _item_searchable_text(it))
         if not self.crypto_enabled:
             self._bm25_cache[ns] = (epoch, idx)
             self._bm25_cache.move_to_end(ns)
@@ -3002,6 +3451,8 @@ class MoriesPersonalLiteEngine:
         rerank_top_n: int,
         ood_logit_floor: Optional[float],
         superseded_ids: Optional[Set[str]] = None,
+        soft_demote_superseded_ids: Optional[Set[str]] = None,
+        apply_kind_priority: bool = False,
         expand_hops: int = 0,
         expand_max_extra: int = 6,
     ) -> Tuple[List[Dict[str, Any]], bool, Dict[str, Any]]:
@@ -3037,9 +3488,15 @@ class MoriesPersonalLiteEngine:
         cands: List[Dict[str, Any]] = []
         sup_witnesses: List[Dict[str, Any]] = []
         sup_filter = set(superseded_ids or ())
+        soft_demote = set(soft_demote_superseded_ids or ())
         for entry in fused:
             base = dict(visible_by_id[entry["item_id"]])
-            base["score"] = entry["rrf_score"]
+            adj_score = float(entry["rrf_score"])
+            if apply_kind_priority:
+                adj_score *= _CANONICAL_KIND_WEIGHTS.get(str(base.get("memory_kind") or "fact"), 0.96)
+            if entry["item_id"] in soft_demote:
+                adj_score *= _SUPERSEDED_SOFT_DEMOTION
+            base["score"] = round(adj_score, 6)
             base["corpus_signals"] = {
                 "rrf_score": entry["rrf_score"],
                 "bm25_rank": entry["bm25_rank"],
@@ -3051,6 +3508,8 @@ class MoriesPersonalLiteEngine:
                 sup_witnesses.append(base)
             else:
                 cands.append(base)
+        if apply_kind_priority or soft_demote:
+            cands.sort(key=lambda it: (float(it.get("score") or 0.0), str(it.get("valid_time") or "")), reverse=True)
         cands = cands[:pool_k]
 
         eff_expand_hops = max(0, min(2, int(expand_hops)))
@@ -3180,6 +3639,8 @@ class MoriesPersonalLiteEngine:
         rerank_top_n: int = 12,
         ood_logit_floor: Optional[float] = None,
         expand_hops: int = 0,
+        tag: Optional[str] = None,
+        doc_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not isinstance(query, str) or not query.strip():
             raise PersonalLiteValidationError("query must be a non-empty string")
@@ -3192,6 +3653,18 @@ class MoriesPersonalLiteEngine:
         if ood_logit_floor is not None:
             if isinstance(ood_logit_floor, bool) or not isinstance(ood_logit_floor, (int, float)) or not math.isfinite(float(ood_logit_floor)):
                 raise PersonalLiteValidationError("ood_logit_floor must be a finite float or None")
+        tag_norm: Optional[str] = None
+        if tag is not None and str(tag).strip():
+            tag_norm = str(tag).strip().lstrip("#").lower()
+            if len(tag_norm) > 64 or any(ord(ch) < 32 for ch in tag_norm):
+                raise PersonalLiteValidationError("Invalid tag filter")
+        doc_type_norm: Optional[str] = None
+        if doc_type is not None and str(doc_type).strip():
+            doc_type_norm = str(doc_type).strip().lower()
+            if doc_type_norm not in ALLOWED_DOC_TYPES:
+                raise PersonalLiteValidationError(
+                    f"Invalid doc_type {doc_type!r}; expected {sorted(ALLOWED_DOC_TYPES)}"
+                )
 
         ns = _validate_namespace(namespace)
         ag_filter = _validate_optional_id(agent_id, field_name="agent_id")
@@ -3276,6 +3749,7 @@ class MoriesPersonalLiteEngine:
             conn.execute("BEGIN DEFERRED")
             try:
                 ep_snapshot = self._get_namespace_epoch_locked(conn, ns)
+                apply_kind_prio = mode_norm == "standard" and mk_norm is None
                 fts_fast_rows: Optional[List[Dict[str, Any]]] = None
                 if (
                     as_of_iso is None
@@ -3283,41 +3757,112 @@ class MoriesPersonalLiteEngine:
                     and self._fts5_enabled
                     and lane_norm == "memory"
                     and q_model_id is None
+                    and tag_norm is None
+                    and doc_type_norm is None
                 ):
-                    fts_fast_rows = self._fts5_fetch_candidates_locked(
-                        conn,
-                        ns,
-                        q,
-                        limit_rows=max(128, fetch_k * 4),
-                        viewer_agent_id=viewer,
-                        viewer_conversation_id=conv_filter,
-                    )
+                    # lite_items_fts indexes shared_local items only; bypass FTS5 ONLY if the caller's OWN
+                    # viewer_agent_id or conversation_id owns private items (0-bit oracle for other agents' private items).
+                    caller_has_private = False
+                    priv_conds: List[str] = []
+                    priv_params: List[Any] = [ns]
+                    if viewer is not None:
+                        priv_conds.append("(visibility = 'agent_private' AND agent_id = ?)")
+                        priv_params.append(viewer)
+                    if conv_filter is not None:
+                        priv_conds.append("(visibility = 'conversation_private' AND conversation_id = ?)")
+                        priv_params.append(conv_filter)
+                    if priv_conds:
+                        caller_has_private = (
+                            conn.execute(
+                                f"SELECT 1 FROM lite_items WHERE namespace = ? AND state = 'active' "
+                                f"AND ({' OR '.join(priv_conds)}) LIMIT 1",
+                                tuple(priv_params),
+                            ).fetchone()
+                            is not None
+                        )
+                    if not caller_has_private:
+                        fts_fast_rows = self._fts5_fetch_candidates_locked(
+                            conn,
+                            ns,
+                            q,
+                            limit_rows=max(128, fetch_k * 4),
+                            memory_kind=mk_norm,
+                            agent_id=ag_filter,
+                            session_id=sess_filter,
+                            conversation_id=conv_filter,
+                            apply_kind_priority=apply_kind_prio,
+                            viewer_agent_id=viewer,
+                            viewer_conversation_id=conv_filter,
+                        )
 
+                visible_corpus_n: Optional[int] = None
                 if fts_fast_rows is not None:
                     fts5_used = True
+                    # Count total visible active items matching filters so BM25 IDF is identical
+                    # between FTS5 fast-path and viewer-scoped in-memory path (0-bit private oracle).
+                    cnt_where = ["namespace = ?", "state = 'active'", "visibility = 'shared_local'"]
+                    cnt_params: List[Any] = [ns]
+                    if mk_norm is not None:
+                        cnt_where.append("memory_kind = ?")
+                        cnt_params.append(mk_norm)
+                    if ag_filter is not None:
+                        cnt_where.append("agent_id = ?")
+                        cnt_params.append(ag_filter)
+                    if sess_filter is not None:
+                        cnt_where.append("session_id = ?")
+                        cnt_params.append(sess_filter)
+                    if conv_filter is not None:
+                        cnt_where.append("conversation_id = ?")
+                        cnt_params.append(conv_filter)
+                    cnt_row = conn.execute(
+                        f"SELECT COUNT(*) AS c FROM lite_items WHERE {' AND '.join(cnt_where)}",
+                        tuple(cnt_params),
+                    ).fetchone()
+                    visible_corpus_n = int(cnt_row["c"]) if cnt_row is not None else len(fts_fast_rows)
                     all_visible = list(fts_fast_rows)
                     all_visible_by_id = {it["item_id"]: it for it in all_visible}
-                    # Hydrate 1-hop SUPERSEDES / CONTRADICTS peers needed for C1 flags & C3 hydration
                     raw_rels = self._active_relations_snapshot(conn, ns, as_of_iso=None) if mode_norm == "standard" else []
-                    extra_peer_ids: Set[str] = set()
-                    for rel in raw_rels:
-                        s_id, t_id = str(rel["source_id"]), str(rel["target_id"])
-                        if s_id in all_visible_by_id and t_id not in all_visible_by_id:
-                            extra_peer_ids.add(t_id)
-                        elif t_id in all_visible_by_id and s_id not in all_visible_by_id:
-                            extra_peer_ids.add(s_id)
-                    if extra_peer_ids:
-                        ph = ",".join("?" for _ in extra_peer_ids)
-                        peer_rows = conn.execute(
-                            f"SELECT * FROM lite_items WHERE namespace = ? AND state = 'active' AND item_id IN ({ph})",
-                            (ns, *sorted(extra_peer_ids)),
-                        ).fetchall()
-                        for pr in peer_rows:
-                            if _is_item_visible_to_viewer(
-                                dict(pr), viewer_agent_id=viewer, conversation_id=conv_filter
-                            ):
-                                pit = self._row_to_item_dict(conn, pr, include_content=True)
-                                all_visible_by_id[pit["item_id"]] = pit
+
+                    def _hydrate_peer_subset(rel_subset: Sequence[Mapping[str, Any]], hops: int, *, cap: Optional[int]) -> None:
+                        frontier_ids: Set[str] = set(all_visible_by_id.keys())
+                        for _ in range(hops):
+                            extra_peer_ids: Set[str] = set()
+                            for rel in rel_subset:
+                                s_id, t_id = str(rel["source_id"]), str(rel["target_id"])
+                                if s_id in frontier_ids and t_id not in all_visible_by_id:
+                                    extra_peer_ids.add(t_id)
+                                elif t_id in frontier_ids and s_id not in all_visible_by_id:
+                                    extra_peer_ids.add(s_id)
+                            if not extra_peer_ids:
+                                break
+                            peer_list = sorted(extra_peer_ids)
+                            if cap is not None:
+                                peer_list = peer_list[:cap]
+                            next_frontier: Set[str] = set()
+                            for chunk_i in range(0, len(peer_list), 200):
+                                batch = peer_list[chunk_i : chunk_i + 200]
+                                ph = ",".join("?" for _ in batch)
+                                peer_rows = conn.execute(
+                                    f"SELECT * FROM lite_items WHERE namespace = ? AND state = 'active' AND item_id IN ({ph})",
+                                    (ns, *batch),
+                                ).fetchall()
+                                for pr in peer_rows:
+                                    if _is_item_visible_to_viewer(
+                                        dict(pr), viewer_agent_id=viewer, conversation_id=conv_filter
+                                    ):
+                                        pit = self._row_to_item_dict(conn, pr, include_content=True)
+                                        all_visible_by_id[pit["item_id"]] = pit
+                                        next_frontier.add(pit["item_id"])
+                            frontier_ids = next_frontier
+
+                    # Pass A (non-starvable): hydrate SUPERSEDES / CONTRADICTS peers first so C1/C3 can NEVER be evicted by RELATED_TO
+                    epistemic_rels = [r for r in raw_rels if str(r.get("rel_type") or "") in ("SUPERSEDES", "CONTRADICTS")]
+                    _hydrate_peer_subset(epistemic_rels, 2 if c3_norm == "prune_and_hydrate" else 1, cap=None)
+                    # Pass B: hydrate RELATED_TO peers only when expand_hops > 0, then 1-hop epistemic peers for accurate C1 flags on related_items
+                    if expand_hops > 0:
+                        related_rels = [r for r in raw_rels if str(r.get("rel_type") or "") == "RELATED_TO"]
+                        _hydrate_peer_subset(related_rels, int(expand_hops), cap=MAX_DAG_NODES)
+                        _hydrate_peer_subset(epistemic_rels, 1, cap=None)
                     visible = [
                         it
                         for it in all_visible
@@ -3325,6 +3870,7 @@ class MoriesPersonalLiteEngine:
                         and (ag_filter is None or it["agent_id"] == ag_filter)
                         and (sess_filter is None or it["session_id"] == sess_filter)
                         and (conv_filter is None or it["conversation_id"] == conv_filter)
+                        and _item_matches_meta_filters(it, tag_norm=tag_norm, doc_type_norm=doc_type_norm)
                     ]
                     raw_all_active = all_visible
                 else:
@@ -3354,6 +3900,7 @@ class MoriesPersonalLiteEngine:
                         and (ag_filter is None or it["agent_id"] == ag_filter)
                         and (sess_filter is None or it["session_id"] == sess_filter)
                         and (conv_filter is None or it["conversation_id"] == conv_filter)
+                        and _item_matches_meta_filters(it, tag_norm=tag_norm, doc_type_norm=doc_type_norm)
                     ]
                     all_visible_by_id = {it["item_id"]: it for it in all_visible}
                     raw_rels = self._active_relations_snapshot(conn, ns, as_of_iso=as_of_iso) if mode_norm == "standard" else []
@@ -3387,7 +3934,9 @@ class MoriesPersonalLiteEngine:
                         bm25_idx = self._get_or_build_bm25_locked(ns, ep_snapshot["epoch"], raw_all_active)
                         bm25_ranked = bm25_idx.search(q, allowed_ids=visible_id_set, top_k=corpus_fetch_k * 2)
                     else:
-                        bm25_ranked = corpus_mod.score_bm25_ephemeral(visible, q, top_k=corpus_fetch_k * 2)
+                        bm25_ranked = corpus_mod.score_bm25_ephemeral(
+                            visible, q, top_k=corpus_fetch_k * 2, text_fn=_item_searchable_text
+                        )
                 conn.execute("COMMIT")
             except BaseException:
                 try:
@@ -3397,7 +3946,7 @@ class MoriesPersonalLiteEngine:
                 raise
 
         cache_key = (
-            (ns, mk_norm, ag_filter, sess_filter, conv_filter, viewer)
+            (ns, mk_norm, ag_filter, sess_filter, conv_filter, viewer, tag_norm, doc_type_norm)
             if as_of_iso is None
             else None
         )
@@ -3414,6 +3963,8 @@ class MoriesPersonalLiteEngine:
                 rerank_top_n=rerank_top_n,
                 ood_logit_floor=float(ood_logit_floor) if ood_logit_floor is not None else None,
                 superseded_ids=sup_set if c3_norm != "off" else None,
+                soft_demote_superseded_ids=sup_set if (mode_norm == "standard" and c3_norm == "off") else None,
+                apply_kind_priority=apply_kind_prio,
                 expand_hops=expand_hops,
             )
             if auto_lane_meta is not None:
@@ -3430,6 +3981,9 @@ class MoriesPersonalLiteEngine:
                 vec_by_id=vec_by_id,
                 top_k=fetch_k,
                 query_timestamp=query_timestamp or as_of_iso,
+                apply_kind_priority=apply_kind_prio,
+                superseded_ids=sup_set if (mode_norm == "standard" and c3_norm == "off") else None,
+                visible_corpus_n=visible_corpus_n,
             )
             if fts5_used:
                 engine_meta["fts5_fast_path"] = True
@@ -3464,6 +4018,16 @@ class MoriesPersonalLiteEngine:
             out["corpus_rag"] = engine_meta
 
         if c3_norm == "off":
+            if expand_hops > 0 and mode_norm == "standard" and out["items"]:
+                out["related_items"] = _expand_related_items(
+                    seed_items=out["items"],
+                    all_visible_by_id=all_visible_by_id,
+                    rels=rels,
+                    sup_set=sup_set,
+                    con_set=con_set,
+                    max_hops=expand_hops,
+                    prune_superseded=False,
+                )
             return out
 
         if abstained or not annotated:
@@ -3483,6 +4047,7 @@ class MoriesPersonalLiteEngine:
 
         dag_payload = None
         peer_item_store: Optional[Dict[str, Dict[str, Any]]] = None
+        c3_rels = [r for r in rels if str(r.get("rel_type") or "") in ("SUPERSEDES", "CONTRADICTS")]
         if c3_norm == "prune_and_hydrate" and any(
             it.get("superseded_by_edge") or it.get("has_active_contradiction") for it in annotated
         ):
@@ -3492,7 +4057,7 @@ class MoriesPersonalLiteEngine:
                     conn,
                     ns,
                     all_visible_by_id,
-                    rels,
+                    c3_rels,
                     as_of_iso=as_of_iso,
                     seed_item_ids=seed_ids,
                     max_hops=2,
@@ -3541,6 +4106,16 @@ class MoriesPersonalLiteEngine:
         out["items"] = final_items
         out["abstained"] = len(final_items) == 0
         out["track3_c3"] = c3_res.get("track3_c3")
+        if expand_hops > 0 and mode_norm == "standard" and final_items:
+            out["related_items"] = _expand_related_items(
+                seed_items=final_items,
+                all_visible_by_id=all_visible_by_id,
+                rels=rels,
+                sup_set=sup_set,
+                con_set=con_set,
+                max_hops=expand_hops,
+                prune_superseded=True,
+            )
         return out
 
     # ------------------------------------------------------------------

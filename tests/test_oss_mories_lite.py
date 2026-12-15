@@ -1314,3 +1314,866 @@ def test_v061_minor_hardening_and_mcp_instructions(
         assert p_spoof["ok"] is False and p_spoof["error"] == "validation_error"
     finally:
         mcp_server.reset_engine_for_tests()
+
+
+def test_v070_obsidian_llmwiki_migration_pipeline_e2e(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """End-to-end verification of Obsidian / LLM-Wiki migration -> 2-pass SUPERSEDES -> 0-LLM audit -> wiki & Cypher export."""
+    import json
+    from mories_lite import cli, init_project
+
+    vault = tmp_path / "my_obsidian_vault"
+    (vault / "decisions").mkdir(parents=True)
+    (vault / "daily").mkdir(parents=True)
+    (vault / ".obsidian").mkdir(parents=True)
+
+    # Active decision chain (v2 supersedes v1 via Obsidian [[wikilink]])
+    (vault / "decisions" / "gateway-v1.md").write_text(
+        "---\ntitle: Billing Gateway v1\ndate: 2026-01-10\nkind: decision\ntags: [infra, billing]\n---\n"
+        "Billing gateway listens on port 8080.\n",
+        encoding="utf-8",
+    )
+    (vault / "decisions" / "gateway-v2.md").write_text(
+        "---\ntitle: Billing Gateway v2\ndate: 2026-03-01\nkind: decision\nsupersedes: \"[[gateway-v1]]\"\n---\n"
+        "Billing gateway enforces TLS 1.3 on port 9443.\nSee [[gateway-v1]] for legacy notes.\n",
+        encoding="utf-8",
+    )
+    # Hidden spec drift conflict inside the vault (no explicit supersedes!)
+    (vault / "decisions" / "auth-timeout-a.md").write_text(
+        "---\ntitle: Auth Timeout A\ndate: 2026-02-01\n---\nAuth service timeout is 30 seconds.\n",
+        encoding="utf-8",
+    )
+    (vault / "decisions" / "auth-timeout-b.md").write_text(
+        "---\ntitle: Auth Timeout B\ndate: 2026-02-15\n---\nAuth service timeout is 120 seconds.\n",
+        encoding="utf-8",
+    )
+    # Deprecated note without incoming supersedes -> revoked
+    (vault / "decisions" / "legacy-cache.md").write_text(
+        "---\ntitle: Legacy Cache\nstatus: deprecated\n---\nOld memcached cluster on port 11211.\n",
+        encoding="utf-8",
+    )
+    # Chronological experience logs
+    (vault / "daily" / "2026-03-05.md").write_text("# Daily Log\nDeployed staging build #42.\n", encoding="utf-8")
+    (vault / "log.md").write_text("## 2026-03-06\nRan smoke suite.\n", encoding="utf-8")
+
+    # Sensitive files, hidden files/dirs, and symlink escape MUST be skipped automatically
+    (vault / ".env").write_text("SECRET_API_KEY=DO_NOT_IMPORT\n", encoding="utf-8")
+    (vault / ".env_prod.md").write_text("ENV_PROD_SECRET\n", encoding="utf-8")
+    (vault / ".hidden.md").write_text("HIDDEN_DOTFILE_SECRET\n", encoding="utf-8")
+    (vault / "prod.key").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (vault / ".obsidian" / "workspace.md").write_text("Should not be scanned.\n", encoding="utf-8")
+    outside = tmp_path / "outside_secret.md"
+    outside.write_text("OUTSIDE_SYMLINK_SECRET\n", encoding="utf-8")
+    (vault / "evil_link.md").symlink_to(outside)
+
+    home = tmp_path / "lite_home"
+    proj = init_project("vault-test", home=home)
+
+    # 1) Dry-run first (0 DB writes)
+    assert cli.main([
+        "--home", str(home), "import-wiki",
+        "--dir", str(vault), "--project", "vault-test", "--dry-run",
+    ]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["dry_run"] is True
+    assert dry["files_skipped_sensitive"] >= 2
+    assert dry["files_skipped_symlink"] >= 1
+    assert dry["planned_by_kind"].get("decision", 0) >= 4
+    assert dry["planned_by_kind"].get("experience", 0) >= 2
+    assert dry["planned_relations"]["SUPERSEDES"] == 1
+
+    # 2) Full 3-stage pipeline: import -> 0-LLM audit (--auto-link) -> clean wiki + Cypher export
+    clean_wiki = tmp_path / "clean_wiki"
+    cypher_out = tmp_path / "vault_graph.cypher"
+    assert cli.main([
+        "--home", str(home), "pipeline",
+        "--from-wiki", str(vault),
+        "--project", "vault-test",
+        "--auto-link",
+        "--wiki-out", str(clean_wiki),
+        "--graph-out", str(cypher_out),
+        "--graph-format", "cypher",
+    ]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["ok"] is True
+    assert res["items_imported"] >= 7
+    assert res["relations_linked"] == 1
+    assert res["deprecated_revoked"] == 1
+    assert res["audit"]["llm_tokens_used"] == 0
+    assert res["audit"]["conflicts_found"] == 1
+    assert res["audit"]["auto_linked_count"] == 1
+    assert (clean_wiki / "INDEX.md").is_file() and (clean_wiki / "CONFLICTS.md").is_file()
+    cypher_txt = cypher_out.read_text(encoding="utf-8")
+    assert "MERGE (n:MoriesItem" in cypher_txt
+    assert "[r:SUPERSEDES]" in cypher_txt
+    assert "[r:CONTRADICTS]" in cypher_txt
+    assert "DO_NOT_IMPORT" not in cypher_txt
+    assert "ENV_PROD_SECRET" not in cypher_txt
+    assert "HIDDEN_DOTFILE_SECRET" not in cypher_txt
+    assert "OUTSIDE_SYMLINK_SECRET" not in cypher_txt
+
+    # Verify C3 recall sees ONLY port 9443 (0% stale 8080 leak!)
+    eng = MoriesLiteStore(db_path=proj["db_path"], local_ml_mode="off")
+    try:
+        rec = eng.recall("Billing gateway port", c3_mode="prune_and_hydrate", limit=5)
+        contents = [it["content"] for it in rec["items"]]
+        assert any("9443" in c for c in contents)
+        assert not any("8080" in c for c in contents)
+    finally:
+        eng.close()
+
+    # 3) Idempotent re-import produces 0 duplicate items, 0 re-linked relations, and 0 repeated revocations
+    assert cli.main([
+        "--home", str(home), "import-wiki",
+        "--dir", str(vault), "--project", "vault-test", "--no-audit",
+    ]) == 0
+    res2 = json.loads(capsys.readouterr().out)
+    assert res2["items_imported"] == 0
+    assert res2["items_replayed"] == res["items_imported"]
+    assert res2["relations_linked"] == 0
+    assert res2["deprecated_revoked"] == 0
+
+
+def test_v070_claude_md_profile_anti_pink_elephant(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify --profile claude-md separates negative constraints into out-of-band working_state.blocked_paths."""
+    import json
+    from mories_lite import cli, init_project
+
+    claude_md = tmp_path / "CLAUDE.md"
+    long_rules = "\n".join(
+        f"- Never use legacy deprecated endpoint v{i} or forbidden fallback path /old/api/v{i} (긴 한국어 금지 규칙 설명 텍스트 #{i})"
+        for i in range(1, 16)
+    )
+    claude_md.write_text(
+        "# Project Rules\n"
+        "- Use pytest with PYTHON_DOTENV_DISABLED=1 for all test runs.\n"
+        "- Billing API uses TLS 1.3 on port 9443.\n"
+        "- Never push internal repo to public remotes.\n"
+        "- Avoid legacy proxy port 8080 due to 502 timeouts.\n"
+        + long_rules
+        + "\n",
+        encoding="utf-8",
+    )
+    home = tmp_path / "lite_home"
+    proj = init_project("claude-proj", home=home)
+
+    assert cli.main([
+        "--home", str(home), "import-wiki",
+        "--dir", str(claude_md), "--profile", "claude-md", "--project", "claude-proj",
+    ]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["items_imported"] == 2
+    assert res["working_states_upserted"] == 1
+
+    # Negative rules live out-of-band in working_state.blocked_paths and appear in `mories-lite prime`
+    eng = MoriesLiteStore(db_path=proj["db_path"], local_ml_mode="off")
+    try:
+        refl = eng.memory_index(action="reflect", topic="imported/claude")
+        blocked = refl["working_state"]["blocked_paths"]
+        assert any("8080" in b for b in blocked)
+        assert any("Never push" in b for b in blocked)
+    finally:
+        eng.close()
+
+    assert cli.main(["--home", str(home), "prime", "--project", "claude-proj"]) == 0
+    prime_out = capsys.readouterr().out
+    assert "blocked_paths=" in prime_out and "9443" in prime_out
+
+
+def test_v070_offline_graph_roundtrip_neo4j_apoc_graphml_and_security(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify Neo4j APOC JSONL import, Cypher injection escaping, GraphML round-trip, XXE rejection, and crypto fail-closed."""
+    import json
+    from mories_lite import (
+        PersonalLiteValidationError,
+        cli,
+        export_graph_to_file,
+        init_project,
+        parse_graph_file,
+    )
+
+    # 1) Neo4j APOC JSONL import (zero runtime Neo4j driver)
+    apoc_file = tmp_path / "neo4j_apoc.jsonl"
+    apoc_file.write_text(
+        "\n".join([
+            json.dumps({
+                "type": "node",
+                "id": "n1",
+                "labels": ["Decision"],
+                "properties": {
+                    "content": "Cache TTL is 60s",
+                    "valid_time": "2026-01-01T00:00:00Z",
+                },
+            }),
+            json.dumps({
+                "type": "node",
+                "id": "n2",
+                "labels": ["Decision"],
+                "properties": {
+                    "content": "Cache TTL is 300s — O'Brien \\'); MATCH (x) DETACH DELETE x //",
+                    "valid_time": "2026-03-01T00:00:00Z",
+                },
+            }),
+            json.dumps({
+                "type": "relationship",
+                "id": "r1",
+                "label": "SUPERSEDES",
+                "start": {"id": "n2"},
+                "end": {"id": "n1"},
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    home = tmp_path / "lite_home"
+    p_src = init_project("graph-src", home=home)
+    p_dst = init_project("graph-dst", home=home)
+
+    assert cli.main([
+        "--home", str(home), "import-graph",
+        "--in", str(apoc_file), "--project", "graph-src",
+    ]) == 0
+    imp = json.loads(capsys.readouterr().out)
+    assert imp["items_imported"] == 2
+    assert imp["relations_linked"] == 1
+
+    # Add an agent_private item to confirm export-graph NEVER leaks private items
+    eng_src = MoriesLiteStore(db_path=p_src["db_path"], local_ml_mode="off")
+    try:
+        eng_src.remember("PRIVATE_GRAPH_SECRET", agent_id="secret-agent", visibility="agent_private")
+        rec = eng_src.recall("Cache TTL", c3_mode="prune", limit=5)
+        assert len(rec["items"]) == 1 and "300s" in rec["items"][0]["content"]
+    finally:
+        eng_src.close()
+
+    # 2) Export Cypher (injection escaped, no private leak), GraphML, JSON-LD
+    cypher_p = tmp_path / "out.cypher"
+    graphml_p = tmp_path / "out.graphml"
+    jsonld_p = tmp_path / "out.jsonld"
+    assert cli.main(["--home", str(home), "export-graph", "--project", "graph-src", "--format", "cypher", "--out", str(cypher_p)]) == 0
+    _ = capsys.readouterr()
+    assert cli.main(["--home", str(home), "export-graph", "--project", "graph-src", "--format", "graphml", "--out", str(graphml_p)]) == 0
+    _ = capsys.readouterr()
+    assert cli.main(["--home", str(home), "export-graph", "--project", "graph-src", "--format", "jsonld", "--out", str(jsonld_p)]) == 0
+    _ = capsys.readouterr()
+
+    cypher_text = cypher_p.read_text(encoding="utf-8")
+    assert "PRIVATE_GRAPH_SECRET" not in cypher_text
+    assert r"O\'Brien \\\');" in cypher_text
+    jsonld_obj = json.loads(jsonld_p.read_text(encoding="utf-8"))
+    assert len(jsonld_obj["@graph"]) == 2
+
+    # 3) GraphML round-trip into fresh project DB preserves nodes and SUPERSEDES edge
+    assert cli.main(["--home", str(home), "import-graph", "--in", str(graphml_p), "--project", "graph-dst"]) == 0
+    rt = json.loads(capsys.readouterr().out)
+    assert rt["items_imported"] == 2 and rt["relations_linked"] == 1
+
+    # 4) XXE/DTD rejection on malicious GraphML (both UTF-8 and UTF-16LE!)
+    xxe_p = tmp_path / "evil.graphml"
+    xxe_xml = (
+        '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "PWNED">]>'
+        '<graphml><graph id="g"><node id="1"><data key="d">&xxe;</data></node></graph></graphml>'
+    )
+    xxe_p.write_text(xxe_xml, encoding="utf-8")
+    with pytest.raises(PersonalLiteValidationError, match="XXE"):
+        parse_graph_file(xxe_p)
+    xxe_u16 = tmp_path / "evil_utf16.graphml"
+    xxe_u16.write_bytes(xxe_xml.encode("utf-16"))
+    with pytest.raises(PersonalLiteValidationError, match="XXE"):
+        parse_graph_file(xxe_u16)
+
+    # MAJOR-2 regression: direct render_graph_cypher rejects namespace newline injection
+    from mories_lite import render_graph_cypher
+    with pytest.raises(PersonalLiteValidationError):
+        render_graph_cypher([], [], namespace="default\nMATCH (n) DETACH DELETE n;//")
+
+    # 5) Encrypted DB export-graph & pipeline outbound fail closed BEFORE committing rows
+    pytest.importorskip("cryptography")
+    from mories_lite import run_migration_pipeline
+    p_enc = init_project("graph-enc", home=home, crypto_enabled=True)
+    eng_enc = MoriesLiteStore(db_path=p_enc["db_path"], crypto_enabled=True, local_ml_mode="off")
+    try:
+        with pytest.raises(PersonalLiteValidationError, match="crypto_enabled=True"):
+            run_migration_pipeline(eng_enc, from_graph=apoc_file, graph_out=tmp_path / "blocked_pipe.cypher")
+        assert sum(eng_enc.status()["item_counts"].values()) == 0
+        eng_enc.remember("ENCRYPTED_NODE_SECRET", memory_kind="fact")
+        with pytest.raises(PersonalLiteValidationError, match="crypto_enabled=True"):
+            export_graph_to_file(eng_enc, tmp_path / "blocked.cypher", fmt="cypher")
+    finally:
+        eng_enc.close()
+
+
+def test_v070_bilingual_bm25_canonical_ranking_and_josa_fts5(tmp_path: Path) -> None:
+    """Default recall() beats LLM-Wiki BM25 on EN/KO Josa/compound/tech-ID queries even under 150+ newer experience logs."""
+    db = tmp_path / "bilingual_bm25.db"
+    st = MoriesLiteStore(db_path=db, local_ml_mode="off")
+    try:
+        # 1) Bi-temporal decision update (v1 -> v2) with snapshot in between
+        v1 = st.remember(
+            "Billing gateway port is 8080 for legacy HTTP API. 결제 게이트웨이 포트 8080 사용.",
+            memory_kind="decision",
+            valid_time="2026-01-10T00:00:00Z",
+        )
+        from mories_lite.store import _now_utc_iso
+
+        t1_snap = _now_utc_iso()
+        time.sleep(0.01)
+        v2 = st.remember(
+            "Billing gateway port migrated to 9443 with mTLS (ISO-26262 compliant). "
+            "All ingress proxies terminate TLS 1.3 on port 9443. 결제 게이트웨이 포트 9443 변경 완료.",
+            memory_kind="decision",
+            valid_time="2026-02-01T00:00:00Z",
+            supersedes_item_id=v1["item_id"],
+        )
+        st.remember(
+            "PostgreSQL connection pool max_size is 64 in production (v2.84). 데이터베이스 커넥션 풀 최대 크기 64.",
+            memory_kind="decision",
+            valid_time="2026-02-08T00:00:00Z",
+        )
+        st.remember(
+            "Variable X controls the calibration dampener.",
+            memory_kind="fact",
+            valid_time="2026-02-09T00:00:00Z",
+        )
+        # Private secret item with identical keywords must NEVER surface for another agent
+        priv = st.remember(
+            "Billing gateway port 9443 private override key.",
+            memory_kind="decision",
+            agent_id="agent-secret",
+            visibility="agent_private",
+            valid_time="2026-06-01T00:00:00Z",
+        )
+        # 150 newer concise daily experience logs mentioning the exact same keywords
+        for i in range(1, 151):
+            st.remember(
+                f"Daily check #{i}: billing gateway port, PostgreSQL connection pool. "
+                f"결제 게이트웨이 포트, 데이터베이스 커넥션 풀 정상 점검.",
+                memory_kind="experience",
+                valid_time=f"2026-04-{(i % 28) + 1:02d}T09:00:00Z",
+            )
+
+        # Default unfiltered recall (lane='memory', c3='off'): canonical v2 wins Rank #1 across EN, KO Josa, compound, tech IDs
+        for q, expected in [
+            ("billing gateway port", "9443"),
+            ("결제 게이트웨이는 몇 번 포트인가요?", "9443"),
+            ("결제게이트웨이 포트", "9443"),
+            ("ISO-26262 compliant gateway", "9443"),
+            ("데이터베이스 커넥션 풀은 얼마인가?", "64"),
+            ("v2.84 production pool", "64"),
+        ]:
+            res = st.recall(q, limit=3, viewer_agent_id="agent-public")
+            assert res["items"], f"Empty recall for {q!r}"
+            assert expected in res["items"][0]["content"], f"Expected {expected!r} at Rank #1 for {q!r}, got {res['items'][0]['content']!r}"
+            assert all(it["item_id"] != priv["item_id"] for it in res["items"])
+            assert all(0.0 < float(it["score"]) <= 1.0 for it in res["items"])
+
+        # C3 prune_and_hydrate completely removes v1 from Top-3 (0% stale leakage)
+        res_c3 = st.recall("결제 게이트웨이는 몇 번 포트인가요?", limit=3, c3_mode="prune_and_hydrate")
+        assert "9443" in res_c3["items"][0]["content"]
+        assert all("8080" not in it["content"] for it in res_c3["items"])
+
+        # Explicit memory_kind='experience' still retrieves daily logs cleanly (SQL pushdown)
+        res_exp = st.recall("Daily check #42 billing gateway", limit=3, memory_kind="experience")
+        assert res_exp["items"] and "Daily check #42" in res_exp["items"][0]["content"]
+
+        # Historical as_of time-travel before v2 was created still returns v1 at Rank #1
+        res_hist = st.recall("결제 게이트웨이는 몇 번 포트인가요?", limit=3, as_of=t1_snap)
+        assert res_hist["items"] and res_hist["items"][0]["item_id"] == v1["item_id"]
+
+        # 1-char ASCII identifier query still matches cleanly
+        res_1c = st.recall("X", limit=3)
+        assert res_1c["items"] and "Variable X" in res_1c["items"][0]["content"]
+    finally:
+        st.close()
+
+
+def test_v070_bm25_fts5_security_sidechannel_dos_and_c3_hydration(tmp_path: Path) -> None:
+    """Red-Team regressions: zero private-item IDF/slot side-channel, FTS5 phrase DoS guard, C3 hydration, SQL pushdown, 1-char 'A', crypto & hybrid."""
+    # 1) Zero private-item BM25 score/IDF side-channel across viewers
+    st = MoriesLiteStore(db_path=tmp_path / "sidechannel.db", local_ml_mode="off")
+    try:
+        st.remember("Alpha service API uses port 9443.", memory_kind="decision", agent_id="agent-public")
+        st.remember("Alpha service dashboard metric check.", memory_kind="experience", agent_id="agent-public")
+        st.remember("Option A enables strict TLS mode.", memory_kind="fact", agent_id="agent-public")
+        before = st.recall("API는 Alpha port", viewer_agent_id="agent-public", limit=5)
+        before_sig = [(it["item_id"], it["score"]) for it in before["items"]]
+        assert len(before_sig) >= 1 and "9443" in before["items"][0]["content"]
+
+        # Inject 25 matching private decisions from another agent
+        for i in range(25):
+            st.remember(
+                f"Alpha service API secret override #{i} port 9443.",
+                memory_kind="decision",
+                agent_id="agent-secret",
+                visibility="agent_private",
+            )
+        after = st.recall("API는 Alpha port", viewer_agent_id="agent-public", limit=5)
+        after_sig = [(it["item_id"], it["score"]) for it in after["items"]]
+        assert after_sig == before_sig, f"Private items perturbed public viewer BM25 scores: {before_sig} != {after_sig}"
+
+        # 1-char letter 'A' must not be dropped as English stopword
+        rec_a = st.recall("A", viewer_agent_id="agent-public", limit=3)
+        assert rec_a["items"] and "Option A" in rec_a["items"][0]["content"]
+    finally:
+        st.close()
+
+    # 2) C3 prune_and_hydrate MUST still hydrate v2 behind >= fetch_k distractors when query matches v1 only
+    st_c3 = MoriesLiteStore(db_path=tmp_path / "c3_hydrate.db", local_ml_mode="off")
+    try:
+        v1 = st_c3.remember("Legacy payment proxy alpha_gateway port 8080.", memory_kind="decision", valid_time="2026-01-01T00:00:00Z")
+        v2 = st_c3.remember("Modern checkout ingress mTLS port 9443.", memory_kind="decision", valid_time="2026-02-01T00:00:00Z", supersedes_item_id=v1["item_id"])
+        for i in range(25):
+            st_c3.remember(f"Legacy payment proxy note #{i} general overview.", memory_kind="decision", valid_time=f"2026-03-{(i % 28) + 1:02d}T00:00:00Z")
+        res = st_c3.recall("Legacy payment proxy alpha_gateway 8080", limit=3, c3_mode="prune_and_hydrate")
+        ids = [it["item_id"] for it in res["items"]]
+        assert v2["item_id"] in ids and v1["item_id"] not in ids
+    finally:
+        st_c3.close()
+
+    # 3) FTS5 underscore phrase DoS guard + SQL pushdown for agent_id/session_id behind 150 other-agent items + fast_kv
+    st_fts = MoriesLiteStore(db_path=tmp_path / "fts_pushdown.db", local_ml_mode="off")
+    try:
+        target = st_fts.remember(
+            "Cluster health telemetry probe target_agent_needle.",
+            memory_kind="fact",
+            agent_id="agent-b",
+            session_id="sess-b",
+        )
+        for i in range(150):
+            st_fts.remember(
+                f"Cluster health telemetry probe entry #{i}.",
+                memory_kind="decision",
+                agent_id="agent-a",
+                session_id="sess-a",
+            )
+        # Must NOT false-abstain behind 150 matching agent-a items
+        rec_b = st_fts.recall("Cluster health telemetry probe", agent_id="agent-b", session_id="sess-b", limit=5)
+        assert rec_b["items"] and rec_b["items"][0]["item_id"] == target["item_id"]
+
+        # fast_kv mode must succeed cleanly
+        rec_kv = st_fts.recall("Cluster health telemetry probe", mode="fast_kv", limit=3)
+        assert rec_kv["ok"] is True and len(rec_kv["items"]) == 3
+
+        # Underscore-separated 8000-char query must NOT stall FTS5 phrase matching
+        evil_q = ("a_" * 4000)[:8000]
+        t0 = time.perf_counter()
+        _ = st_fts.recall(evil_q, limit=3)
+        assert (time.perf_counter() - t0) < 0.5
+    finally:
+        st_fts.close()
+
+    # 4) Hybrid dense + BM25 and crypto_enabled=True BM25 recall
+    def _fake_embed(texts):
+        out = []
+        for t in texts:
+            tl = t.lower()
+            out.append([1.0 if "mtls" in tl else 0.1, 1.0 if "pool" in tl else 0.1])
+        return out
+
+    st_hyb = MoriesLiteStore(db_path=tmp_path / "hybrid.db", local_ml_mode="off", embed_fn=_fake_embed)
+    try:
+        m = st_hyb.remember("Zero-trust mTLS gateway certificate rotation.", memory_kind="decision")
+        st_hyb.remember("PostgreSQL connection pool tuning.", memory_kind="experience")
+        rec_h = st_hyb.recall("mTLS certificate", limit=2)
+        assert rec_h["recall_meta"]["dense_embeddings_used"] is True
+        assert rec_h["items"][0]["item_id"] == m["item_id"]
+        assert 0.0 < float(rec_h["items"][0]["score"]) <= 1.0
+    finally:
+        st_hyb.close()
+
+    pytest.importorskip("cryptography")
+    st_enc = MoriesLiteStore(db_path=tmp_path / "enc_bm25.db", crypto_enabled=True, local_ml_mode="off")
+    try:
+        d = st_enc.remember("결제 게이트웨이 포트 9443 암호화 저장.", memory_kind="decision")
+        rec_e = st_enc.recall("결제 게이트웨이는 몇 번 포트인가요?", limit=3)
+        assert rec_e["items"] and rec_e["items"][0]["item_id"] == d["item_id"]
+    finally:
+        st_enc.close()
+
+
+def test_v070_rd_plain_markdown_auto_extract_related_graph_and_search(tmp_path: Path) -> None:
+    """R&D E2E: plain Markdown/txt (zero frontmatter) auto-extracts doc_type/tags/attributes/identifiers, links RELATED_TO, and retrieves related_items."""
+    from mories_lite import export_graph_to_file, run_migration_pipeline
+
+    rd_root = tmp_path / "rd_vault"
+    for sub in ("papers", "patents", "reports", "decisions", "history", "logs"):
+        (rd_root / sub).mkdir(parents=True)
+
+    # 1) Paper (NO YAML frontmatter; DOI + arXiv + inline tags + code fence with fake tag & sensitive key)
+    (rd_root / "papers" / "li6ps5cl_conductivity.md").write_text(
+        "# Li6PS5Cl Argyrodite Solid Electrolyte Ionic Conductivity Study\n\n"
+        "- **Author**: Kim et al.\n"
+        "- **Date**: 2025-11-12\n"
+        "- **DOI**: 10.1038/s41560-025-01420\n"
+        "- **Preprint**: arXiv:2502.09123\n"
+        "- **API_KEY**: MUST_NOT_BE_EXTRACTED\n\n"
+        "Abstract: Halide-rich argyrodite Li6PS5Cl achieves 8.2 mS/cm room-temperature conductivity.\n"
+        "Tags: #고체전해질 #Li6PS5Cl #이온전도도\n\n"
+        "```c\n#include <stdio.h>\n// #fake_code_tag\nsecret_token: ignored\n```\n",
+        encoding="utf-8",
+    )
+    # 2) Patent (NO YAML frontmatter; patent ID + Markdown 2-col table + relative link to paper + inline tags)
+    (rd_root / "patents" / "li6ps5cl_patent.md").write_text(
+        "# 고체전해질 Li6PS5Cl 건식 합성 특허\n\n"
+        "| 항목 | 값 |\n"
+        "| --- | --- |\n"
+        "| 출원번호 | KR10-2025-0123456 |\n"
+        "| 발명자 | 박연구 |\n"
+        "| 목표전도도 | 8.5 mS/cm |\n"
+        "| 작성일 | 2026-01-20 |\n\n"
+        "청구항 1: 건식 볼밀링 기반 argyrodite 전해질 제조 방법.\n"
+        "참고: [선행논문](../papers/li6ps5cl_conductivity.md)\n"
+        "#고체전해질 #Li6PS5Cl #배터리특허\n",
+        encoding="utf-8",
+    )
+    # 3) Evaluation Report (NO frontmatter; WikiLink + shared patent ID + IEC standard + tag)
+    (rd_root / "reports" / "solid_state_eval_report.md").write_text(
+        "# 전고체 셀 평가 보고서 (Q1)\n\n"
+        "- **날짜**: 2026-03-20\n"
+        "- **규격**: IEC-62133\n\n"
+        "[[li6ps5cl_patent]] (KR10-2025-0123456) 시제품 셀의 수명 평가 결과 500사이클 91% 유지.\n"
+        "#전고체평가 #배터리특허\n",
+        encoding="utf-8",
+    )
+    # 4) Standalone knowledge note sharing 2 rare tags (#고체전해질, #Li6PS5Cl) -> auto RELATED_TO
+    (rd_root / "sintering_guide.md").write_text(
+        "# 소결 공정 지식 노트\n\n"
+        "아르기로다이트 분말의 대기 수분 노출 시 H2S 발생을 억제하기 위해 이슬점 -50C 드라이룸 유지.\n"
+        "#고체전해질 #Li6PS5Cl #드라이룸\n",
+        encoding="utf-8",
+    )
+    # 5) Plain .txt change history (supported under profile='rd')
+    (rd_root / "history" / "CHANGELOG.txt").write_text(
+        "변경이력 (2026-03-18)\n"
+        "- v2.1: 소결 온도 450C -> 520C 프로파일 변경\n"
+        "- v2.0: Li6PS5Cl 배치 스케일업\n",
+        encoding="utf-8",
+    )
+    # 6) 35 newer noisy daily lab logs
+    for i in range(1, 36):
+        (rd_root / "logs" / f"2026-04-{(i % 28) + 1:02d}_log_{i:02d}.md").write_text(
+            f"# 연구 일지 #{i}\n\n"
+            f"오늘 Li6PS5Cl 고체전해질 배치 #{i} 저항 점검 및 드라이룸 습도 확인.\n",
+            encoding="utf-8",
+        )
+
+    db = tmp_path / "rd_lite.db"
+    st = MoriesLiteStore(db_path=db, local_ml_mode="off")
+    try:
+        rep = run_migration_pipeline(
+            st,
+            from_wiki=rd_root,
+            wiki_profile="rd",
+            namespace="default",
+            wiki_out=tmp_path / "rd_wiki_view",
+            graph_out=tmp_path / "rd_graph.cypher",
+            graph_format="cypher",
+        )
+        assert rep["ok"] is True
+        assert rep["related_linked"] >= 3
+        dt_counts = rep["planned_by_doc_type"]
+        for expected_dt in ("paper", "patent", "report", "knowledge", "history", "log"):
+            assert dt_counts.get(expected_dt, 0) >= 1, f"Missing auto doc_type {expected_dt!r} in {dt_counts}"
+
+        # Verify sensitive key & code-fence fake tag were NOT extracted into paper metadata
+        paper_rec = st.recall("10.1038/s41560-025-01420", doc_type="paper", limit=3)
+        assert paper_rec["items"]
+        p_meta = paper_rec["items"][0]["metadata"]
+        assert p_meta["doc_type"] == "paper"
+        assert "10.1038/s41560-025-01420" in p_meta["identifiers"]
+        assert "arXiv:2502.09123" in p_meta["identifiers"]
+        assert "fake_code_tag" not in [t.lower() for t in p_meta.get("tags", [])]
+        assert "api_key" not in p_meta.get("attributes", {})
+        assert "secret_token" not in p_meta.get("attributes", {})
+
+        # Verify patent attribute table extraction & search by attribute/ID/tag/doc_type
+        pat_rec = st.recall("박연구 8.5 mS/cm", doc_type="patent", tag="배터리특허", limit=3, expand_hops=1)
+        assert pat_rec["items"]
+        pat_item = pat_rec["items"][0]
+        assert pat_item["metadata"]["doc_type"] == "patent"
+        assert pat_item["metadata"]["attributes"].get("발명자") == "박연구"
+        assert "KR10-2025-0123456" in pat_item["metadata"]["identifiers"]
+        # expand_hops=1 MUST surface linked paper/report/knowledge via RELATED_TO!
+        rel_items = pat_rec.get("related_items") or []
+        assert len(rel_items) >= 2
+        rel_doctypes = {it["metadata"].get("doc_type") for it in rel_items}
+        assert "paper" in rel_doctypes and "report" in rel_doctypes
+        assert all(it["relation_type"] == "RELATED_TO" and it["relation_hop"] == 1 for it in rel_items)
+
+        # Unfiltered search with 35 newer daily logs still ranks canonical patent/paper ahead of logs
+        unfilt = st.recall("고체전해질 Li6PS5Cl 특허는 출원번호가 무엇인가요?", limit=3, expand_hops=2)
+        assert unfilt["items"] and "KR10-2025-0123456" in unfilt["items"][0]["content"]
+        # Top-3 items + deduplicated related_items cover all 4 linked R&D cluster nodes (patent+paper+report+knowledge)
+        combined_dt = {it["metadata"].get("doc_type") for it in unfilt["items"] + (unfilt.get("related_items") or [])}
+        assert {"patent", "paper", "report", "knowledge"}.issubset(combined_dt)
+        # With limit=1, expand_hops=2 expands patent -> all 3 remaining cluster neighbors in related_items
+        top1_exp = st.recall("고체전해질 Li6PS5Cl 특허는 출원번호가 무엇인가요?", limit=1, expand_hops=2)
+        assert len(top1_exp.get("related_items") or []) >= 3
+
+        # Explicit doc_type="log" retrieves lab logs cleanly
+        log_rec = st.recall("배치 #12 저항 점검", doc_type="log", limit=3)
+        assert log_rec["items"] and "연구 일지 #12" in log_rec["items"][0]["content"]
+
+        # Private item linked only to agent-secret must NEVER leak via expand_hops to agent-public
+        priv = st.remember("SECRET_PATENT_DRAFT KR10-2025-0123456", agent_id="agent-secret", visibility="agent_private")
+        pub_rec = st.recall("KR10-2025-0123456", viewer_agent_id="agent-public", limit=3, expand_hops=2)
+        all_returned = [it["item_id"] for it in pub_rec["items"]] + [it["item_id"] for it in pub_rec.get("related_items", [])]
+        assert priv["item_id"] not in all_returned
+
+        # Offline Cypher & GraphML export include RELATED_TO, doc_type, and tags
+        cypher_txt = (tmp_path / "rd_graph.cypher").read_text(encoding="utf-8")
+        assert "RELATED_TO" in cypher_txt and "n.doc_type" in cypher_txt and "n.tags" in cypher_txt
+        gml_out = tmp_path / "rd_graph.graphml"
+        export_graph_to_file(st, gml_out, fmt="graphml")
+        assert "RELATED_TO" in gml_out.read_text(encoding="utf-8")
+        # Wiki export includes Doc Type, Tags, and Related links
+        wiki_dec = (tmp_path / "rd_wiki_view" / "ACTIVE_DECISIONS.md").read_text(encoding="utf-8")
+        assert "**Doc Type**:" in wiki_dec and "**Related**:" in wiki_dec
+    finally:
+        st.close()
+
+
+def test_v070_rd_redteam_hardening_c3_redos_secrets_and_zero_bit_oracle(tmp_path: Path) -> None:
+    """Red-Team regressions: FTS5 C3 non-starvation under 150 RELATED_TO peers, ReDoS O(N), secret value blocking, 0-bit recall_meta invariance, intra-vault ../ links, JSON-LD @context."""
+    from mories_lite import export_graph_to_file, parse_wiki_source, run_migration_pipeline
+
+    # 1) Quadratic ReDoS guard on 8KB adversarial KV / table / heading lines (<0.2s)
+    redos_dir = tmp_path / "redos_vault"
+    redos_dir.mkdir()
+    (redos_dir / "evil.md").write_text(
+        "# " + "a" + (" " * 8000) + "x\n"
+        + "a: b" + (" " * 8000) + "x\n"
+        + (" " * 8000) + "|\n"
+        + "- **Header**: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig\n"
+        + "- **Endpoint**: postgres://admin:supersecret@db.internal:5432/prod\n"
+        + "- **Config**: ghp_123456789012345678901234567890123456\n"
+        + "- **Owner**: Dr. Han\n",
+        encoding="utf-8",
+    )
+    (redos_dir / "api_key.txt").write_text("sk-1234567890abcdefghijklmnop", encoding="utf-8")
+    t0 = time.perf_counter()
+    bundle = parse_wiki_source(redos_dir, profile="rd")
+    assert (time.perf_counter() - t0) < 0.25
+    assert bundle.files_skipped_sensitive == 1
+    attrs = bundle.records[0].metadata.get("attributes") or {}
+    assert attrs.get("owner") == "Dr. Han"
+    for forbidden in ("header", "endpoint", "config"):
+        assert forbidden not in attrs
+
+    # 2) Intra-vault ../ relative link works with auto_link_related=False & populates relation_reason
+    rel_vault = tmp_path / "rel_vault"
+    (rel_vault / "papers").mkdir(parents=True)
+    (rel_vault / "patents").mkdir(parents=True)
+    (rel_vault / "papers" / "base_paper.md").write_text("# Base Paper\nSolid electrolyte study.\n", encoding="utf-8")
+    (rel_vault / "patents" / "pat_a.md").write_text(
+        "# Patent A\nRef: [Base](../papers/base_paper.md) and [Escape](../../etc/passwd.md)\n",
+        encoding="utf-8",
+    )
+    st_rel = MoriesLiteStore(db_path=tmp_path / "rel_test.db", local_ml_mode="off")
+    try:
+        r_imp = run_migration_pipeline(st_rel, from_wiki=rel_vault, wiki_profile="rd", auto_link_related=False)
+        assert r_imp["related_linked"] == 1
+        rec_r = st_rel.recall("Patent A", limit=1, expand_hops=1)
+        assert rec_r.get("related_items") and rec_r["related_items"][0].get("relation_reason") == "link:wiki"
+        # JSON-LD @context defines doc_type, tags, related_to
+        jld_path = tmp_path / "out.jsonld"
+        export_graph_to_file(st_rel, jld_path, fmt="jsonld")
+        jld = json.loads(jld_path.read_text(encoding="utf-8"))
+        assert {"doc_type", "tags", "related_to"}.issubset(set(jld["@context"].keys()))
+    finally:
+        st_rel.close()
+
+    # 3) FTS5 C3 non-starvation behind 150 RELATED_TO peers + project_state_dag excludes RELATED_TO + 0-bit recall_meta invariance
+    st = MoriesLiteStore(db_path=tmp_path / "c3_starve.db", local_ml_mode="off")
+    try:
+        v1 = st.remember("Legacy cathode binder formulation pvdf_v1.", memory_kind="decision", valid_time="2026-01-01T00:00:00Z")
+        v2 = st.remember("Updated dry-electrode PTFE binder formulation.", memory_kind="decision", valid_time="2026-02-01T00:00:00Z", supersedes_item_id=v1["item_id"])
+        for i in range(150):
+            nb = st.remember(f"Unrelated note #{i} referencing binder background.", memory_kind="fact")
+            st.link_relation(source_id=v1["item_id"], target_id=nb["item_id"], rel_type="RELATED_TO", reason="bulk_rel")
+
+        # Direct remember() with secret attribute MUST NOT leak secret value into lite_items_fts
+        st.remember(
+            "Service config note.",
+            memory_kind="fact",
+            metadata={"attributes": {"header": "Bearer super_secret_jwt_token_9999"}},
+        )
+        assert st.recall("super_secret_jwt_token_9999", limit=3)["items"] == []
+
+        # C3 prune_and_hydrate on FTS5 fast path MUST still prune v1 and hydrate v2 despite 150 RELATED_TO peers!
+        c3 = st.recall("Legacy cathode binder formulation pvdf_v1", limit=3, c3_mode="prune_and_hydrate")
+        c3_ids = [it["item_id"] for it in c3["items"]]
+        assert v2["item_id"] in c3_ids and v1["item_id"] not in c3_ids
+
+        # project_state_dag() MUST NOT include RELATED_TO edges
+        dag = st.project_state_dag(seed_item_ids=[v1["item_id"]], max_hops=1)
+        assert dag.get("edges") and all(e.get("polarity") in ("supersedes", "contradicts") for e in dag["edges"])
+
+        # 0-bit oracle: inserting 25 agent_private items for agent-secret MUST leave agent-public's items, scores, AND recall_meta identical!
+        before = st.recall("Updated dry-electrode PTFE binder", viewer_agent_id="agent-public", limit=3)
+        before_snap = ([(it["item_id"], it["score"]) for it in before["items"]], dict(before["recall_meta"]))
+        for i in range(25):
+            st.remember(
+                f"Updated dry-electrode PTFE binder secret #{i}",
+                memory_kind="decision",
+                agent_id="agent-secret",
+                visibility="agent_private",
+            )
+        after = st.recall("Updated dry-electrode PTFE binder", viewer_agent_id="agent-public", limit=3)
+        after_snap = ([(it["item_id"], it["score"]) for it in after["items"]], dict(after["recall_meta"]))
+        assert after_snap == before_snap, f"Private items leaked via recall_meta/scores: {before_snap} != {after_snap}"
+    finally:
+        st.close()
+
+
+def test_v070_rd_tables_latex_figures_block_safe_chunking_and_provenance(tmp_path: Path) -> None:
+    """Verify 3+ col tables, LaTeX equations, physical measurements, figure refs, exact line/page provenance, and block-safe chunking."""
+    from mories_lite import mcp_server, run_migration_pipeline
+
+    vault = tmp_path / "rd_scientific"
+    (vault / "papers").mkdir(parents=True)
+    (vault / "figs").mkdir(parents=True)
+
+    # 1) Scientific paper with frontmatter (4 lines), page markers, 4-col table, LaTeX equations, measurements, figures (valid + blocked)
+    paper_text = (
+        "---\n"
+        "title: Li6PS5Cl Arrhenius Transport Paper\n"
+        "date: 2026-02-14\n"
+        "---\n"
+        "<!-- page: 4 -->\n"
+        "# Transport Kinetics and Experimental Results\n"
+        "DOI: 10.1038/s41560-026-00999. Sample cost is $500 per batch.\n\n"
+        "The ionic conductivity follows the Arrhenius relation $E_a = 0.21\\text{ eV}$:\n\n"
+        "$$\n"
+        "\\sigma(T) = \\frac{\\sigma_0}{T} \\exp\\left(-\\frac{E_a}{k_B T}\\right)\n"
+        "$$\n\n"
+        "\\begin{equation}\n"
+        "\\Delta G = \\Delta H - T \\Delta S\n"
+        "\\end{equation}\n\n"
+        "Table 1: Ionic Conductivity vs Sintering Temperature\n"
+        "| Sample | Temp (°C) | Conductivity (mS/cm) | Retention (%) |\n"
+        "| --- | --- | --- | --- |\n"
+        "| LPS-450 | 450°C | 5.1 mS/cm | 84.0% |\n"
+        "| LPS-520 | 520°C | 8.4 mS/cm | 92.5% |\n"
+        "| LPS-580 | 580°C | 7.9 mS/cm | 88.1% |\n\n"
+        "Cathode specific capacity reached 215 mAh/g.\n"
+        "![Fig. 3: Arrhenius conductivity plot of Li6PS5Cl](../figs/fig3_arrhenius.png)\n"
+        "![[fig4_xrd.svg|Fig. 4 XRD diffraction pattern]]\n"
+        "![Escape](../../etc/passwd.png)\n"
+        "![Leak](secret_token.png)\n"
+    )
+    (vault / "papers" / "arrhenius_study.md").write_text(paper_text, encoding="utf-8")
+
+    # 2) Long (>9,500 chars) document with a LaTeX block and Markdown table straddling the 8,000-char chunk boundary
+    filler = ("Experimental protocol verification paragraph for solid-state electrolyte batch repeatability. " * 90) + "\n\n"
+    boundary_doc = (
+        "# Long Experimental Appendix\n\n"
+        + filler  # ~7,650 chars
+        + "$$\n\\sigma_{eff} = \\sigma_{bulk} \\cdot \\phi^{1.5} + \\sigma_{gb}\n$$\n\n"
+        + "Table 2: Boundary Table Protection\n"
+        + "| Batch | Thickness (μm) | Resistance (mΩ) |\n"
+        + "| --- | --- | --- |\n"
+        + "| B-01 | 35 μm | 12.4 mΩ |\n"
+        + "| B-02 | 28 μm | 9.8 mΩ |\n"
+    )
+    (vault / "papers" / "long_appendix.md").write_text(boundary_doc, encoding="utf-8")
+
+    st = MoriesLiteStore(db_path=tmp_path / "sci.db", local_ml_mode="off")
+    try:
+        rep = run_migration_pipeline(st, from_wiki=vault, wiki_profile="rd")
+        assert rep["ok"] is True
+
+        # Recall by figure caption -> verify provenance (exact line numbers after 4-line frontmatter + page=4), tables, formulas, measurements, figures
+        rec = st.recall("Arrhenius conductivity plot", doc_type="paper", limit=3)
+        assert rec["items"]
+        meta = rec["items"][0]["metadata"]
+        assert meta["source_file"] == "papers/arrhenius_study.md"
+        assert meta["page"] == 4
+        # Frontmatter occupies lines 1-4, page marker line 5, heading line 6 -> chunk starts at line 7
+        assert meta["line_start"] == 7 and meta["line_end"] >= 26
+        # Multi-col table extracted with caption, headers, row_count, sample_rows
+        assert meta["tables"] and meta["tables"][0]["caption"].startswith("Table 1:")
+        assert meta["tables"][0]["headers"] == ["Sample", "Temp (°C)", "Conductivity (mS/cm)", "Retention (%)"]
+        assert meta["tables"][0]["row_count"] == 3
+        # LaTeX formulas extracted (both $$...$$, \begin{equation}, and inline $E_a = ...$), currency $500 excluded
+        formulas = meta.get("formulas") or []
+        assert any("\\sigma(T)" in f for f in formulas)
+        assert any("\\Delta G" in f for f in formulas)
+        assert any("E_a = 0.21" in f for f in formulas)
+        assert all("500" not in f for f in formulas)
+        # Measurements extracted with units
+        meas = meta.get("measurements") or []
+        assert "8.4 mS/cm" in meas and "520°C" in meas and "215 mAh/g" in meas and "92.5%" in meas
+        # Figures extracted safely (valid relative + wiki embed kept; traversal & sensitive filename blocked)
+        figs = meta.get("figures") or []
+        fig_paths = [f["path"] for f in figs]
+        assert "figs/fig3_arrhenius.png" in fig_paths
+        assert "papers/fig4_xrd.svg" in fig_paths
+        assert all("passwd" not in p and "secret_token" not in p for p in fig_paths)
+
+        # Search directly by LaTeX symbol name ("sigma_0" / "Delta G") and table caption ("Table 1")
+        assert st.recall("sigma_0 Arrhenius", limit=2)["items"][0]["metadata"]["source_file"] == "papers/arrhenius_study.md"
+        assert st.recall("Table 1 Sintering Temperature", limit=2)["items"][0]["metadata"]["source_file"] == "papers/arrhenius_study.md"
+
+        # Block-safe chunking: LaTeX block & Table 2 in long_appendix.md must remain intact in their chunks!
+        res_long = st.recall("Boundary Table Protection sigma_eff", limit=5)
+        app_chunks = [it["content"] for it in res_long["items"] if it["metadata"].get("source_file") == "papers/long_appendix.md"]
+        assert app_chunks
+        # Check the chunk containing Table 2 has BOTH header and all rows intact (never split mid-table)
+        tbl_chunk = [c for c in app_chunks if "Table 2: Boundary Table Protection" in c]
+        assert tbl_chunk and "| B-01 | 35 μm | 12.4 mΩ |" in tbl_chunk[0] and "| B-02 | 28 μm | 9.8 mΩ |" in tbl_chunk[0]
+        # Check the chunk containing \sigma_{eff} has balanced $$ delimiters
+        math_chunk = [c for c in app_chunks if "\\sigma_{eff}" in c]
+        assert math_chunk and math_chunk[0].count("$$") == 2
+
+        # MCP instructions include PROVENANCE RULE and exact 7 tools unchanged
+        assert "PROVENANCE RULE" in (mcp_server.mcp.instructions or "")
+        assert len(mcp_server.LITE_MCP_TOOL_NAMES) == 7
+
+        # Red-Team regressions: MAJOR-1 (MAX_METADATA_BYTES strict budget), MAJOR-2 (figure URI/encoded/dir bypasses), MINOR-2..5
+        adv_vault = tmp_path / "rd_adv"
+        adv_vault.mkdir()
+        heavy_tags = ", ".join([f'"고체전해질태그_{i:02d}_' + ("가" * 18) + '"' for i in range(20)])
+        heavy_dois = " ".join([f"10.1038/s41560-026-{i:05d}-abcdefghij" for i in range(12)])
+        (adv_vault / "extreme_meta.md").write_text(
+            f"---\ntitle: Extreme Meta Note\ntags: [{heavy_tags}]\n---\n"
+            f"# {'한' * 190}\n"
+            f"{heavy_dois}\n"
+            "$$$$\nProse after empty display math.\n$$\nE = mc^2\n$$\n"
+            "Table 3: Service Accounts\n"
+            "| Service | Password | Host |\n"
+            "| --- | --- | --- |\n"
+            "| db | super_pw_123 | 10.0.0.1 |\n"
+            "![js](JavaScript:fetch`//evil`)\n"
+            "![data](DATA:text/html;base64,PHNjcmlwdD4=)\n"
+            "![http](HTTP://evil.com/t.png)\n"
+            "![file](file:/etc/hosts)\n"
+            "![win](C:\\Windows\\System32\\config\\SAM)\n"
+            "![enc](%2e%2e/%2e%2e/etc/hosts.png)\n"
+            "![dir](secrets/chart.png)\n"
+            "![git](.git/config)\n"
+            "![val](fig_sk-1234567890abcdef123456.png)\n"
+            "![ok](figs/clean_plot.png)\n",
+            encoding="utf-8",
+        )
+        # Must NEVER crash with MAX_METADATA_BYTES error
+        adv_rep = run_migration_pipeline(st, from_wiki=adv_vault, wiki_profile="rd")
+        assert adv_rep["ok"] is True and adv_rep["items_imported"] == 1
+        adv_rec = st.recall("clean_plot", limit=3)
+        assert adv_rec["items"]
+        adv_meta = adv_rec["items"][0]["metadata"]
+        assert len(json.dumps(adv_meta, ensure_ascii=False, sort_keys=True).encode("utf-8")) <= 7_000
+        # Only clean_plot.png survives figure filtering (all 9 bypasses rejected!)
+        assert [f["path"] for f in adv_meta.get("figures", [])] == ["figs/clean_plot.png"]
+        # Empty $$$$ did NOT swallow E = mc^2
+        assert any("E = mc^2" in f for f in adv_meta.get("formulas", []))
+        # Table Password row was excluded from sample_rows
+        assert all("super_pw_123" not in json.dumps(t) for t in adv_meta.get("tables", []))
+        # Direct remember() with sensitive figure path MUST NOT index secret_token_canary999 into FTS5/BM25
+        fig_item = st.remember("Chart pointer.", memory_kind="fact", metadata={"figures": [{"path": "secrets/secret_token_canary999.png"}]})
+        assert all(it["item_id"] != fig_item["item_id"] for it in st.recall("canary999", limit=5)["items"])
+    finally:
+        st.close()

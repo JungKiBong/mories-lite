@@ -237,12 +237,14 @@ def score_bm25_ephemeral(
     top_k: int = 40,
     id_key: str = "item_id",
     text_key: str = "content",
+    text_fn: Optional[Callable[[Mapping[str, Any]], str]] = None,
 ) -> List[Tuple[str, float]]:
     idx = OkapiBM25Index()
     for it in items:
         iid = str(it.get(id_key) or "").strip()
         if iid:
-            idx.upsert(iid, str(it.get(text_key) or ""))
+            txt = text_fn(it) if text_fn is not None else str(it.get(text_key) or "")
+            idx.upsert(iid, txt)
     return idx.search(query, top_k=top_k)
 
 

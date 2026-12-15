@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/JungKiBong/mories-lite/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://github.com/JungKiBong/mories-lite/blob/main/pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30-second-quickstart)
-[![Tests](https://img.shields.io/badge/Tests-23_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-31_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp--agent-skill-setup)
 
 **[English](https://github.com/JungKiBong/mories-lite/blob/main/README.md)** · **[한국어 (Korean)](https://github.com/JungKiBong/mories-lite/blob/main/README_KO.md)** · **[Architecture](https://github.com/JungKiBong/mories-lite/blob/main/docs/ARCHITECTURE.md)** · **[Agent Skill](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)** · **[Technical Deep-Dive (KO)](https://github.com/JungKiBong/mories-lite/blob/main/docs/BLOG_DRAFT_KO.md)**
@@ -86,7 +86,18 @@ All results below were measured directly on Apple Silicon (`mps`) using **real n
 | Raw disk plaintext canary remnants across `.db` / `-wal` / `-shm` | **1 remnant** in `naive_plain.db` | **`0` bytes** before & after `forget_subject(..., confirmed=True)` |
 | 1,000-event ring: SQL pushdown behind 999 noise events | Full-page scan / drift | Hit in **`1.0 ms`**, idle watermark `0`, **`0` idle LLM tokens** |
 | Crash before ack (`--cursor-mode manual-ack`) & SQLite tamper | Event loss / silent accept | At-least-once replay (`flock` `--ack-seq`) · Tamper rejected **Fail-Closed** |
-| Built-in SQLite **FTS5** recall latency (plaintext mode, 100% R@1) | Linear Python scan (`25.7 ms` @ 5k) | **`1.8 ms`** @ 100 · **`3.5 ms`** @ 1k · **`10.5 ms`** @ 5k (**2.45×**) · **`38.4 ms`** @ 20k |
+| Built-in SQLite **FTS5** + **Bilingual BM25** recall (`v0.7.0`, EN/KO Josa, tech IDs, canonical `decision`/`fact` priority, 0-bit private-item isolation) | Raw `.md` BM25: `44.4%` R@1, `100%` stale leak | **`100%` R@1** (`9/9` @ 50 & 500 daily logs), **`0%` stale leak**, **`0.56 ms`** @ 5k items (`write_5k = 2.03s`) |
+
+---
+
+## New in `v0.7.0`: General & R&D Knowledge Graph, Auto-Extraction & 0-LLM Migration
+
+Mories Lite `v0.7.0` works out of the box as both an **AI agent memory SoR** and a **general-purpose / R&D Markdown & plain-text knowledge base** (papers, patents, specs, engineering reports, meeting logs, Obsidian vaults, `CLAUDE.md`) — with **zero LLMs and zero mandatory third-party dependencies**:
+
+- **Default Bilingual Okapi BM25 + Canonical Ranking**: Replaces flat overlap with viewer-scoped Okapi BM25 (EN/alphanumeric tech IDs like `ISO-26262`/`v2.84`, Korean/CJK 2-grams + Josa particle stripping, State-vs-Episode canonical priority so canonical decisions/specs outrank hundreds of newer daily logs, and 0-bit private-item isolation on `shared_local`-only FTS5).
+- **Zero-Frontmatter Auto-Extraction (`--profile rd|obsidian|llm-wiki|claude-md`)**: Deterministically extracts `doc_type` (`paper`/`patent`/`report`/`decision`/`knowledge`/`history`/`log`), inline `#tags`, `Key: Value` & Markdown 2-col properties, **multi-column tables** (`metadata.tables`), **LaTeX equations** (`$$...$$`, `\begin{equation}`, inline math → `metadata.formulas`), **physical measurements with units** (`8.4 mS/cm`, `520°C`, `215 mAh/g` → `metadata.measurements`), **figure/chart references** (`![Fig. 3](...)` → `metadata.figures`), **DOI / arXiv / patent / standard IDs**, and **exact `source_file`, `line_start`–`line_end`, `page` provenance** — with **block-safe chunking** that never splits tables or LaTeX blocks across chunk boundaries.
+- **`RELATED_TO` Knowledge Graph + `expand_hops=1..2` Recall**: Automatically links `[[WikiLink]]`, intra-vault Markdown links `[ref](../papers/foo.md)`, shared identifiers, and shared rare tags into `RELATED_TO` edges (strictly isolated from `SUPERSEDES`/`CONTRADICTS` C3 pruning), and returns connected neighbors in `related_items` alongside `doc_type`/`tag` filters.
+- **0-LLM Migration Pipeline & Offline Graph Interop**: One-command idempotent `import-wiki` / `import-graph` / `export-graph` / `pipeline` supporting Obsidian, LLM-Wiki, `CLAUDE.md` (auto-routing negative constraints to `working_state.blocked_paths`), Neo4j APOC JSONL, Cypher (`.cypher`), GraphML (DTD/XXE-hardened), and JSON-LD — with zero runtime Neo4j drivers.
 
 ---
 
@@ -147,11 +158,18 @@ mories-lite wiki-export --project my-app --out ./memory-wiki --include-supersede
 mories-lite promote <item_id> --from-project my-app   # Idempotent local copy -> personal.db
 mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# 4) 0-Token Pull Hooks CLI (separate mories_event_hooks.sqlite3 bus)
+# 4) 0-LLM Migration Pipeline (Obsidian / LLM-Wiki / General & R&D Docs / CLAUDE.md / Offline Neo4j & GraphML)
+mories-lite import-wiki --dir ./my-obsidian-wiki --project my-app --dry-run
+mories-lite pipeline --from-wiki ./my-rd-docs --profile rd --project my-rd --wiki-out ./clean-wiki --graph-out ./rd_graph.cypher
+mories-lite import-wiki --dir ./CLAUDE.md --profile claude-md --project my-app
+mories-lite import-graph --in ./neo4j_apoc.jsonl --project my-app
+mories-lite export-graph --project my-app --format cypher --out ./mories_graph.cypher
+
+# 5) 0-Token Pull Hooks CLI (separate mories_event_hooks.sqlite3 bus)
 mories-lite hook register --name team-bus --event-types agent_handoff
 mories-lite hook list
 
-# 5) 1-Command Split-Conformal Calibration & Direct Project -> Mories Full Upgrade
+# 6) 1-Command Split-Conformal Calibration & Direct Project -> Mories Full Upgrade
 mories-lite calibrate --negatives ./domain_negatives.jsonl \
   --out ~/.mories/lite/calibration.json \
   --model MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli

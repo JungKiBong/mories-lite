@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mories Lite CLI (`init | status | doctor | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | calibrate | export | import | migrate | serve`)."""
+"""Mories Lite CLI (`init | status | doctor | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | import-wiki | import-graph | export-graph | pipeline | calibrate | export | import | migrate | serve`)."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,7 @@ import urllib.parse
 
 from .conformal import DEFAULT_CONFORMAL_MODEL, SplitConformalVerifier
 from .dream_audit import audit_store_conflicts
+from .graph_interop import export_graph_to_file
 from . import hook_waiter as _hook_waiter
 from .hooks import EventHookStore
 from .lifecycle import (
@@ -30,6 +31,7 @@ from .migration import (
     import_bundle_into_lite,
     migrate_bundle_to_full,
 )
+from .pipeline import run_migration_pipeline
 from .projects import (
     bind_directory,
     init_project,
@@ -250,6 +252,53 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_imp.add_argument("--in", dest="in_path", required=True, help="Input bundle JSON file path")
     p_imp.add_argument("--namespace", default="", help="Optional target namespace override")
     p_imp.add_argument("--dry-run", action="store_true", help="Verify bundle and print import plan without writing")
+
+    # 0-LLM Migration Pipeline & Offline Graph Interop (v0.7.0)
+    p_iw = sub.add_parser("import-wiki", help="Idempotently migrate an Obsidian / LLM-Wiki / CLAUDE.md folder or file into Mories Lite (0-LLM)")
+    p_iw.add_argument("--dir", dest="source_path", required=True, help="Source Markdown directory or single file")
+    p_iw.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_iw.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_iw.add_argument("--profile", choices=("obsidian", "llm-wiki", "rd", "claude-md"), default="obsidian")
+    p_iw.add_argument("--default-kind", choices=("fact", "decision", "experience"), default="fact")
+    p_iw.add_argument("--dry-run", action="store_true", help="Scan & plan migration without writing to SQLite")
+    p_iw.add_argument("--no-audit", action="store_true", help="Skip post-import 0-LLM conflict audit")
+    p_iw.add_argument("--no-auto-link-related", action="store_true", help="Disable 0-LLM auto RELATED_TO linking by shared identifiers/rare tags")
+    p_iw.add_argument("--auto-link", action="store_true", help="Link CONTRADICTS edges for conflicts detected during post-import audit")
+    p_iw.add_argument("--nli", action="store_true", help="Opt-in local offline DeBERTa-v3 semantic conflict audit")
+
+    p_ig = sub.add_parser("import-graph", help="Idempotently import an offline Neo4j/Graphiti JSON or GraphML dump (zero runtime drivers)")
+    p_ig.add_argument("--in", dest="in_path", required=True, help="Input JSON, APOC JSONL, or GraphML file")
+    p_ig.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_ig.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_ig.add_argument("--default-kind", choices=("fact", "decision", "experience"), default="fact")
+    p_ig.add_argument("--dry-run", action="store_true", help="Parse & plan import without writing")
+    p_ig.add_argument("--no-audit", action="store_true", help="Skip post-import 0-LLM conflict audit")
+    p_ig.add_argument("--auto-link", action="store_true", help="Link CONTRADICTS edges for detected conflicts")
+    p_ig.add_argument("--auto-link-related", action="store_true", help="Opt-in auto RELATED_TO linking on graph imports")
+
+    p_eg = sub.add_parser("export-graph", help="Export bi-temporal graph offline to Cypher (.cypher), GraphML, or JSON-LD (zero drivers)")
+    p_eg.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_eg.add_argument("--format", dest="graph_format", choices=("cypher", "graphml", "jsonld"), default="cypher")
+    p_eg.add_argument("--out", required=True, help="Output file path")
+    p_eg.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_eg.add_argument("--active-only", action="store_true", help="Exclude superseded nodes from exported graph")
+    p_eg.add_argument("--allow-plaintext-export", action="store_true", help="Permit decrypted export from crypto DB")
+
+    p_pipe = sub.add_parser("pipeline", help="One-stop 0-LLM migration pipeline (import -> 0-LLM audit -> optional wiki & graph export)")
+    p_pipe.add_argument("--from-wiki", default="", help="Source Obsidian / LLM-Wiki / CLAUDE.md path")
+    p_pipe.add_argument("--profile", choices=("obsidian", "llm-wiki", "rd", "claude-md"), default="obsidian")
+    p_pipe.add_argument("--from-graph", default="", help="Source offline Neo4j/GraphML dump file")
+    p_pipe.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_pipe.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_pipe.add_argument("--default-kind", choices=("fact", "decision", "experience"), default="fact")
+    p_pipe.add_argument("--dry-run", action="store_true", help="Plan pipeline without writing")
+    p_pipe.add_argument("--auto-link", action="store_true", help="Link CONTRADICTS edges on detected conflicts")
+    p_pipe.add_argument("--no-auto-link-related", action="store_true", help="Disable 0-LLM auto RELATED_TO linking by shared identifiers/rare tags")
+    p_pipe.add_argument("--no-audit", action="store_true", help="Skip post-import 0-LLM conflict audit")
+    p_pipe.add_argument("--wiki-out", default="", help="Optional clean Markdown Wiki View output directory")
+    p_pipe.add_argument("--graph-out", default="", help="Optional offline graph output file (.cypher/.graphml/.jsonld)")
+    p_pipe.add_argument("--graph-format", choices=("cypher", "graphml", "jsonld"), default="cypher")
+    p_pipe.add_argument("--allow-plaintext-export", action="store_true", help="Permit decrypted outbound exports from crypto DB")
 
     p_mig = sub.add_parser("migrate", help="Idempotently migrate a Lite JSON bundle or project DB to a Mories Full server")
     p_mig.add_argument("--in", dest="in_path", default="", help="Input bundle JSON file path")
@@ -617,6 +666,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.in_path,
                 namespace=(args.namespace or None),
                 dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.cmd == "import-wiki":
+            res = run_migration_pipeline(
+                store,
+                from_wiki=args.source_path,
+                wiki_profile=args.profile,
+                default_kind=args.default_kind,
+                namespace=args.namespace,
+                dry_run=bool(args.dry_run),
+                run_audit=not bool(args.no_audit),
+                auto_link_contradicts=bool(args.auto_link),
+                auto_link_related=not bool(args.no_auto_link_related),
+                use_nli=bool(args.nli),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.cmd == "import-graph":
+            res = run_migration_pipeline(
+                store,
+                from_graph=args.in_path,
+                default_kind=args.default_kind,
+                namespace=args.namespace,
+                dry_run=bool(args.dry_run),
+                run_audit=not bool(args.no_audit),
+                auto_link_contradicts=bool(args.auto_link),
+                auto_link_related=bool(args.auto_link_related),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.cmd == "export-graph":
+            res = export_graph_to_file(
+                store,
+                args.out,
+                fmt=args.graph_format,
+                namespace=args.namespace,
+                include_superseded=not bool(args.active_only),
+                allow_plaintext_export=bool(args.allow_plaintext_export),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.cmd == "pipeline":
+            res = run_migration_pipeline(
+                store,
+                from_wiki=(args.from_wiki or None),
+                wiki_profile=args.profile,
+                from_graph=(args.from_graph or None),
+                default_kind=args.default_kind,
+                namespace=args.namespace,
+                dry_run=bool(args.dry_run),
+                run_audit=not bool(args.no_audit),
+                auto_link_contradicts=bool(args.auto_link),
+                auto_link_related=not bool(args.no_auto_link_related),
+                wiki_out=(args.wiki_out or None),
+                graph_out=(args.graph_out or None),
+                graph_format=args.graph_format,
+                allow_plaintext_export=bool(args.allow_plaintext_export),
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0

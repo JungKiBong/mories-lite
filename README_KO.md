@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30초-빠른-시작)
-[![Tests](https://img.shields.io/badge/Tests-23_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-31_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp-및-에이전트-스킬-연동)
 
 **[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[아키텍처 문서](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 블로그 상세편](docs/BLOG_DRAFT_KO.md)**
@@ -83,7 +83,18 @@ Mem0, Zep/Graphiti, Letta, LLM-Wiki 같은 기존 에이전트 메모리 도구�
 |---|---|---|
 | 삭제 후 `.db` / `-wal` / `-shm` 원시 디스크 평문 잔존 | `naive_plain.db`에 **1건 잔존** | `forget_subject(..., confirmed=True)` 전후 **`0 bytes`** |
 | 1,000건 링: 노이즈 999건 뒤 타깃 1건 SQL pushdown | 전수 페이지 스캔 / 워터마크 유실 | **`1.0 ms`** 단일 조회 · 대기 LLM 토큰 **`0`** · 변조 Fail-Closed |
-| SQLite 내장 **FTS5** 검색 지연 (평문 모드, R@1 `100%`) | 선형 스캔 (`5k`에서 `25.7 ms`) | `100`건 **`1.8 ms`** · `1k` **`3.5 ms`** · `5k` **`10.5 ms`** (**2.45×**) · `20k` **`38.4 ms`** |
+| SQLite 내장 **FTS5** + **한·영 BM25** 검색 (`v0.7.0`, 한국어 조사/복합어/기술 ID, 정본 우선순위, 0-bit private 격리) | 일반 `.md` BM25: `44.4%` R@1, 구버전 `100%` 누출 | **`100%` R@1** (일지 50·500건 혼재), 구버전 누출 **`0%`**, 5k 기준 **`0.56 ms`** (`5k 쓰기 2.03s`) |
+
+---
+
+## `v0.7.0` 신규 기능: 범용·R&D 문서 자동 추출, 관계 그래프 & 0-LLM 마이그레이션
+
+`Mories Lite v0.7.0`은 AI 에이전트 메모리 원장뿐 아니라 **일반 문서·옵시디언·R&D(논문·특허·보고서·지식·이력·일지) 지식베이스**로도 외부 의존성과 LLM 호출 없이 바로 동작합니다.
+
+- **한·영 Okapi BM25 + 정본 우선 랭킹**: 기본 `recall()`에서 한국어 조사(`게이트웨이는`/`API는`)·복합어·기술 ID(`ISO-26262`, `v2.84`)를 지원하고, 수백 건의 최신 일일 로그(`experience`)가 쌓여도 핵심 `decision`/`fact`가 1순위를 유지합니다 (`shared_local` 전용 FTS5로 타 에이전트 private 항목 0-bit 오라클 차단).
+- **프론트매터 없는 일반 `.md`/`.txt` 자동 추출 (`--profile rd|obsidian|llm-wiki|claude-md`)**: 문서 유형(`paper`/`patent`/`report`/`decision`/`knowledge`/`history`/`log`), 인라인 `#태그`, `Key: Value`/2열 속성표, **다열 실험표**(`metadata.tables`), **LaTeX 수식**(`$$...$$`, `\begin{equation}`, 인라인 수식 → `metadata.formulas`), **물리 수치·단위**(`8.4 mS/cm`, `520°C`, `215 mAh/g` → `metadata.measurements`), **그래프/그림 참조**(`![Fig. 3](...)` → `metadata.figures`), DOI/arXiv/특허·규격 ID, 정확한 **`source_file`, `line_start`~`line_end`, `page` 출처 좌표**를 자동 추출합니다. 8,000자 분할 시 표와 수식 블록 중간이 잘리지 않도록 **블록 보호 청킹**을 적용하며, MCP 지침에 출처 필수 인용 규칙(`PROVENANCE RULE`)을 내장했습니다.
+- **`RELATED_TO` 관계 그래프 & `expand_hops=1..2` 동시 검색**: `[[WikiLink]]`, 볼트 내부 상대 링크(`[참고](../papers/foo.md)`), 공유 식별자/희귀 태그를 `RELATED_TO` 엣지로 자동 연결하고(`SUPERSEDES`/`CONTRADICTS` C3 프루닝과 완전 분리), `doc_type`/`tag` 필터 및 `related_items` 1~2홉 연관 검색을 지원합니다.
+- **0-LLM 마이그레이션 파이프라인 & 오프라인 그래프 연동**: `import-wiki` / `import-graph` / `export-graph` / `pipeline`으로 Obsidian, LLM-Wiki, `CLAUDE.md`(부정 제약 → `working_state.blocked_paths` 자동 분리), Neo4j APOC JSONL, Cypher, GraphML(XXE 차단), JSON-LD를 런타임 드라이버 없이 오프라인으로 입출력합니다.
 
 ---
 
@@ -124,7 +135,14 @@ mories-lite wiki-export --project my-app --out ./memory-wiki --include-supersede
 mories-lite promote <item_id> --from-project my-app
 mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# 4) 0-토큰 Pull 훅 CLI (별도 mories_event_hooks.sqlite3 버스) & 1-커맨드 Full 승급
+# 4) 0-LLM 마이그레이션 파이프라인 (Obsidian / LLM-Wiki / 범용·R&D 문서 / CLAUDE.md / 오프라인 Neo4j·GraphML)
+mories-lite import-wiki --dir ./my-obsidian-wiki --project my-app --dry-run
+mories-lite pipeline --from-wiki ./my-rd-docs --profile rd --project my-rd --wiki-out ./clean-wiki --graph-out ./rd_graph.cypher
+mories-lite import-wiki --dir ./CLAUDE.md --profile claude-md --project my-app
+mories-lite import-graph --in ./neo4j_apoc.jsonl --project my-app
+mories-lite export-graph --project my-app --format cypher --out ./mories_graph.cypher
+
+# 5) 0-토큰 Pull 훅 CLI (별도 mories_event_hooks.sqlite3 버스) & 1-커맨드 Full 승급
 mories-lite hook register --name team-bus --event-types agent_handoff
 mories-lite migrate --from-project my-app --to-full https://mories.internal --dry-run
 ```
