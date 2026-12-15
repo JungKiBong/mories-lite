@@ -90,7 +90,16 @@ All results below were measured directly on Apple Silicon (`mps`) using **real n
 
 ---
 
-## New in `v0.8.0`: Shareable Knowledge Packs (`merge-db`) & Local Read-Only Web Dashboard (`ui`)
+## New in `v0.9.0`: Shareable Knowledge Pack Standard (`mories-lite pack`) & Agent Auto-Install Skill
+
+- **One-Command GitHub / HTTPS / Local Knowledge Packs (`mories-lite pack`)**: Standardizes portable knowledge packs (`mories.knowledge_pack.v1` `manifest.json` + clean `VACUUM`ed `pack.db` or SHA-256-sealed `pack.bundle.json` + `README.md` stub) so teams and researchers can publish memory packs on GitHub and any CLI-capable AI agent can safely verify and install them from a single URL:
+  - `mories-lite pack create`: Exports **only** `active` + `shared_local` canonical knowledge (`decision`/`fact`/`synthesis`) into a brand-new `VACUUM`ed single-file SQLite DB (automatically excluding `personal.db`, private/revoked/freelist residue, `-wal`/`-shm` sidecars, and by default excluding `working_state` checkpoints and `experience` logs; encrypted stores fail closed unless `--allow-plaintext-export`). Supports opt-in handover & cherry-picking flags: `--include-experience`, `--include-working-states`, `--exclude-superseded`, `--exclude-external-packs`, `--doc-types`, `--include-tags`, and `--include-ids`.
+  - **Read-Only Visual Pack Composer in `mories-lite ui`**: Humans can visually check specific memories or filters in the read-only local dashboard (zero write endpoints, zero CSRF) and 1-click copy the exact single-quoted CLI command or Agent prompt for Claude Code / Codex / Cursor to execute both **Export (`pack create`)** and **Import (`pack verify` → `--dry-run` → `pack install`)**.
+  - `mories-lite pack verify <github-url-or-path>` & `mories-lite pack install <github-url-or-path>`: Supports GitHub repo/tree/blob URLs, raw HTTPS `manifest.json`/`.bundle.json`, and SHA-256-pinned `.db` URLs with **HTTPS-only**, **pinned public-IP SSRF & DNS-rebinding defense**, **validated redirect cap**, **bounded streaming downloads**, **`manifest_sha256` + `artifact.sha256` + `size_bytes` enforcement**, **`--dry-run` preview**, `pack:<name>` provenance tagging, and post-install 0-LLM conflict audit.
+  - `mories-lite pack list`: Lists installed external knowledge packs and per-pack document/item counts.
+- **Upgraded [`skills/mories-lite/SKILL.md`](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)**: Equips coding agents (Claude Code, Codex, Cursor, Antigravity) with the complete `v0.9.0` discipline — GitHub pack verification/dry-run/install, `tag="pack:..."` / `doc_type` / `expand_hops` graph search, and mandatory `source_file:line_start-line_end` provenance citations.
+
+## `v0.8.0`: Shareable `.db` Merging (`merge-db`) & Local Read-Only Web Dashboard (`ui`)
 
 - **Safe `.db` & JSON Knowledge Pack Sharing (`merge-db`, `import --source-pack`)**: Merge a company or colleague's Mories Lite `.db` strictly read-only (`?mode=ro`, `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`, `shared_local`-only, encrypted source DBs fail closed) or import SHA-256-sealed JSON packs — preserving `SUPERSEDES`/`CONTRADICTS`/`RELATED_TO` edges, tagging every item with `source_pack` + `pack:<name>` + `imported_from_db_sha256`, namespacing imported `working_state` under `pack/<name>/...`, scrubbing sensitive attributes, and running a post-merge 0-LLM conflict audit against your local knowledge (`auto_mutated=False`).
 - **Local Read-Only Memory Dashboard & Search UI (`mories-lite ui`)**: Pure-stdlib `127.0.0.1` loopback-only web UI (zero external CDNs, `GET`/`HEAD` read-only, DNS-rebinding `Host` guard, strict CSP, `textContent`-only DOM rendering, crypto DB fail-closed) showing project KPIs, `doc_type`/`memory_kind`/relation distributions, shared packs, 0-LLM conflicts, and live EN/KO BM25 search with `doc_type`/`tag`/`C3`/`expand_hops=1..2` graph expansion and full provenance cards.
@@ -163,14 +172,18 @@ mories-lite wiki-export --project my-app --out ./memory-wiki --include-supersede
 mories-lite promote <item_id> --from-project my-app   # Idempotent local copy -> personal.db
 mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# 4) 0-LLM Migration Pipeline, Shareable Knowledge Packs & Local Web Dashboard (`v0.7.0`–`v0.8.0`)
+# 4) 0-LLM Migration Pipeline, Shareable Knowledge Packs (`v0.9.0`) & Local Web Dashboard
 mories-lite import-wiki --dir ./my-obsidian-wiki --project my-app --dry-run
 mories-lite pipeline --from-wiki ./my-rd-docs --profile rd --project my-rd --wiki-out ./clean-wiki --graph-out ./rd_graph.cypher
 mories-lite import-wiki --dir ./CLAUDE.md --profile claude-md --project my-app
 mories-lite import-graph --in ./neo4j_apoc.jsonl --project my-app
 mories-lite export-graph --project my-app --format cypher --out ./mories_graph.cypher
+mories-lite pack create --out ./dist/company-rd-pack --name company-rd --project my-rd --title "Company R&D Pack"
+mories-lite pack verify https://github.com/your-org/company-rd-pack
+mories-lite pack install https://github.com/your-org/company-rd-pack --project my-rd --dry-run
+mories-lite pack install https://github.com/your-org/company-rd-pack --project my-rd
+mories-lite pack list --project my-rd
 mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd --dry-run
-mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd
 mories-lite ui --project my-rd --port 18480 --open
 
 # 5) 0-Token Pull Hooks CLI (separate mories_event_hooks.sqlite3 bus)

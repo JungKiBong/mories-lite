@@ -1,0 +1,1752 @@
+"""Shareable Knowledge Pack Standard (`mories.knowledge_pack.v1`) for Mories Lite.
+
+Pure-stdlib implementation providing:
+  1. `create_knowledge_pack`: Exports ONLY `active` + `shared_local` memory items, edges,
+     and scrubbed working_state checkpoints into a clean, portable pack directory containing
+     `manifest.json` + either a fresh VACUUMed single-file `pack.db` (zero freelist/private
+     residue, zero WAL/SHM sidecars) or an identically scrubbed SHA-256-sealed `pack.bundle.json`,
+     plus optional `README.md` stub.
+  2. `verify_knowledge_pack`: Verifies a local pack directory, `manifest.json`, `.db`/`.json`
+     file, or remote HTTPS/GitHub URL (with pinned public-IP SSRF/DNS-rebinding protection,
+     HTTPS/TLS>=1.2 enforcement, wall-clock Slowloris deadline, bounded single-fd local copy,
+     and exact SHA-256 verification) without mutating the caller's database.
+  3. `install_knowledge_pack`: Verifies and idempotently merges/imports a local or remote
+     knowledge pack into a target `MoriesPersonalLiteEngine` with `pack:<name>` provenance
+     tagging and post-install 0-LLM conflict audit (`auto_mutated=False`).
+  4. `list_installed_packs`: O(1)-memory streaming summary of installed knowledge packs in a store.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sqlite3
+import ssl
+import stat
+import tempfile
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from .migration import (
+    BUNDLE_SCHEMA_VERSION,
+    MAX_MERGE_DB_BYTES,
+    _canonical_bundle_sha256,
+    _normalize_source_pack,
+    _sanitize_imported_metadata,
+    _sanitize_working_state_payload,
+    _strip_ctrl,
+    _validate_safe_file_path,
+    import_bundle_into_lite,
+    merge_lite_db,
+    verify_bundle_integrity,
+)
+from .store import (
+    ALLOWED_DOC_TYPES,
+    ALLOWED_MEMORY_KINDS,
+    ALLOWED_REL_TYPES,
+    MAX_CONTENT_CHARS,
+    MoriesPersonalLiteEngine,
+    _ENC_PREFIX,
+    _ID_RE,
+    _SENSITIVE_VALUE_RE,
+    _validate_namespace,
+)
+
+PACK_SCHEMA_VERSION = "mories.knowledge_pack.v1"
+MAX_MANIFEST_BYTES = 256 * 1024
+MAX_CA_BUNDLE_BYTES = 10 * 1024 * 1024
+MAX_REMOTE_PACK_BYTES = 128 * 1024 * 1024
+MAX_REMOTE_REDIRECTS = 3
+MAX_SELECTED_PACK_IDS = 5_000
+DEFAULT_REMOTE_TIMEOUT_SEC = 20.0
+DEFAULT_REMOTE_TOTAL_TIMEOUT_SEC = 60.0
+
+_ARTIFACT_FILENAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_VERSION_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+-]{0,31}\Z")
+_GITHUB_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9._-]{1,100}\Z")
+_GITHUB_REF_RE = re.compile(r"\A[A-Za-z0-9._/-]{1,128}\Z")
+
+# Explicit non-public / transition / CGNAT / NAT64 / site-local / SIIT networks (covers Python 3.10-3.13)
+_NON_PUBLIC_NETS: Tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("100.64.0.0/10"),      # CGNAT (RFC 6598)
+    ipaddress.ip_network("192.0.0.0/24"),       # IETF protocol assignments
+    ipaddress.ip_network("198.18.0.0/15"),      # Benchmarking
+    ipaddress.ip_network("64:ff9b::/96"),       # NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),     # NAT64 local-use prefix
+    ipaddress.ip_network("100::/64"),           # Discard-only
+    ipaddress.ip_network("::ffff:0:0/96"),      # IPv4-mapped IPv6
+    ipaddress.ip_network("::/96"),              # Deprecated IPv4-compatible IPv6
+    ipaddress.ip_network("fec0::/10"),          # Deprecated IPv6 site-local
+    ipaddress.ip_network("2002::/16"),          # 6to4 transition
+    ipaddress.ip_network("2001::/32"),          # Teredo transition
+)
+
+
+class PackSecurityError(ValueError):
+    """Fail-closed security or integrity rejection for a knowledge pack."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonical_manifest_sha256(manifest: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    canon = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def _validate_sha256_hex(raw: str, *, label: str = "sha256") -> str:
+    val = str(raw or "").strip().lower()
+    if not _SHA256_HEX_RE.match(val):
+        raise PackSecurityError(f"Invalid {label}: expected 64 lowercase hex characters")
+    return val
+
+
+def _validate_artifact_filename(raw: str, *, expected_format: Optional[str] = None) -> str:
+    name = str(raw or "").strip()
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or name.startswith(".")
+        or not _ARTIFACT_FILENAME_RE.match(name)
+    ):
+        raise PackSecurityError(f"Invalid pack artifact filename {raw!r}; expected safe single filename")
+    low = name.lower()
+    if expected_format == "sqlite" and not low.endswith((".db", ".sqlite", ".sqlite3")):
+        raise PackSecurityError(f"SQLite artifact filename must end with .db/.sqlite/.sqlite3: {name!r}")
+    if expected_format == "json_bundle" and not low.endswith(".json"):
+        raise PackSecurityError(f"JSON bundle artifact filename must end with .json: {name!r}")
+    if expected_format is None and not low.endswith((".db", ".sqlite", ".sqlite3", ".json")):
+        raise PackSecurityError(f"Unsupported pack artifact extension: {name!r}")
+    return name
+
+
+def _sanitize_pack_text(raw: Optional[str], *, max_len: int, field_name: str) -> str:
+    val = _strip_ctrl(str(raw or ""))[:max_len]
+    if val and _SENSITIVE_VALUE_RE.search(val):
+        raise PackSecurityError(f"Potential secret detected in pack {field_name}; refusing")
+    return val
+
+
+def _validate_optional_https_url(raw: Optional[str], *, field_name: str = "homepage") -> str:
+    val = _strip_ctrl(str(raw or ""))
+    if not val:
+        return ""
+    if len(val) > 256 or any(ch.isspace() for ch in val) or "#" in val:
+        raise PackSecurityError(f"Invalid {field_name} URL")
+    parsed = urllib.parse.urlsplit(val)
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or "@" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise PackSecurityError(f"{field_name} must be a clean https:// URL without credentials or fragments")
+    try:
+        raw_port = parsed.port
+    except ValueError:
+        raise PackSecurityError(f"Invalid port in {field_name} URL") from None
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise PackSecurityError(f"Invalid port {raw_port} in {field_name} URL")
+    return val
+
+
+def _validate_pack_tags(raw_tags: Any) -> List[str]:
+    if not isinstance(raw_tags, list):
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for t in raw_tags:
+        ts = _strip_ctrl(str(t or "")).lstrip("#")[:48]
+        if not ts or _SENSITIVE_VALUE_RE.search(ts):
+            continue
+        if ts.lower() not in seen:
+            seen.add(ts.lower())
+            out.append(ts)
+        if len(out) >= 16:
+            break
+    return out
+
+
+def _read_regular_file_bounded(path: Path, *, max_bytes: int, label: str = "file") -> bytes:
+    """Single-fd O_NOFOLLOW|O_NONBLOCK regular-file read with strict size cap (zero TOCTOU/FIFO hang)."""
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), open_flags)
+    except OSError as exc:
+        raise PackSecurityError(f"Cannot safely open {label} {path.name}: {exc.strerror or type(exc).__name__}") from None
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PackSecurityError(f"Non-regular file (FIFO/device/dir) forbidden for {label}: {path.name}")
+        if st.st_size > max_bytes:
+            raise PackSecurityError(f"{label} exceeds max size ({max_bytes} bytes): {path.name}")
+        fd_owned = False
+        chunks: List[bytes] = []
+        seen = 0
+        with os.fdopen(fd, "rb") as fh:
+            while True:
+                buf = fh.read(65536)
+                if not buf:
+                    break
+                seen += len(buf)
+                if seen > max_bytes:
+                    raise PackSecurityError(f"{label} exceeded streaming max size ({max_bytes} bytes): {path.name}")
+                chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _copy_regular_file_to_temp_with_sha256(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    max_bytes: int,
+    label: str = "artifact",
+) -> Tuple[str, int]:
+    """Stream-copy a single-fd O_NOFOLLOW regular file into isolated `dst_path` while hashing (zero TOCTOU/sidecars)."""
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(src_path), open_flags)
+    except OSError as exc:
+        raise PackSecurityError(f"Cannot safely open {label} {src_path.name}: {exc.strerror or type(exc).__name__}") from None
+    fd_owned = True
+    h = hashlib.sha256()
+    seen = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PackSecurityError(f"Non-regular file (FIFO/device/dir) forbidden for {label}: {src_path.name}")
+        if st.st_size > max_bytes:
+            raise PackSecurityError(f"{label} exceeds max size ({max_bytes} bytes): {src_path.name}")
+        dst_fd = os.open(str(dst_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd_owned = False
+        try:
+            with os.fdopen(fd, "rb") as rfh, os.fdopen(dst_fd, "wb") as wfh:
+                while True:
+                    buf = rfh.read(65536)
+                    if not buf:
+                        break
+                    seen += len(buf)
+                    if seen > max_bytes:
+                        raise PackSecurityError(f"{label} exceeded streaming max size ({max_bytes} bytes): {src_path.name}")
+                    h.update(buf)
+                    wfh.write(buf)
+                wfh.flush()
+        except Exception:
+            try:
+                os.unlink(dst_path)
+            except OSError:
+                pass
+            raise
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return h.hexdigest(), seen
+
+
+def validate_pack_manifest(manifest: Mapping[str, Any]) -> Dict[str, Any]:
+    """Fail-closed validation of a `mories.knowledge_pack.v1` manifest object."""
+    if not isinstance(manifest, Mapping):
+        raise PackSecurityError("Pack manifest must be a JSON object")
+    schema = str(manifest.get("schema_version") or "")
+    if schema != PACK_SCHEMA_VERSION:
+        raise PackSecurityError(
+            f"Unsupported pack manifest schema_version {schema!r}; expected {PACK_SCHEMA_VERSION!r}"
+        )
+    declared_hash = _validate_sha256_hex(str(manifest.get("manifest_sha256") or ""), label="manifest_sha256")
+    computed_hash = _canonical_manifest_sha256(manifest)
+    if declared_hash != computed_hash:
+        raise PackSecurityError(
+            f"Manifest integrity check failed (manifest_sha256 mismatch: expected {computed_hash[:16]}..., got {declared_hash[:16]}...)"
+        )
+
+    pack_name = _normalize_source_pack(str(manifest.get("pack_name") or ""))
+    assert pack_name is not None
+    version = str(manifest.get("version") or "1.0.0").strip()
+    if not _VERSION_RE.match(version):
+        raise PackSecurityError(f"Invalid pack version {version!r}")
+    namespace = _validate_namespace(str(manifest.get("namespace") or "default"))
+
+    art = manifest.get("artifact")
+    if not isinstance(art, Mapping):
+        raise PackSecurityError("Pack manifest missing 'artifact' object")
+    fmt = str(art.get("format") or "").strip().lower()
+    if fmt not in ("sqlite", "json_bundle"):
+        raise PackSecurityError(f"Unsupported artifact.format {fmt!r}; expected 'sqlite' or 'json_bundle'")
+    filename = _validate_artifact_filename(str(art.get("filename") or ""), expected_format=fmt)
+    art_sha = _validate_sha256_hex(str(art.get("sha256") or ""), label="artifact.sha256")
+    art_size = art.get("size_bytes")
+    if not isinstance(art_size, int) or isinstance(art_size, bool) or art_size <= 0 or art_size > MAX_MERGE_DB_BYTES:
+        raise PackSecurityError(f"Invalid artifact.size_bytes: {art_size!r}")
+
+    title = _sanitize_pack_text(str(manifest.get("title") or pack_name), max_len=120, field_name="title")
+    description = _sanitize_pack_text(str(manifest.get("description") or ""), max_len=500, field_name="description")
+    author = _sanitize_pack_text(str(manifest.get("author") or ""), max_len=100, field_name="author")
+    license_spdx = _sanitize_pack_text(str(manifest.get("license") or ""), max_len=64, field_name="license")
+    homepage = _validate_optional_https_url(str(manifest.get("homepage") or ""), field_name="homepage")
+    tags = _validate_pack_tags(manifest.get("tags"))
+    created_at = _strip_ctrl(str(manifest.get("created_at") or ""))[:40]
+
+    raw_stats = manifest.get("stats") if isinstance(manifest.get("stats"), Mapping) else {}
+    stats: Dict[str, int] = {}
+    for sk in ("items_count", "relations_count", "working_states_count"):
+        sv = raw_stats.get(sk)
+        if isinstance(sv, int) and not isinstance(sv, bool) and sv >= 0:
+            stats[sk] = sv
+
+    export_scope: Optional[Dict[str, Any]] = None
+    if "export_scope" in manifest and manifest["export_scope"] is not None:
+        raw_scope = manifest["export_scope"]
+        if not isinstance(raw_scope, Mapping):
+            raise PackSecurityError("Pack manifest 'export_scope' must be a JSON object")
+        bool_flags: Dict[str, bool] = {}
+        for bk in (
+            "include_experience",
+            "include_working_states",
+            "exclude_superseded",
+            "exclude_external_packs",
+            "selected_items_only",
+        ):
+            bv = raw_scope.get(bk, False)
+            if not isinstance(bv, bool):
+                raise PackSecurityError(f"Pack manifest export_scope.{bk} must be a boolean")
+            bool_flags[bk] = bv
+        raw_dts = raw_scope.get("doc_types", [])
+        if not isinstance(raw_dts, list):
+            raise PackSecurityError("Pack manifest export_scope.doc_types must be a list")
+        es_doc_types = sorted(
+            {
+                d
+                for d in (_strip_ctrl(str(x or "")).lower() for x in raw_dts[:16])
+                if d in ALLOWED_DOC_TYPES
+            }
+        )
+        raw_itags = raw_scope.get("include_tags", [])
+        if not isinstance(raw_itags, list):
+            raise PackSecurityError("Pack manifest export_scope.include_tags must be a list")
+        es_tags = _validate_pack_tags(raw_itags)
+        export_scope = {
+            **bool_flags,
+            "doc_types": es_doc_types,
+            "include_tags": es_tags,
+        }
+
+    out_manifest: Dict[str, Any] = {
+        "schema_version": schema,
+        "pack_name": pack_name,
+        "version": version,
+        "title": title or pack_name,
+        "description": description,
+        "author": author,
+        "license": license_spdx,
+        "homepage": homepage,
+        "tags": tags,
+        "namespace": namespace,
+        "artifact": {
+            "format": fmt,
+            "filename": filename,
+            "sha256": art_sha,
+            "size_bytes": art_size,
+        },
+        "stats": stats,
+        "created_at": created_at,
+        "manifest_sha256": computed_hash,
+    }
+    if export_scope is not None:
+        out_manifest["export_scope"] = export_scope
+    return out_manifest
+
+
+def _is_public_global_ip(raw_ip: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None or ip.sixtofour is not None or ip.teredo is not None:
+            return False
+        if getattr(ip, "is_site_local", False):
+            return False
+    for net in _NON_PUBLIC_NETS:
+        if ip.version == net.version and ip in net:
+            return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def _resolve_and_pin_public_ip(host: str, port: int) -> str:
+    clean_host = host.strip().lower().rstrip(".")
+    if not clean_host or clean_host in ("localhost", "ip6-localhost", "ip6-loopback") or clean_host.endswith(".local"):
+        raise PackSecurityError(f"Refusing non-public host {host!r}")
+    try:
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise PackSecurityError(f"DNS resolution failed for {clean_host!r}: {exc}") from None
+    if not infos:
+        raise PackSecurityError(f"No IP addresses resolved for {clean_host!r}")
+    pinned_ip: Optional[str] = None
+    for family, _socktype, _proto, _canon, sockaddr in infos:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            continue
+        addr = str(sockaddr[0])
+        if not _is_public_global_ip(addr):
+            raise PackSecurityError(
+                f"SSRF guard blocked non-public IP {addr!r} resolved for host {clean_host!r}"
+            )
+        if pinned_ip is None:
+            pinned_ip = addr
+    if pinned_ip is None:
+        raise PackSecurityError(f"No public IPv4/IPv6 address resolved for {clean_host!r}")
+    return pinned_ip
+
+
+def validate_remote_https_url(url: str) -> urllib.parse.SplitResult:
+    """Validate that a remote pack URL is strict HTTPS with no credentials, control chars, invalid ports, or fragments."""
+    raw = str(url or "").strip()
+    if not raw or len(raw) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        raise PackSecurityError("Invalid remote URL (empty, oversized, or contains control/whitespace chars)")
+    if "#" in raw:
+        raise PackSecurityError("URL fragments ('#') are forbidden in remote pack URLs")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "https":
+        raise PackSecurityError(f"Refusing non-HTTPS remote URL scheme {parsed.scheme!r}; only https:// is permitted")
+    if not parsed.hostname:
+        raise PackSecurityError("Remote URL missing hostname")
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise PackSecurityError("Credentials or '@' userinfo in remote URL are forbidden")
+    if parsed.fragment:
+        raise PackSecurityError("URL fragments ('#') are forbidden in remote pack URLs")
+    try:
+        raw_port = parsed.port
+    except ValueError:
+        raise PackSecurityError("Invalid port in remote URL") from None
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise PackSecurityError(f"Invalid port {raw_port} in remote URL")
+    return parsed
+
+
+def _deep_unquote(path: str, *, max_passes: int = 3) -> str:
+    cur = path
+    for _ in range(max_passes):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def normalize_pack_url(raw_url: str) -> Tuple[str, str]:
+    """Normalize a GitHub or HTTPS URL into `(target_url, target_kind)` where kind is `manifest | db | json_bundle`.
+
+    Supported GitHub shortcuts (standard port 443 only):
+      - `https://github.com/<owner>/<repo>` -> `https://raw.githubusercontent.com/<owner>/<repo>/HEAD/manifest.json`
+      - `https://github.com/<owner>/<repo>/tree/<ref>[/<subpath>]` -> `.../raw.../<ref>[/<subpath>]/manifest.json`
+      - `https://github.com/<owner>/<repo>/blob/<ref>/<path>` -> `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>`
+    """
+    parsed = validate_remote_https_url(raw_url)
+    host = (parsed.hostname or "").lower()
+    netloc = parsed.netloc
+    path = parsed.path or "/"
+    query = parsed.query
+    unquoted_path = _deep_unquote(path)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in unquoted_path) or "\\" in unquoted_path:
+        raise PackSecurityError("Invalid path characters in remote pack URL")
+    if any(seg == ".." for seg in unquoted_path.split("/")):
+        raise PackSecurityError("Path traversal '..' is forbidden in remote pack URL")
+
+    if host in ("github.com", "www.github.com") and parsed.port in (None, 443):
+        parts = [p for p in path.split("/") if p]
+        unq_parts = [_deep_unquote(p) for p in parts]
+        if len(parts) >= 2 and _GITHUB_SEGMENT_RE.match(unq_parts[0]) and _GITHUB_SEGMENT_RE.match(unq_parts[1]):
+            owner, repo = unq_parts[0], unq_parts[1]
+            if repo.endswith(".git") and len(repo) > 4:
+                repo = repo[:-4]
+            if len(parts) == 2:
+                return f"https://raw.githubusercontent.com/{owner}/{repo}/HEAD/manifest.json", "manifest"
+            if len(parts) >= 4 and unq_parts[2] == "tree":
+                ref = unq_parts[3]
+                tail = unq_parts[4:]
+                if (
+                    _GITHUB_REF_RE.match(ref)
+                    and ".." not in unq_parts[3:]
+                    and all(_GITHUB_SEGMENT_RE.match(seg) for seg in tail)
+                ):
+                    sub = "/".join(tail)
+                    base = f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}"
+                    target = f"{base}/{sub}/manifest.json" if sub else f"{base}/manifest.json"
+                    return target, "manifest"
+            if len(parts) >= 5 and unq_parts[2] == "blob":
+                ref = unq_parts[3]
+                tail = unq_parts[4:]
+                if (
+                    _GITHUB_REF_RE.match(ref)
+                    and ".." not in unq_parts[3:]
+                    and all(_GITHUB_SEGMENT_RE.match(seg) for seg in tail)
+                ):
+                    rel = "/".join(tail)
+                    netloc = "raw.githubusercontent.com"
+                    path = f"/{owner}/{repo}/{ref}/{rel}"
+                    unquoted_path = path
+
+    clean_url = urllib.parse.urlunsplit(("https", netloc, path, query, ""))
+    low_path = unquoted_path.lower().rstrip("/")
+    if low_path.endswith("/manifest.json") or low_path == "manifest.json":
+        return clean_url, "manifest"
+    if low_path.endswith((".db", ".sqlite", ".sqlite3")):
+        return clean_url, "db"
+    if low_path.endswith(".json"):
+        return clean_url, "json_bundle"
+    # Directory-style HTTPS URL -> append /manifest.json onto path (preserving query separately)
+    dir_path = path.rstrip("/")
+    manifest_path = f"{dir_path}/manifest.json" if dir_path else "/manifest.json"
+    return urllib.parse.urlunsplit(("https", netloc, manifest_path, query, "")), "manifest"
+
+
+def _derive_artifact_url_from_manifest(manifest_url: str, filename: str) -> str:
+    """Resolve `artifact.filename` strictly inside the same directory as `manifest_url` (no cross-origin SSRF)."""
+    safe_name = _validate_artifact_filename(filename)
+    parsed = validate_remote_https_url(manifest_url)
+    base_dir = parsed.path.rsplit("/", 1)[0] if "/" in parsed.path else ""
+    art_path = f"{base_dir}/{safe_name}"
+    return urllib.parse.urlunsplit(("https", parsed.netloc, art_path, "", ""))
+
+
+def _make_ssl_context(ca_bundle: str = "") -> ssl.SSLContext:
+    clean_ca = str(ca_bundle or "").strip()
+    if clean_ca:
+        if any(ord(c) < 32 or ord(c) == 127 for c in clean_ca):
+            raise PackSecurityError("Invalid --ca-bundle path")
+        ca_path = _validate_safe_file_path(clean_ca, label="ca_bundle")
+        if not ca_path.is_file():
+            raise PackSecurityError(f"CA bundle file not found: {ca_path.name}")
+        pem_bytes = _read_regular_file_bounded(ca_path, max_bytes=MAX_CA_BUNDLE_BYTES, label="ca_bundle")
+        try:
+            ctx = ssl.create_default_context(cadata=pem_bytes.decode("ascii"))
+        except (UnicodeDecodeError, ssl.SSLError, ValueError) as exc:
+            raise PackSecurityError(f"Invalid --ca-bundle PEM file: {type(exc).__name__}") from None
+    else:
+        ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects directly to a pre-validated public IP while preserving TLS SNI & hostname check."""
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        pinned_ip: str,
+        port: int = 443,
+        timeout: float = DEFAULT_REMOTE_TIMEOUT_SEC,
+        context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._sni_host = host
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def _fetch_https_bytes_pinned(
+    url: str,
+    *,
+    max_bytes: int,
+    timeout_sec: float = DEFAULT_REMOTE_TIMEOUT_SEC,
+    total_timeout_sec: float = DEFAULT_REMOTE_TOTAL_TIMEOUT_SEC,
+    ca_bundle: str = "",
+) -> Tuple[bytes, str]:
+    """Download bytes over strict HTTPS/TLS>=1.2 with pinned public-IP SSRF defense, redirect cap, byte cap, and Slowloris deadline."""
+    ctx = _make_ssl_context(ca_bundle)
+    deadline = time.monotonic() + max(0.05, float(total_timeout_sec))
+    current_url = url
+    for hop in range(MAX_REMOTE_REDIRECTS + 1):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise PackSecurityError("Remote fetch exceeded total wall-clock timeout")
+        parsed = validate_remote_https_url(current_url)
+        host = parsed.hostname or ""
+        port = parsed.port or 443
+        pinned_ip = _resolve_and_pin_public_ip(host, port)
+        req_path = parsed.path or "/"
+        if parsed.query:
+            req_path = f"{req_path}?{parsed.query}"
+
+        conn = _PinnedHTTPSConnection(
+            host,
+            pinned_ip=pinned_ip,
+            port=port,
+            timeout=min(float(timeout_sec), rem),
+            context=ctx,
+        )
+        try:
+            conn.request(
+                "GET",
+                req_path,
+                headers={
+                    "Host": parsed.netloc,
+                    "User-Agent": "mories-lite-pack/0.9.0",
+                    "Accept": "application/octet-stream, application/json;q=0.9",
+                    "Accept-Encoding": "identity",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            status = int(resp.status)
+            if status in (301, 302, 303, 307, 308):
+                if hop >= MAX_REMOTE_REDIRECTS:
+                    raise PackSecurityError(f"Too many HTTPS redirects (>{MAX_REMOTE_REDIRECTS}) fetching pack")
+                loc = (resp.getheader("Location") or "").strip()
+                if not loc:
+                    raise PackSecurityError(f"HTTP {status} redirect missing Location header")
+                next_url = urllib.parse.urljoin(current_url, loc)
+                validate_remote_https_url(next_url)
+                current_url = next_url
+                continue
+            if status != 200:
+                raise PackSecurityError(f"Remote fetch failed with HTTP {status} for {parsed.netloc}{parsed.path}")
+            cl_hdr = resp.getheader("Content-Length")
+            if cl_hdr is not None:
+                try:
+                    cl_val = int(cl_hdr.strip())
+                except ValueError:
+                    cl_val = -1
+                if cl_val > max_bytes:
+                    raise PackSecurityError(f"Remote payload Content-Length ({cl_val} B) exceeds limit ({max_bytes} B)")
+            chunks: List[bytes] = []
+            seen = 0
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise PackSecurityError("Remote fetch exceeded total wall-clock timeout")
+                if getattr(conn, "sock", None) is not None:
+                    try:
+                        conn.sock.settimeout(min(float(timeout_sec), rem))
+                    except OSError:
+                        pass
+                buf = resp.read(65536)
+                if not buf:
+                    break
+                seen += len(buf)
+                if seen > max_bytes:
+                    raise PackSecurityError(f"Remote payload exceeded streaming size limit ({max_bytes} B)")
+                chunks.append(buf)
+            return b"".join(chunks), current_url
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    raise PackSecurityError("Remote fetch exhausted redirects")
+
+
+def _normalize_doc_types_filter(doc_types: Optional[Sequence[str]]) -> List[str]:
+    if doc_types is None:
+        return []
+    if isinstance(doc_types, (str, bytes)):
+        raise PackSecurityError("doc_types must be a sequence of strings, not a bare string")
+    raw_list = list(doc_types)
+    if not raw_list:
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in raw_list:
+        dt = _strip_ctrl(str(raw or "")).lower()
+        if not dt or dt not in ALLOWED_DOC_TYPES:
+            raise PackSecurityError(
+                f"Invalid doc_type filter {raw!r}; allowed: {sorted(ALLOWED_DOC_TYPES)}"
+            )
+        if dt not in seen:
+            seen.add(dt)
+            out.append(dt)
+    if not out:
+        raise PackSecurityError("doc_types filter resolved to empty set")
+    return sorted(out)
+
+
+def _normalize_include_tags_filter(include_tags: Optional[Sequence[str]]) -> List[str]:
+    if include_tags is None:
+        return []
+    if isinstance(include_tags, (str, bytes)):
+        raise PackSecurityError("include_tags must be a sequence of strings, not a bare string")
+    raw_list = list(include_tags)
+    if not raw_list:
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in raw_list:
+        ts = _strip_ctrl(str(raw or "")).lstrip("#")[:48]
+        if not ts:
+            raise PackSecurityError(f"Invalid empty tag in include_tags filter: {raw!r}")
+        if _SENSITIVE_VALUE_RE.search(ts):
+            raise PackSecurityError("Potential secret detected in include_tags filter; refusing")
+        if ts.lower() not in seen:
+            seen.add(ts.lower())
+            out.append(ts)
+            if len(out) > 16:
+                raise PackSecurityError("Too many include_tags entries (max 16)")
+    if not out:
+        raise PackSecurityError("include_tags filter resolved to empty set")
+    return out
+
+
+def _normalize_include_item_ids(include_item_ids: Optional[Sequence[str]]) -> List[str]:
+    if include_item_ids is None:
+        return []
+    if isinstance(include_item_ids, (str, bytes)):
+        raise PackSecurityError("include_item_ids must be a sequence of item IDs, not a bare string")
+    raw_list = list(include_item_ids)
+    if not raw_list:
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in raw_list:
+        iid = str(raw or "").strip()
+        if not iid or not _ID_RE.match(iid):
+            raise PackSecurityError(f"Invalid item_id in include_item_ids: {raw!r}")
+        if iid not in seen:
+            seen.add(iid)
+            out.append(iid)
+            if len(out) > MAX_SELECTED_PACK_IDS:
+                raise PackSecurityError(f"Too many selected item IDs (max {MAX_SELECTED_PACK_IDS})")
+    if not out:
+        raise PackSecurityError("include_item_ids filter resolved to empty set")
+    return out
+
+
+def _extract_sanitized_pack_snapshot(
+    store: Any,
+    *,
+    namespace: str,
+    pack_name: str,
+    allow_plaintext_export: bool = False,
+    include_experience: bool = False,
+    include_working_states: bool = False,
+    exclude_superseded: bool = False,
+    exclude_external_packs: bool = False,
+    doc_types: Optional[Sequence[str]] = None,
+    include_tags: Optional[Sequence[str]] = None,
+    include_item_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Extract & uniformly scrub active shared_local records for BOTH sqlite and json_bundle pack formats.
+
+    Safe-by-default sharing hygiene:
+      - ALWAYS excludes personal DBs (when creating from a project DB), `agent_private` / `conversation_private`,
+        revoked/purged items, sessions/inbox, and secrets.
+      - Excludes episodic `experience` logs and mutable `working_state` checkpoints by default unless opted in.
+      - Supports explicit cherry-picking via `include_item_ids`, `doc_types`, `include_tags`, `exclude_superseded`,
+        and `exclude_external_packs`.
+    """
+    if getattr(store, "crypto_enabled", False) and not allow_plaintext_export:
+        raise PackSecurityError(
+            "Refusing to create plaintext knowledge pack from crypto_enabled=True store "
+            "without explicit allow_plaintext_export=True"
+        )
+    norm_doc_types = _normalize_doc_types_filter(doc_types)
+    norm_doc_types_set = set(norm_doc_types)
+    norm_tags = _normalize_include_tags_filter(include_tags)
+    norm_tags_lower = {t.lower() for t in norm_tags}
+    norm_ids = _normalize_include_item_ids(include_item_ids)
+    norm_ids_set = set(norm_ids)
+
+    bundle = store.export_bundle(namespace=namespace, include_revoked=False, viewer_agent_id=None)
+    all_relations = list(bundle.get("relations") or [])
+    superseded_targets: set[str] = set()
+    if exclude_superseded:
+        for rel in all_relations:
+            if str(rel.get("rel_type") or "") == "SUPERSEDES":
+                tgt = str(rel.get("target_id") or "").strip()
+                if tgt:
+                    superseded_targets.add(tgt)
+
+    raw_items = [
+        it
+        for it in (bundle.get("items") or [])
+        if str(it.get("state") or "active") == "active"
+        and str(it.get("visibility") or "shared_local") == "shared_local"
+    ]
+    raw_items.sort(key=lambda x: (str(x.get("created_at") or ""), str(x.get("item_id") or "")))
+
+    clean_items: List[Dict[str, Any]] = []
+    valid_ids: set[str] = set()
+    for it in raw_items:
+        orig_id = str(it.get("item_id") or "").strip()
+        content = str(it.get("content") or "").strip()
+        if not orig_id or not content:
+            continue
+        if content.startswith(_ENC_PREFIX):
+            raise PackSecurityError("Refusing to pack encrypted ciphertext (ENC_V1:)")
+        if norm_ids_set and orig_id not in norm_ids_set:
+            continue
+        kind = str(it.get("memory_kind") or "fact").strip().lower()
+        if kind not in ALLOWED_MEMORY_KINDS:
+            kind = "fact"
+        if kind == "experience" and not include_experience:
+            continue
+        if exclude_superseded and orig_id in superseded_targets:
+            continue
+        raw_meta = it.get("metadata") if isinstance(it.get("metadata"), Mapping) else {}
+        if exclude_external_packs and str(raw_meta.get("source_pack") or "").strip():
+            continue
+        if norm_doc_types_set:
+            item_dt = _strip_ctrl(str(raw_meta.get("doc_type") or "")).lower()
+            if item_dt not in norm_doc_types_set:
+                continue
+        if norm_tags_lower:
+            raw_t = raw_meta.get("tags") if isinstance(raw_meta.get("tags"), list) else []
+            item_tags_lower = {_strip_ctrl(str(t or "")).lstrip("#").lower() for t in raw_t}
+            if not (item_tags_lower & norm_tags_lower):
+                continue
+
+        meta = _sanitize_imported_metadata(
+            raw_meta,
+            orig_id=orig_id,
+            source_pack=None,
+            strict_untrusted=True,
+        )
+        meta.pop("imported_from_lite_item_id", None)
+        valid_ids.add(orig_id)
+        clean_items.append(
+            {
+                "item_id": orig_id,
+                "namespace": namespace,
+                "memory_kind": kind,
+                "content": content[:MAX_CONTENT_CHARS],
+                "valid_time": it.get("valid_time"),
+                "created_at": it.get("created_at"),
+                "subject_id": it.get("subject_id"),
+                "agent_id": f"pack:{pack_name}",
+                "visibility": "shared_local",
+                "state": "active",
+                "metadata": meta,
+            }
+        )
+
+    clean_relations: List[Dict[str, Any]] = []
+    for rel in all_relations:
+        src = str(rel.get("source_id") or "")
+        tgt = str(rel.get("target_id") or "")
+        rtype = str(rel.get("rel_type") or "")
+        if src in valid_ids and tgt in valid_ids and rtype in ALLOWED_REL_TYPES:
+            reason_s = _strip_ctrl(str(rel.get("reason") or ""))[:200]
+            if reason_s and _SENSITIVE_VALUE_RE.search(reason_s):
+                reason_s = ""
+            clean_relations.append(
+                {
+                    "rel_type": rtype,
+                    "source_id": src,
+                    "target_id": tgt,
+                    "reason": reason_s or None,
+                }
+            )
+
+    clean_working_states: List[Dict[str, Any]] = []
+    if include_working_states:
+        for ws in (bundle.get("working_states") or [])[:200]:
+            topic = _strip_ctrl(str(ws.get("topic") or ""))[:128]
+            if not topic or _SENSITIVE_VALUE_RE.search(topic):
+                continue
+            raw_sum = str(ws.get("summary_markdown") or "")
+            if raw_sum.startswith(_ENC_PREFIX):
+                raise PackSecurityError("Refusing to pack encrypted working_state ciphertext (ENC_V1:)")
+            summary = _strip_ctrl(raw_sum)[:4000]
+            if summary and _SENSITIVE_VALUE_RE.search(summary):
+                summary = f"Topic checkpoint ({topic[:64]})"
+            summary = summary or f"Topic checkpoint ({topic[:64]})"
+            clean_ws = _sanitize_working_state_payload(ws.get("working_state"))
+            raw_eids = ws.get("evidence_ids") if isinstance(ws.get("evidence_ids"), list) else []
+            mapped_eids = [str(e) for e in raw_eids if isinstance(e, str) and e in valid_ids]
+            clean_working_states.append(
+                {
+                    "topic": topic,
+                    "summary_markdown": summary,
+                    "working_state": clean_ws,
+                    "evidence_ids": mapped_eids,
+                }
+            )
+
+    return {
+        "namespace": namespace,
+        "items": clean_items,
+        "relations": clean_relations,
+        "working_states": clean_working_states,
+        "export_scope": {
+            "include_experience": bool(include_experience),
+            "include_working_states": bool(include_working_states),
+            "exclude_superseded": bool(exclude_superseded),
+            "exclude_external_packs": bool(exclude_external_packs),
+            "selected_items_only": bool(norm_ids_set),
+            "doc_types": norm_doc_types,
+            "include_tags": norm_tags,
+        },
+    }
+
+
+def _write_clean_sqlite_pack(
+    store: Any,
+    out_db: Path,
+    *,
+    namespace: str,
+    pack_name: str,
+    allow_plaintext_export: bool = False,
+    include_experience: bool = False,
+    include_working_states: bool = False,
+    exclude_superseded: bool = False,
+    exclude_external_packs: bool = False,
+    doc_types: Optional[Sequence[str]] = None,
+    include_tags: Optional[Sequence[str]] = None,
+    include_item_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Create a fresh, single-file VACUUMed SQLite DB containing ONLY active shared_local records (zero freelist residue)."""
+    snap = _extract_sanitized_pack_snapshot(
+        store,
+        namespace=namespace,
+        pack_name=pack_name,
+        allow_plaintext_export=allow_plaintext_export,
+        include_experience=include_experience,
+        include_working_states=include_working_states,
+        exclude_superseded=exclude_superseded,
+        exclude_external_packs=exclude_external_packs,
+        doc_types=doc_types,
+        include_tags=include_tags,
+        include_item_ids=include_item_ids,
+    )
+    with tempfile.TemporaryDirectory(prefix="mories_pack_build_") as td:
+        tmp_db = Path(td) / "pack.db"
+        eng = MoriesPersonalLiteEngine(db_path=tmp_db, crypto_enabled=False, local_ml_mode="off")
+        id_map: Dict[str, str] = {}
+        rels_written = 0
+        ws_written = 0
+        try:
+            for it in snap["items"]:
+                orig_id = it["item_id"]
+                res = eng.remember(
+                    it["content"],
+                    namespace=namespace,
+                    memory_kind=it["memory_kind"],
+                    valid_time=it["valid_time"],
+                    subject_id=it["subject_id"],
+                    agent_id=it["agent_id"],
+                    visibility="shared_local",
+                    metadata=it["metadata"],
+                    request_id=f"pack_build:{hashlib.sha256(orig_id.encode('utf-8')).hexdigest()[:24]}",
+                    detect_lineage_hints=False,
+                )
+                id_map[orig_id] = str(res["item_id"])
+
+            for rel in snap["relations"]:
+                src = id_map.get(rel["source_id"])
+                tgt = id_map.get(rel["target_id"])
+                if not src or not tgt:
+                    continue
+                try:
+                    rres = eng.link_relation(
+                        source_id=src,
+                        target_id=tgt,
+                        rel_type=rel["rel_type"],
+                        namespace=namespace,
+                        reason=rel["reason"],
+                    )
+                    if not rres.get("already_active"):
+                        rels_written += 1
+                except Exception:
+                    continue
+
+            for ws in snap["working_states"]:
+                mapped_eids = [id_map[e] for e in ws["evidence_ids"] if e in id_map]
+                eng.memory_index(
+                    action="upsert_synthesis",
+                    namespace=namespace,
+                    topic=ws["topic"],
+                    summary_markdown=ws["summary_markdown"],
+                    working_state=ws["working_state"],
+                    evidence_ids=mapped_eids,
+                )
+                ws_written += 1
+        finally:
+            eng.close()
+
+        conn = sqlite3.connect(str(tmp_db))
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.execute("VACUUM")
+            conn.commit()
+        finally:
+            conn.close()
+
+        data = tmp_db.read_bytes()
+
+    if len(data) > MAX_MERGE_DB_BYTES:
+        raise PackSecurityError(f"Generated pack.db ({len(data)} B) exceeds MAX_MERGE_DB_BYTES ({MAX_MERGE_DB_BYTES} B)")
+
+    out_db.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_out = tempfile.mkstemp(prefix=".mories_pack_db_", suffix=".tmp", dir=str(out_db.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_out, out_db)
+    except Exception:
+        try:
+            os.unlink(tmp_out)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "items_count": len(id_map),
+        "relations_count": rels_written,
+        "working_states_count": ws_written,
+        "size_bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "export_scope": snap["export_scope"],
+    }
+
+
+def _write_clean_json_bundle_pack(
+    store: Any,
+    out_json: Path,
+    *,
+    namespace: str,
+    pack_name: str,
+    allow_plaintext_export: bool = False,
+    include_experience: bool = False,
+    include_working_states: bool = False,
+    exclude_superseded: bool = False,
+    exclude_external_packs: bool = False,
+    doc_types: Optional[Sequence[str]] = None,
+    include_tags: Optional[Sequence[str]] = None,
+    include_item_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Create a scrubbed, SHA-256-sealed `pack.bundle.json` with exact privacy/secret-scrubbing parity to `pack.db`."""
+    snap = _extract_sanitized_pack_snapshot(
+        store,
+        namespace=namespace,
+        pack_name=pack_name,
+        allow_plaintext_export=allow_plaintext_export,
+        include_experience=include_experience,
+        include_working_states=include_working_states,
+        exclude_superseded=exclude_superseded,
+        exclude_external_packs=exclude_external_packs,
+        doc_types=doc_types,
+        include_tags=include_tags,
+        include_item_ids=include_item_ids,
+    )
+    bundle: Dict[str, Any] = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "namespace": namespace,
+        "exported_at": _utc_now_iso(),
+        "items": snap["items"],
+        "relations": snap["relations"],
+        "working_states": snap["working_states"],
+    }
+    bundle["bundle_sha256"] = _canonical_bundle_sha256(bundle)
+    raw_bytes = (json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(raw_bytes) > MAX_MERGE_DB_BYTES:
+        raise PackSecurityError(
+            f"Generated pack.bundle.json ({len(raw_bytes)} B) exceeds MAX_MERGE_DB_BYTES ({MAX_MERGE_DB_BYTES} B)"
+        )
+
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_out = tempfile.mkstemp(prefix=".mories_pack_json_", suffix=".tmp", dir=str(out_json.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_out, out_json)
+    except Exception:
+        try:
+            os.unlink(tmp_out)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "items_count": len(snap["items"]),
+        "relations_count": len(snap["relations"]),
+        "working_states_count": len(snap["working_states"]),
+        "size_bytes": len(raw_bytes),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "export_scope": snap["export_scope"],
+    }
+
+
+def _render_pack_readme(manifest: Mapping[str, Any]) -> str:
+    art = manifest["artifact"]
+    stats = manifest.get("stats") or {}
+    tags_s = ", ".join(f"`{t}`" for t in (manifest.get("tags") or [])) or "_none_"
+    return (
+        f"# {manifest['title']}\n\n"
+        f"{manifest.get('description') or 'Mories Lite portable knowledge pack.'}\n\n"
+        f"- **Pack Name**: `{manifest['pack_name']}`\n"
+        f"- **Version**: `{manifest['version']}`\n"
+        f"- **Author**: {manifest.get('author') or '_unspecified_'}\n"
+        f"- **License**: `{manifest.get('license') or 'Apache-2.0'}`\n"
+        f"- **Artifact**: `{art['filename']}` (`{art['format']}`, `{art['size_bytes']}` bytes)\n"
+        f"- **SHA-256**: `{art['sha256']}`\n"
+        f"- **Contents**: `{stats.get('items_count', 0)}` active shared items, "
+        f"`{stats.get('relations_count', 0)}` graph edges, "
+        f"`{stats.get('working_states_count', 0)}` working_state checkpoints\n"
+        f"- **Tags**: {tags_s}\n\n"
+        f"## Install into Mories Lite\n\n"
+        f"```bash\n"
+        f"# 1. Preview & verify SHA-256 without modifying your local memory\n"
+        f"mories-lite pack verify '<this-repo-url-or-folder>'\n"
+        f"mories-lite pack install '<this-repo-url-or-folder>' --dry-run\n\n"
+        f"# 2. Merge as tagged reference knowledge (pack:{manifest['pack_name']})\n"
+        f"mories-lite pack install '<this-repo-url-or-folder>'\n"
+        f"```\n"
+    )
+
+
+def create_knowledge_pack(
+    store: Any,
+    out_dir: str | os.PathLike[str],
+    *,
+    pack_name: str,
+    version: str = "1.0.0",
+    title: str = "",
+    description: str = "",
+    author: str = "",
+    license_spdx: str = "Apache-2.0",
+    homepage: str = "",
+    tags: Optional[List[str]] = None,
+    namespace: str = "default",
+    artifact_format: str = "sqlite",
+    allow_plaintext_export: bool = False,
+    with_readme: bool = True,
+    include_experience: bool = False,
+    include_working_states: bool = False,
+    exclude_superseded: bool = False,
+    exclude_external_packs: bool = False,
+    doc_types: Optional[Sequence[str]] = None,
+    include_tags: Optional[Sequence[str]] = None,
+    include_item_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Create a verifiable, shareable Mories Lite Knowledge Pack directory (`manifest.json` + artifact).
+
+    Safe-by-default: excludes private items, revoked/purged records, `experience` logs, and `working_state`
+    checkpoints unless explicitly opted in via `include_experience=True` / `include_working_states=True`.
+    """
+    pack_norm = _normalize_source_pack(pack_name)
+    assert pack_norm is not None
+    ver = str(version or "1.0.0").strip()
+    if not _VERSION_RE.match(ver):
+        raise PackSecurityError(f"Invalid pack version {version!r}")
+    ns = _validate_namespace(namespace)
+    fmt = str(artifact_format or "sqlite").strip().lower()
+    if fmt not in ("sqlite", "json_bundle"):
+        raise PackSecurityError(f"Unsupported artifact format {artifact_format!r}; expected 'sqlite' or 'json_bundle'")
+
+    clean_title = _sanitize_pack_text(title or pack_norm, max_len=120, field_name="title")
+    clean_desc = _sanitize_pack_text(description, max_len=500, field_name="description")
+    clean_author = _sanitize_pack_text(author, max_len=100, field_name="author")
+    clean_lic = _sanitize_pack_text(license_spdx or "Apache-2.0", max_len=64, field_name="license")
+    clean_home = _validate_optional_https_url(homepage, field_name="homepage")
+    clean_tags = _validate_pack_tags(tags or [])
+
+    target_dir = _validate_safe_file_path(out_dir, label="out_dir")
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if fmt == "sqlite":
+        filename = "pack.db"
+        art_path = _validate_safe_file_path(target_dir / filename, label="pack_artifact")
+        art_stats = _write_clean_sqlite_pack(
+            store,
+            art_path,
+            namespace=ns,
+            pack_name=pack_norm,
+            allow_plaintext_export=allow_plaintext_export,
+            include_experience=include_experience,
+            include_working_states=include_working_states,
+            exclude_superseded=exclude_superseded,
+            exclude_external_packs=exclude_external_packs,
+            doc_types=doc_types,
+            include_tags=include_tags,
+            include_item_ids=include_item_ids,
+        )
+    else:
+        filename = "pack.bundle.json"
+        art_path = _validate_safe_file_path(target_dir / filename, label="pack_artifact")
+        art_stats = _write_clean_json_bundle_pack(
+            store,
+            art_path,
+            namespace=ns,
+            pack_name=pack_norm,
+            allow_plaintext_export=allow_plaintext_export,
+            include_experience=include_experience,
+            include_working_states=include_working_states,
+            exclude_superseded=exclude_superseded,
+            exclude_external_packs=exclude_external_packs,
+            doc_types=doc_types,
+            include_tags=include_tags,
+            include_item_ids=include_item_ids,
+        )
+
+    manifest: Dict[str, Any] = {
+        "schema_version": PACK_SCHEMA_VERSION,
+        "pack_name": pack_norm,
+        "version": ver,
+        "title": clean_title or pack_norm,
+        "description": clean_desc,
+        "author": clean_author,
+        "license": clean_lic,
+        "homepage": clean_home,
+        "tags": clean_tags,
+        "namespace": ns,
+        "artifact": {
+            "format": fmt,
+            "filename": filename,
+            "sha256": art_stats["sha256"],
+            "size_bytes": art_stats["size_bytes"],
+        },
+        "stats": {
+            "items_count": art_stats["items_count"],
+            "relations_count": art_stats["relations_count"],
+            "working_states_count": art_stats["working_states_count"],
+        },
+        "export_scope": art_stats["export_scope"],
+        "created_at": _utc_now_iso(),
+    }
+    manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
+
+    manifest_path = _validate_safe_file_path(target_dir / "manifest.json", label="manifest_path")
+    fd, tmp_m = tempfile.mkstemp(prefix=".mories_manifest_", suffix=".tmp", dir=str(target_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_m, manifest_path)
+    except Exception:
+        try:
+            os.unlink(tmp_m)
+        except OSError:
+            pass
+        raise
+
+    readme_path: Optional[Path] = None
+    if with_readme:
+        readme_path = _validate_safe_file_path(target_dir / "README.md", label="readme_path")
+        if not readme_path.exists():
+            fd_r, tmp_r = tempfile.mkstemp(prefix=".mories_readme_", suffix=".tmp", dir=str(target_dir))
+            try:
+                with os.fdopen(fd_r, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(_render_pack_readme(manifest))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_r, readme_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_r)
+                except OSError:
+                    pass
+                raise
+
+    return {
+        "ok": True,
+        "out_dir": str(target_dir),
+        "manifest_path": str(manifest_path),
+        "artifact_path": str(art_path),
+        "readme_path": str(readme_path) if readme_path is not None else None,
+        "manifest": manifest,
+    }
+
+
+def _is_remote_source(source: str) -> bool:
+    s = str(source or "").strip()
+    return "://" in s
+
+
+def _write_isolated_temp_bytes(temp_dir: Path, filename: str, data: bytes) -> Path:
+    dst = temp_dir / filename
+    fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+    return dst
+
+
+def _resolve_pack_artifact_to_temp(
+    source: str,
+    temp_dir: Path,
+    *,
+    expected_sha256: str = "",
+    ca_bundle: str = "",
+    fetch_bytes_fn: Optional[Callable[[str, int], Tuple[bytes, str]]] = None,
+) -> Dict[str, Any]:
+    """Resolve and cryptographically verify a local or remote pack into an isolated temp artifact file (zero TOCTOU/sidecars)."""
+    pinned_sha = _validate_sha256_hex(expected_sha256, label="expected_sha256") if str(expected_sha256 or "").strip() else ""
+
+    def _fetch(url: str, max_bytes: int) -> Tuple[bytes, str]:
+        if fetch_bytes_fn is not None:
+            validate_remote_https_url(url)
+            data, final_url = fetch_bytes_fn(url, max_bytes)
+            if len(data) > max_bytes:
+                raise PackSecurityError(f"Fetched payload exceeds limit ({max_bytes} B)")
+            return data, final_url
+        return _fetch_https_bytes_pinned(url, max_bytes=max_bytes, ca_bundle=ca_bundle)
+
+    if _is_remote_source(source):
+        target_url, target_kind = normalize_pack_url(source)
+        if target_kind == "manifest":
+            raw_m, final_m_url = _fetch(target_url, MAX_MANIFEST_BYTES)
+            try:
+                manifest_obj = json.loads(raw_m.decode("utf-8"))
+            except Exception as exc:
+                raise PackSecurityError(f"Invalid JSON in remote manifest.json: {type(exc).__name__}") from None
+            manifest = validate_pack_manifest(manifest_obj)
+            art = manifest["artifact"]
+            if pinned_sha and art["sha256"] != pinned_sha:
+                raise PackSecurityError(
+                    f"Manifest artifact.sha256 ({art['sha256'][:16]}...) does not match pinned --sha256 ({pinned_sha[:16]}...)"
+                )
+            art_url = _derive_artifact_url_from_manifest(final_m_url, art["filename"])
+            art_bytes, _final_art_url = _fetch(art_url, min(MAX_REMOTE_PACK_BYTES, MAX_MERGE_DB_BYTES))
+            actual_sha = hashlib.sha256(art_bytes).hexdigest()
+            if actual_sha != art["sha256"]:
+                raise PackSecurityError(
+                    f"Downloaded artifact SHA-256 mismatch (expected {art['sha256'][:16]}..., got {actual_sha[:16]}...)"
+                )
+            if len(art_bytes) != art["size_bytes"]:
+                raise PackSecurityError(
+                    f"Downloaded artifact size mismatch (expected {art['size_bytes']} B, got {len(art_bytes)} B)"
+                )
+            local_art = _write_isolated_temp_bytes(temp_dir, art["filename"], art_bytes)
+            if art["format"] == "json_bundle":
+                verify_bundle_integrity(json.loads(art_bytes.decode("utf-8")))
+            return {
+                "source_mode": "remote_manifest",
+                "source_url": final_m_url,
+                "artifact_url": art_url,
+                "manifest": manifest,
+                "artifact_format": art["format"],
+                "artifact_path": local_art,
+                "artifact_sha256": actual_sha,
+                "artifact_size_bytes": len(art_bytes),
+                "default_pack_name": manifest["pack_name"],
+                "source_namespace": manifest["namespace"],
+            }
+
+        if target_kind == "db":
+            if not pinned_sha:
+                raise PackSecurityError(
+                    "Refusing unverified direct remote SQLite .db URL without --sha256 pin "
+                    "(provide a repo/manifest.json URL or explicit --sha256 <64-hex>)"
+                )
+            art_bytes, final_url = _fetch(target_url, min(MAX_REMOTE_PACK_BYTES, MAX_MERGE_DB_BYTES))
+            actual_sha = hashlib.sha256(art_bytes).hexdigest()
+            if actual_sha != pinned_sha:
+                raise PackSecurityError(
+                    f"Downloaded .db SHA-256 mismatch (expected {pinned_sha[:16]}..., got {actual_sha[:16]}...)"
+                )
+            stem = Path(urllib.parse.urlsplit(final_url).path).stem or "remote-pack"
+            local_art = _write_isolated_temp_bytes(temp_dir, "pack.db", art_bytes)
+            return {
+                "source_mode": "remote_db_pinned",
+                "source_url": final_url,
+                "artifact_url": final_url,
+                "manifest": None,
+                "artifact_format": "sqlite",
+                "artifact_path": local_art,
+                "artifact_sha256": actual_sha,
+                "artifact_size_bytes": len(art_bytes),
+                "default_pack_name": _normalize_source_pack(stem, fallback="remote-pack"),
+                "source_namespace": "default",
+            }
+
+        art_bytes, final_url = _fetch(target_url, min(MAX_REMOTE_PACK_BYTES, MAX_MERGE_DB_BYTES))
+        actual_sha = hashlib.sha256(art_bytes).hexdigest()
+        if pinned_sha and actual_sha != pinned_sha:
+            raise PackSecurityError(
+                f"Downloaded JSON bundle SHA-256 mismatch (expected {pinned_sha[:16]}..., got {actual_sha[:16]}...)"
+            )
+        try:
+            b_obj = json.loads(art_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise PackSecurityError(f"Invalid JSON in remote bundle: {type(exc).__name__}") from None
+        b_info = verify_bundle_integrity(b_obj)
+        stem = Path(urllib.parse.urlsplit(final_url).path).stem or "remote-pack"
+        local_art = _write_isolated_temp_bytes(temp_dir, "pack.bundle.json", art_bytes)
+        return {
+            "source_mode": "remote_json_bundle",
+            "source_url": final_url,
+            "artifact_url": final_url,
+            "manifest": None,
+            "artifact_format": "json_bundle",
+            "artifact_path": local_art,
+            "artifact_sha256": actual_sha,
+            "artifact_size_bytes": len(art_bytes),
+            "default_pack_name": _normalize_source_pack(stem, fallback="remote-pack"),
+            "source_namespace": b_info["namespace"],
+        }
+
+    # Local filesystem path: always single-fd read/copy into isolated temp_dir (eliminates TOCTOU & unverified -wal sidecars)
+    local_p = _validate_safe_file_path(source, label="pack_source")
+    if local_p.is_dir():
+        manifest_file = _validate_safe_file_path(local_p / "manifest.json", label="manifest_path")
+        if not manifest_file.is_file():
+            raise FileNotFoundError(f"Pack directory missing regular manifest.json: {manifest_file}")
+        local_p = manifest_file
+
+    if not local_p.is_file():
+        raise FileNotFoundError(f"Knowledge pack source not found: {local_p}")
+
+    low_name = local_p.name.lower()
+    if low_name == "manifest.json":
+        raw_m_bytes = _read_regular_file_bounded(local_p, max_bytes=MAX_MANIFEST_BYTES, label="manifest.json")
+        try:
+            manifest_obj = json.loads(raw_m_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise PackSecurityError(f"Invalid JSON in manifest.json: {type(exc).__name__}") from None
+        manifest = validate_pack_manifest(manifest_obj)
+        art = manifest["artifact"]
+        if pinned_sha and art["sha256"] != pinned_sha:
+            raise PackSecurityError(
+                f"Manifest artifact.sha256 ({art['sha256'][:16]}...) does not match pinned --sha256 ({pinned_sha[:16]}...)"
+            )
+        art_path = _validate_safe_file_path(local_p.parent / art["filename"], label="pack_artifact")
+        if not art_path.is_file():
+            raise FileNotFoundError(f"Manifest artifact file not found: {art_path}")
+        isolated_art = temp_dir / art["filename"]
+        actual_sha, art_size = _copy_regular_file_to_temp_with_sha256(
+            art_path, isolated_art, max_bytes=MAX_MERGE_DB_BYTES, label="pack_artifact"
+        )
+        if art_size != art["size_bytes"]:
+            raise PackSecurityError(
+                f"Local artifact size mismatch (expected {art['size_bytes']} B, got {art_size} B)"
+            )
+        if actual_sha != art["sha256"]:
+            raise PackSecurityError(
+                f"Local artifact SHA-256 mismatch (expected {art['sha256'][:16]}..., got {actual_sha[:16]}...)"
+            )
+        if art["format"] == "json_bundle":
+            verify_bundle_integrity(json.loads(isolated_art.read_text(encoding="utf-8")))
+        return {
+            "source_mode": "local_manifest",
+            "source_path": str(local_p.resolve()),
+            "manifest": manifest,
+            "artifact_format": art["format"],
+            "artifact_path": isolated_art,
+            "artifact_sha256": actual_sha,
+            "artifact_size_bytes": art_size,
+            "default_pack_name": manifest["pack_name"],
+            "source_namespace": manifest["namespace"],
+        }
+
+    if low_name.endswith((".db", ".sqlite", ".sqlite3")):
+        isolated_art = temp_dir / "pack.db"
+        actual_sha, art_size = _copy_regular_file_to_temp_with_sha256(
+            local_p, isolated_art, max_bytes=MAX_MERGE_DB_BYTES, label="local_db"
+        )
+        if pinned_sha and actual_sha != pinned_sha:
+            raise PackSecurityError(
+                f"Local .db SHA-256 mismatch (expected {pinned_sha[:16]}..., got {actual_sha[:16]}...)"
+            )
+        return {
+            "source_mode": "local_db",
+            "source_path": str(local_p.resolve()),
+            "manifest": None,
+            "artifact_format": "sqlite",
+            "artifact_path": isolated_art,
+            "artifact_sha256": actual_sha,
+            "artifact_size_bytes": art_size,
+            "default_pack_name": _normalize_source_pack(local_p.stem, fallback="local-pack"),
+            "source_namespace": "default",
+        }
+
+    if low_name.endswith(".json"):
+        isolated_art = temp_dir / "pack.bundle.json"
+        actual_sha, art_size = _copy_regular_file_to_temp_with_sha256(
+            local_p, isolated_art, max_bytes=MAX_MERGE_DB_BYTES, label="local_json_bundle"
+        )
+        if pinned_sha and actual_sha != pinned_sha:
+            raise PackSecurityError(
+                f"Local JSON bundle SHA-256 mismatch (expected {pinned_sha[:16]}..., got {actual_sha[:16]}...)"
+            )
+        b_info = verify_bundle_integrity(json.loads(isolated_art.read_text(encoding="utf-8")))
+        return {
+            "source_mode": "local_json_bundle",
+            "source_path": str(local_p.resolve()),
+            "manifest": None,
+            "artifact_format": "json_bundle",
+            "artifact_path": isolated_art,
+            "artifact_sha256": actual_sha,
+            "artifact_size_bytes": art_size,
+            "default_pack_name": _normalize_source_pack(local_p.stem, fallback="local-pack"),
+            "source_namespace": b_info["namespace"],
+        }
+
+    raise PackSecurityError(f"Unsupported knowledge pack file: {local_p.name}")
+
+
+def verify_knowledge_pack(
+    source: str,
+    *,
+    expected_sha256: str = "",
+    ca_bundle: str = "",
+    fetch_bytes_fn: Optional[Callable[[str, int], Tuple[bytes, str]]] = None,
+) -> Dict[str, Any]:
+    """Cryptographically verify a local or remote knowledge pack and preview its contents without writing."""
+    with tempfile.TemporaryDirectory(prefix="mories_pack_verify_") as td:
+        tmp_dir = Path(td)
+        resolved = _resolve_pack_artifact_to_temp(
+            source,
+            tmp_dir,
+            expected_sha256=expected_sha256,
+            ca_bundle=ca_bundle,
+            fetch_bytes_fn=fetch_bytes_fn,
+        )
+        probe_db = tmp_dir / "_probe_target.db"
+        probe_store = MoriesPersonalLiteEngine(db_path=probe_db, crypto_enabled=False, local_ml_mode="off")
+        try:
+            if resolved["artifact_format"] == "sqlite":
+                plan = merge_lite_db(
+                    probe_store,
+                    resolved["artifact_path"],
+                    source_namespace=resolved["source_namespace"],
+                    source_pack=resolved["default_pack_name"],
+                    dry_run=True,
+                )
+            else:
+                plan = import_bundle_into_lite(
+                    probe_store,
+                    resolved["artifact_path"],
+                    source_pack=resolved["default_pack_name"],
+                    dry_run=True,
+                )
+        finally:
+            probe_store.close()
+
+        return {
+            "ok": True,
+            "verified": True,
+            "source_mode": resolved["source_mode"],
+            "source_url": resolved.get("source_url"),
+            "artifact_format": resolved["artifact_format"],
+            "artifact_sha256": resolved["artifact_sha256"],
+            "artifact_size_bytes": resolved["artifact_size_bytes"],
+            "pack_name": resolved["default_pack_name"],
+            "source_namespace": resolved["source_namespace"],
+            "manifest": resolved["manifest"],
+            "planned_items": int(plan.get("planned_items") or 0),
+            "planned_relations": int(plan.get("planned_relations") or 0),
+            "planned_working_states": int(plan.get("planned_working_states") or 0),
+        }
+
+
+def install_knowledge_pack(
+    target_store: Any,
+    source: str,
+    *,
+    pack_name: Optional[str] = None,
+    target_namespace: Optional[str] = None,
+    expected_sha256: str = "",
+    include_working_states: bool = True,
+    run_audit: bool = True,
+    dry_run: bool = False,
+    ca_bundle: str = "",
+    fetch_bytes_fn: Optional[Callable[[str, int], Tuple[bytes, str]]] = None,
+) -> Dict[str, Any]:
+    """Verify and idempotently install a local or remote HTTPS/GitHub knowledge pack into `target_store`."""
+    with tempfile.TemporaryDirectory(prefix="mories_pack_install_") as td:
+        tmp_dir = Path(td)
+        resolved = _resolve_pack_artifact_to_temp(
+            source,
+            tmp_dir,
+            expected_sha256=expected_sha256,
+            ca_bundle=ca_bundle,
+            fetch_bytes_fn=fetch_bytes_fn,
+        )
+        eff_pack = _normalize_source_pack(pack_name, fallback=resolved["default_pack_name"])
+        assert eff_pack is not None
+        src_ns = resolved["source_namespace"]
+        tgt_ns = _validate_namespace(target_namespace or src_ns)
+
+        if resolved["artifact_format"] == "sqlite":
+            result = merge_lite_db(
+                target_store,
+                resolved["artifact_path"],
+                source_namespace=src_ns,
+                target_namespace=tgt_ns,
+                source_pack=eff_pack,
+                include_working_states=include_working_states,
+                run_audit=run_audit,
+                dry_run=dry_run,
+            )
+        else:
+            result = import_bundle_into_lite(
+                target_store,
+                resolved["artifact_path"],
+                namespace=tgt_ns,
+                source_pack=eff_pack,
+                include_working_states=include_working_states,
+                run_audit=run_audit,
+                dry_run=dry_run,
+            )
+
+        out = dict(result)
+        out["pack_source_mode"] = resolved["source_mode"]
+        out["pack_source_url"] = resolved.get("source_url")
+        out["artifact_format"] = resolved["artifact_format"]
+        out["artifact_sha256"] = resolved["artifact_sha256"]
+        out["artifact_size_bytes"] = resolved["artifact_size_bytes"]
+        out["manifest"] = resolved["manifest"]
+        return out
+
+
+def list_installed_packs(
+    store: Any,
+    *,
+    namespace: str = "default",
+    allow_plaintext_list: bool = False,
+) -> Dict[str, Any]:
+    """O(1)-memory streaming summary of installed external knowledge packs (never reads/decrypts item content)."""
+    ns = _validate_namespace(namespace)
+    crypto_on = bool(getattr(store, "crypto_enabled", False))
+    if crypto_on and not allow_plaintext_list:
+        raise PackSecurityError(
+            "Refusing to list decrypted pack metadata from crypto_enabled=True store "
+            "without explicit allow_plaintext_list=True"
+        )
+    conn = store._require_conn()
+    packs: Dict[str, Dict[str, Any]] = {}
+    with store._lock:
+        if crypto_on:
+            cur = conn.execute(
+                """
+                SELECT item_id, metadata_json FROM lite_items
+                WHERE namespace = ? AND state = 'active' AND visibility = 'shared_local'
+                """,
+                (ns,),
+            )
+        else:
+            cur = conn.execute(
+                """
+                SELECT item_id, metadata_json FROM lite_items
+                WHERE namespace = ? AND state = 'active' AND visibility = 'shared_local'
+                  AND metadata_json LIKE '%"source_pack"%'
+                """,
+                (ns,),
+            )
+        while True:
+            rows = cur.fetchmany(500)
+            if not rows:
+                break
+            for row in rows:
+                iid = str(row["item_id"] or "")
+                raw_meta_s = str(row["metadata_json"] or "{}")
+                if crypto_on and raw_meta_s.startswith(_ENC_PREFIX):
+                    try:
+                        aad = store._aad_for(ns, iid, "meta")
+                        raw_meta_s = store._decrypt_text(conn, raw_meta_s, aad=aad)
+                    except Exception as exc:
+                        raise PackSecurityError(
+                            f"Unable to decrypt pack metadata in encrypted DB: {type(exc).__name__}"
+                        ) from None
+                try:
+                    meta = json.loads(raw_meta_s)
+                except Exception:
+                    continue
+                if not isinstance(meta, Mapping):
+                    continue
+                pname = str(meta.get("source_pack") or "").strip()
+                if not pname:
+                    continue
+                entry = packs.setdefault(
+                    pname,
+                    {
+                        "pack_name": pname,
+                        "tag": f"pack:{pname}",
+                        "items_count": 0,
+                        "doc_types": {},
+                        "artifact_sha256_prefixes": set(),
+                    },
+                )
+                entry["items_count"] += 1
+                dt = str(meta.get("doc_type") or "").strip()
+                if dt:
+                    entry["doc_types"][dt] = int(entry["doc_types"].get(dt, 0)) + 1
+                sha = str(meta.get("imported_from_db_sha256") or meta.get("imported_from_bundle_sha256") or "").strip()
+                if sha:
+                    entry["artifact_sha256_prefixes"].add(sha[:16])
+
+    pack_list = []
+    for pname in sorted(packs.keys()):
+        e = packs[pname]
+        prefixes = sorted(e["artifact_sha256_prefixes"])
+        pack_list.append(
+            {
+                "pack_name": e["pack_name"],
+                "tag": e["tag"],
+                "items_count": e["items_count"],
+                "doc_types": dict(sorted(e["doc_types"].items())),
+                "artifact_sha256_prefixes": prefixes,
+                "db_sha256_prefixes": prefixes,
+            }
+        )
+    return {
+        "ok": True,
+        "namespace": ns,
+        "packs_count": len(pack_list),
+        "packs": pack_list,
+    }
+
+
+__all__ = [
+    "MAX_MANIFEST_BYTES",
+    "MAX_REMOTE_PACK_BYTES",
+    "PACK_SCHEMA_VERSION",
+    "PackSecurityError",
+    "create_knowledge_pack",
+    "install_knowledge_pack",
+    "list_installed_packs",
+    "normalize_pack_url",
+    "validate_pack_manifest",
+    "validate_remote_https_url",
+    "verify_knowledge_pack",
+]

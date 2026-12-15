@@ -46,6 +46,16 @@ from .migration import (
     migrate_bundle_to_full,
     verify_bundle_integrity,
 )
+from .pack import (
+    PACK_SCHEMA_VERSION,
+    PackSecurityError,
+    create_knowledge_pack,
+    install_knowledge_pack,
+    list_installed_packs,
+    normalize_pack_url,
+    validate_pack_manifest,
+    verify_knowledge_pack,
+)
 from .pipeline import ingest_parsed_bundle, run_migration_pipeline
 from .web_ui import ALLOWED_UI_HOSTS, MoriesLiteUIServer, create_ui_server
 from .projects import (
@@ -71,7 +81,7 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "ALLOWED_UI_HOSTS",
@@ -84,6 +94,8 @@ __all__ = [
     "MoriesLiteStore",
     "MoriesLiteUIServer",
     "MoriesPersonalLiteEngine",
+    "PACK_SCHEMA_VERSION",
+    "PackSecurityError",
     "ParsedRecord",
     "ParsedWikiBundle",
     "PersonalLiteError",
@@ -96,6 +108,7 @@ __all__ = [
     "bind_directory",
     "build_conflict_handoff_payload",
     "compact_store",
+    "create_knowledge_pack",
     "create_ui_server",
     "detect_multi_agent_conflicts",
     "detect_structural_conflict",
@@ -108,6 +121,8 @@ __all__ = [
     "import_bundle_into_lite",
     "ingest_parsed_bundle",
     "init_project",
+    "install_knowledge_pack",
+    "list_installed_packs",
     "list_projects",
     "load_bindings",
     "load_calibration_file",
@@ -115,6 +130,7 @@ __all__ = [
     "merge_lite_db",
     "migrate_bundle_to_full",
     "normalize_agent_claim",
+    "normalize_pack_url",
     "parse_graph_file",
     "parse_wiki_source",
     "parse_yaml_frontmatter",
@@ -134,7 +150,9 @@ __all__ = [
     "save_calibration_file",
     "split_conformal_quantile",
     "unbind_directory",
+    "validate_pack_manifest",
     "validate_project_slug",
     "validate_zero_pii_event",
     "verify_bundle_integrity",
+    "verify_knowledge_pack",
 ]

@@ -363,13 +363,32 @@ _DASHBOARD_HTML = """<!doctype html>
   .chip { background: var(--chip); color: #bae6fd; border-radius: 999px; padding: 2px 9px; font-size: 11px; cursor: pointer; border: 1px solid #0369a1; }
   .chip.pack { background: #312e81; color: #c7d2fe; border-color: #4f46e5; }
   .item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; }
-  .item-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .item.selected { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35); }
+  .item-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .item-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .item-sel { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: #bae6fd; font-weight: 600; }
+  .item-sel input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
   .item-content { white-space: pre-wrap; word-break: break-word; font-size: 13.5px; }
   .prov { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--border); font-size: 12px; color: var(--muted); }
   .meta-box { margin-top: 6px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; }
   h2 { font-size: 15px; margin: 0 0 10px; color: #f8fafc; }
   .muted { color: var(--muted); font-size: 13px; }
+  .warn-text { color: var(--warn); font-size: 12px; }
   .rel-tag { color: var(--accent); font-weight: 600; font-size: 11px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .tab-btn { background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; }
+  .tab-btn.active { background: #0284c7; border-color: #0284c7; color: #fff; }
+  .pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .pack-field { display: flex; flex-direction: column; gap: 4px; }
+  .pack-field label { font-size: 11.5px; color: var(--muted); }
+  .check-row { display: flex; flex-wrap: wrap; gap: 14px; margin: 8px 0 10px; font-size: 12.5px; }
+  .check-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .check-row input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .chip.active-filter { background: #0284c7; color: #fff; border-color: #38bdf8; }
+  .cmd-wrap { margin-top: 8px; }
+  .cmd-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .cmd-box { margin: 0; background: #0b1220; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; color: #e0f2fe; }
+  .sel-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; font-size: 12.5px; }
 </style>
 </head>
 <body>
@@ -428,10 +447,114 @@ _DASHBOARD_HTML = """<!doctype html>
     <div id="searchStatus" class="muted"></div>
   </section>
 
+  <section class="card" style="margin-bottom:16px;" id="packComposerSection">
+    <h2>Knowledge Pack Share &amp; Import (Human Selects &rarr; Agent Executes)</h2>
+    <div class="sub" style="margin-bottom:10px;">Dashboard stays strictly Read-Only (zero write endpoints). Select items or filters here, then copy the verified CLI command or Agent prompt.</div>
+    <div class="tabs">
+      <button class="tab-btn active" id="tabExportBtn" type="button">Export Pack (pack create)</button>
+      <button class="tab-btn" id="tabImportBtn" type="button">Import Pack (pack verify / install)</button>
+    </div>
+
+    <div id="packExportPane">
+      <div class="pack-grid">
+        <div class="pack-field">
+          <label for="pkName">Pack Name (slug)</label>
+          <input id="pkName" type="text" value="shared-knowledge" placeholder="e.g. company-battery-rd" />
+        </div>
+        <div class="pack-field">
+          <label for="pkOut">Output Directory</label>
+          <input id="pkOut" type="text" value="./shared-knowledge-pack" placeholder="./my-pack" />
+        </div>
+        <div class="pack-field">
+          <label for="pkFmt">Artifact Format</label>
+          <select id="pkFmt">
+            <option value="sqlite" selected>sqlite (pack.db, VACUUM single file)</option>
+            <option value="json_bundle">json_bundle (pack.bundle.json)</option>
+          </select>
+        </div>
+        <div class="pack-field">
+          <label for="pkTitle">Pack Title (optional)</label>
+          <input id="pkTitle" type="text" placeholder="e.g. Team Battery R&amp;D Pack" />
+        </div>
+        <div class="pack-field">
+          <label for="pkIncTags">Filter by Item Tags (comma-separated)</label>
+          <input id="pkIncTags" type="text" placeholder="e.g. battery,nmc811" />
+        </div>
+      </div>
+      <div class="sub">Filter by doc_type (click to toggle, empty = all):</div>
+      <div class="chips" id="pkDocTypeChips"></div>
+      <div class="check-row">
+        <label><input id="pkIncExp" type="checkbox" /> Include project logs (<code>experience</code>) — excluded by default</label>
+        <label><input id="pkIncWs" type="checkbox" /> Include <code>working_state</code> checkpoints — excluded by default</label>
+        <label><input id="pkExSup" type="checkbox" /> Exclude superseded history</label>
+        <label><input id="pkExExt" type="checkbox" /> Exclude imported external packs</label>
+      </div>
+      <div id="pkSelInfo" class="muted"></div>
+      <div id="pkExportWarn" class="warn-text"></div>
+      <div class="cmd-wrap">
+        <div class="cmd-head">
+          <span class="sub">Generated CLI Command (safe single-quoted)</span>
+          <button class="secondary" id="copyExportCmdBtn" type="button">Copy CLI</button>
+        </div>
+        <pre class="cmd-box" id="pkExportCmd"></pre>
+      </div>
+      <div class="cmd-wrap">
+        <div class="cmd-head">
+          <span class="sub">Agent Instruction Prompt (paste to Claude Code / Codex / Cursor)</span>
+          <button id="copyExportPromptBtn" type="button">Copy Agent Prompt</button>
+        </div>
+        <pre class="cmd-box" id="pkExportPrompt"></pre>
+      </div>
+    </div>
+
+    <div id="packImportPane" style="display:none;">
+      <div class="pack-grid">
+        <div class="pack-field" style="grid-column: span 2;">
+          <label for="pkImpSrc">GitHub Repo / Pack URL (https://) or Local Pack Path</label>
+          <input id="pkImpSrc" type="text" placeholder="https://github.com/your-org/company-rd-pack" />
+        </div>
+        <div class="pack-field">
+          <label for="pkImpName">Pack Name Override (optional)</label>
+          <input id="pkImpName" type="text" placeholder="auto from manifest.json" />
+        </div>
+        <div class="pack-field">
+          <label for="pkImpSha">SHA-256 Pin (optional; required for raw remote .db)</label>
+          <input id="pkImpSha" type="text" placeholder="64-char hex sha256" />
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input id="pkImpDry" type="checkbox" checked /> Verify &amp; <code>--dry-run</code> preview before live install (Recommended)</label>
+        <label><input id="pkImpNoWs" type="checkbox" /> Skip imported <code>working_state</code> checkpoints (<code>--no-working-states</code>)</label>
+      </div>
+      <div id="pkImportWarn" class="warn-text"></div>
+      <div class="cmd-wrap">
+        <div class="cmd-head">
+          <span class="sub">Generated Safe Import Commands</span>
+          <button class="secondary" id="copyImportCmdBtn" type="button">Copy CLI</button>
+        </div>
+        <pre class="cmd-box" id="pkImportCmd"></pre>
+      </div>
+      <div class="cmd-wrap">
+        <div class="cmd-head">
+          <span class="sub">Agent Instruction Prompt (paste to Claude Code / Codex / Cursor)</span>
+          <button id="copyImportPromptBtn" type="button">Copy Agent Prompt</button>
+        </div>
+        <pre class="cmd-box" id="pkImportPrompt"></pre>
+      </div>
+    </div>
+  </section>
+
   <div class="split">
     <div>
       <section class="card" style="margin-bottom:16px;">
         <h2 id="resultsTitle">Recent Active Memories</h2>
+        <div class="sel-bar" id="selBar">
+          <span id="selCountText">Selected for Pack: 0 items</span>
+          <div class="controls">
+            <button class="secondary" id="selVisibleBtn" type="button">Select Visible</button>
+            <button class="secondary" id="clearSelBtn" type="button">Clear Selection</button>
+          </div>
+        </div>
         <div id="resultsList"></div>
       </section>
       <section class="card" id="relatedSection" style="display:none;">
@@ -476,14 +599,225 @@ _DASHBOARD_JS = """(function() {
   const clear = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
 
   let currentProject = "";
+  let visibleItems = [];
+  const selectedItems = new Map();
+  const selectedDocTypes = new Set();
+  const ALL_DOC_TYPES = ["paper", "patent", "report", "decision", "knowledge", "history", "log"];
+
+  function stripCtrl(s) {
+    return String(s || "").replace(/[\\x00-\\x1f\\x7f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]/g, "").trim();
+  }
+
+  function shQuote(s) {
+    const clean = stripCtrl(s);
+    return "'" + clean.replace(/'/g, "'\\\\''") + "'";
+  }
+
+  function isNamedProject(p) {
+    return Boolean(p && p !== "pinned" && p !== "custom" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(p));
+  }
+
+  function cleanSlug(raw, fallback) {
+    const c = stripCtrl(raw).toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[._-]+|[._-]+$/g, "").slice(0, 48);
+    return /^[a-z0-9][a-z0-9._-]{0,47}$/.test(c) ? c : fallback;
+  }
+
+  function copyTextToClipboard(text, btn) {
+    const orig = btn.textContent;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      }).catch(() => {
+        btn.textContent = "Select & Copy";
+        setTimeout(() => { btn.textContent = orig; }, 1600);
+      });
+    } else {
+      btn.textContent = "Select & Copy";
+      setTimeout(() => { btn.textContent = orig; }, 1600);
+    }
+  }
+
+  function updateSelectionUI() {
+    const count = selectedItems.size;
+    el("selCountText").textContent = "Selected for Pack: " + count + " item" + (count === 1 ? "" : "s");
+    updatePackExportCommands();
+  }
+
+  function updatePackExportCommands() {
+    const pname = cleanSlug(el("pkName").value, "shared-knowledge");
+    const outDir = stripCtrl(el("pkOut").value) || ("./" + pname + "-pack");
+    const fmt = el("pkFmt").value === "json_bundle" ? "json_bundle" : "sqlite";
+    const title = stripCtrl(el("pkTitle").value);
+    const incTagsRaw = stripCtrl(el("pkIncTags").value);
+    const incWs = Boolean(el("pkIncWs").checked);
+    const exSup = Boolean(el("pkExSup").checked);
+    const exExt = Boolean(el("pkExExt").checked);
+
+    let hasSelectedExp = false;
+    const validIds = [];
+    selectedItems.forEach((info, id) => {
+      if (/^[A-Za-z0-9_.:-]{1,128}$/.test(id)) {
+        validIds.push(id);
+        if (info.memory_kind === "experience") hasSelectedExp = true;
+      }
+    });
+    const incExp = Boolean(el("pkIncExp").checked) || hasSelectedExp;
+
+    const parts = ["mories-lite", "pack", "create"];
+    const pinnedDbMode = Boolean(currentProject && !isNamedProject(currentProject));
+    if (isNamedProject(currentProject)) parts.push("--project=" + shQuote(currentProject));
+    parts.push("--name=" + shQuote(pname));
+    parts.push("--out=" + shQuote(outDir));
+    if (fmt !== "sqlite") parts.push("--format=" + shQuote(fmt));
+    if (title) parts.push("--title=" + shQuote(title));
+    if (selectedDocTypes.size > 0) {
+      parts.push("--doc-types=" + shQuote(Array.from(selectedDocTypes).sort().join(",")));
+    }
+    if (incTagsRaw) {
+      const cleanTags = incTagsRaw.split(",").map((t) => stripCtrl(t).replace(/^#+/, "")).filter(Boolean).slice(0, 16);
+      if (cleanTags.length) parts.push("--include-tags=" + shQuote(cleanTags.join(",")));
+    }
+    if (validIds.length > 0) {
+      parts.push("--include-ids=" + shQuote(validIds.join(",")));
+    }
+    if (incExp) parts.push("--include-experience");
+    if (incWs) parts.push("--include-working-states");
+    if (exSup) parts.push("--exclude-superseded");
+    if (exExt) parts.push("--exclude-external-packs");
+
+    const cmd = parts.join(" ");
+    el("pkExportCmd").textContent = cmd;
+
+    const scopeNote = validIds.length > 0
+      ? ("Cherry-picked " + validIds.length + " selected item(s) (--include-ids). Private items & secrets are always scrubbed.")
+      : ("Exporting all matching active shared_local canonical items (personal DB, private items, working_state, and experience logs excluded by default).");
+    el("pkSelInfo").textContent = scopeNote;
+    const warns = [];
+    if (hasSelectedExp && !el("pkIncExp").checked) {
+      warns.push("Note: Selected items include an experience log, so --include-experience was automatically added.");
+    }
+    if (pinnedDbMode) {
+      warns.push("Note: Dashboard is viewing a pinned/custom DB path; append --db-path='<your-db-path>' when running the command.");
+    }
+    el("pkExportWarn").textContent = warns.join(" ");
+
+    const promptLines = [
+      "Create a shareable Mories Lite Knowledge Pack using the exact command below (do not include private items or personal.db):",
+      "    " + cmd,
+      "After running it, report the generated manifest.json path, artifact SHA-256, and exported item/relation counts."
+    ];
+    el("pkExportPrompt").textContent = promptLines.join("\\n");
+  }
+
+  function updatePackImportCommands() {
+    const src = stripCtrl(el("pkImpSrc").value);
+    const pname = stripCtrl(el("pkImpName").value);
+    const sha = stripCtrl(el("pkImpSha").value).toLowerCase();
+    const doDry = Boolean(el("pkImpDry").checked);
+    const noWs = Boolean(el("pkImpNoWs").checked);
+    const pinnedDbMode = Boolean(currentProject && !isNamedProject(currentProject));
+
+    const warns = [];
+    if (src && src.includes("://") && !src.toLowerCase().startsWith("https://")) {
+      warns.push("Remote URLs must use https:// (plaintext http:// and file:// are rejected fail-closed).");
+    }
+    if (sha && !/^[0-9a-f]{64}$/.test(sha)) {
+      warns.push("SHA-256 pin must be exactly 64 lowercase hex characters.");
+    }
+    if (pinnedDbMode) {
+      warns.push("Dashboard is viewing a pinned/custom DB path; append --db-path='<your-db-path>' before `--`.");
+    }
+    el("pkImportWarn").textContent = warns.join(" ");
+
+    const effectiveSrc = src || "https://github.com/your-org/company-rd-pack";
+    const verifyOpts = ["mories-lite", "pack", "verify"];
+    const installOpts = ["mories-lite", "pack", "install"];
+    if (isNamedProject(currentProject)) installOpts.push("--project=" + shQuote(currentProject));
+    if (pname) installOpts.push("--pack-name=" + shQuote(cleanSlug(pname, "external-pack")));
+    if (sha && /^[0-9a-f]{64}$/.test(sha)) {
+      verifyOpts.push("--sha256=" + shQuote(sha));
+      installOpts.push("--sha256=" + shQuote(sha));
+    }
+    if (noWs) installOpts.push("--no-working-states");
+
+    const verifyCmd = verifyOpts.concat(["--", shQuote(effectiveSrc)]).join(" ");
+    const dryCmd = installOpts.concat(["--dry-run", "--", shQuote(effectiveSrc)]).join(" ");
+    const liveCmd = installOpts.concat(["--", shQuote(effectiveSrc)]).join(" ");
+
+    const lines = [];
+    if (doDry) {
+      lines.push(verifyCmd);
+      lines.push(dryCmd);
+    }
+    lines.push(liveCmd);
+    el("pkImportCmd").textContent = lines.join("\\n");
+
+    const targetLabel = isNamedProject(currentProject) ? currentProject : (pinnedDbMode ? "your pinned DB" : "personal");
+    const promptLines = [
+      "Import the Mories Lite Knowledge Pack from " + shQuote(effectiveSrc) + " into " + targetLabel + ":",
+      "1. Verify & dry-run first:",
+      "    " + verifyCmd,
+      "    " + dryCmd,
+      "2. Show me the verified manifest (author, version, SHA-256, planned items) and confirm before running:",
+      "    " + liveCmd,
+      "3. Report any 0-LLM conflicts detected against my existing local decisions without overwriting them."
+    ];
+    el("pkImportPrompt").textContent = promptLines.join("\\n");
+  }
+
+  function initDocTypeChips() {
+    const box = el("pkDocTypeChips");
+    clear(box);
+    ALL_DOC_TYPES.forEach((dt) => {
+      const c = mk("span", "chip", dt);
+      c.addEventListener("click", () => {
+        if (selectedDocTypes.has(dt)) {
+          selectedDocTypes.delete(dt);
+          c.classList.remove("active-filter");
+        } else {
+          selectedDocTypes.add(dt);
+          c.classList.add("active-filter");
+        }
+        updatePackExportCommands();
+      });
+      box.appendChild(c);
+    });
+  }
 
   function activeProjParam() {
     return currentProject ? "&project=" + encodeURIComponent(currentProject) : "";
   }
 
   function renderItemCard(it, isRelated) {
-    const box = mk("div", "item");
+    const iid = String(it.item_id || "");
+    const isSelected = Boolean(iid && selectedItems.has(iid));
+    const box = mk("div", isSelected ? "item selected" : "item");
     const head = mk("div", "item-head");
+    const headLeft = mk("div", "item-head-left");
+    if (iid) {
+      const selLbl = mk("label", "item-sel");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = isSelected;
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          selectedItems.set(iid, {
+            item_id: iid,
+            memory_kind: it.memory_kind || "fact",
+            doc_type: (it.metadata && it.metadata.doc_type) || it.doc_type || "",
+          });
+          box.classList.add("selected");
+        } else {
+          selectedItems.delete(iid);
+          box.classList.remove("selected");
+        }
+        updateSelectionUI();
+      });
+      selLbl.appendChild(cb);
+      selLbl.appendChild(mk("span", "", "Pack"));
+      headLeft.appendChild(selLbl);
+    }
     const left = mk("span");
     const meta = (it.metadata && typeof it.metadata === "object") ? it.metadata : {};
     const dt = meta.doc_type || it.doc_type || "";
@@ -493,8 +827,9 @@ _DASHBOARD_JS = """(function() {
     if (isRelated && it.relation_type) badges.push(it.relation_type + " (hop " + (it.relation_hop || 1) + ")");
     if (it.score !== undefined) badges.push("score " + Number(it.score).toFixed(3));
     left.textContent = badges.join(" · ");
-    const right = mk("span", "", (it.valid_time || "").slice(0, 19) + " · " + String(it.item_id || "").slice(0, 12));
-    head.appendChild(left);
+    headLeft.appendChild(left);
+    const right = mk("span", "", (it.valid_time || "").slice(0, 19) + " · " + iid.slice(0, 12));
+    head.appendChild(headLeft);
     head.appendChild(right);
     box.appendChild(head);
 
@@ -605,7 +940,7 @@ _DASHBOARD_JS = """(function() {
     const pbox = el("packsBox");
     clear(pbox);
     if (!(data.source_packs || []).length) {
-      pbox.appendChild(mk("span", "muted", "No merged external packs yet (use `mories-lite merge-db`)."));
+      pbox.appendChild(mk("span", "muted", "No installed external packs yet (use the Import Pack tab or `mories-lite pack install`)."));
     } else {
       data.source_packs.forEach((p) => {
         const c = mk("span", "chip pack", "pack:" + p.pack + " (" + p.count + ")");
@@ -654,12 +989,15 @@ _DASHBOARD_JS = """(function() {
     }
 
     if (!el("qInput").value.trim()) {
-      el("resultsTitle").textContent = "Recent Active Memories (" + (data.recent_items || []).length + ")";
+      visibleItems = Array.isArray(data.recent_items) ? data.recent_items : [];
+      el("resultsTitle").textContent = "Recent Active Memories (" + visibleItems.length + ")";
       const rlist = el("resultsList");
       clear(rlist);
-      (data.recent_items || []).forEach((it) => rlist.appendChild(renderItemCard(it, false)));
+      visibleItems.forEach((it) => rlist.appendChild(renderItemCard(it, false)));
       el("relatedSection").style.display = "none";
     }
+    updatePackExportCommands();
+    updatePackImportCommands();
   }
 
   async function runSearch() {
@@ -691,6 +1029,7 @@ _DASHBOARD_JS = """(function() {
     }
     const items = data.items || [];
     const rels = data.related_items || [];
+    visibleItems = items.concat(rels);
     el("searchStatus").textContent =
       "Found " + items.length + " items + " + rels.length + " related graph neighbors in " + ms + " ms.";
     el("resultsTitle").textContent = "Search Results (" + items.length + ")";
@@ -716,10 +1055,64 @@ _DASHBOARD_JS = """(function() {
   el("qInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); runSearch(); } });
   el("projectSel").addEventListener("change", () => {
     currentProject = el("projectSel").value;
+    selectedItems.clear();
+    updateSelectionUI();
+    updatePackImportCommands();
     if (el("qInput").value.trim()) { loadOverview().then(runSearch); } else { loadOverview(); }
   });
   el("refreshBtn").addEventListener("click", () => { loadOverview(); if (el("qInput").value.trim()) runSearch(); });
   el("clearTagBtn").addEventListener("click", () => { el("tagInput").value = ""; if (el("qInput").value.trim()) runSearch(); });
+
+  el("selVisibleBtn").addEventListener("click", () => {
+    visibleItems.forEach((it) => {
+      const iid = String(it.item_id || "");
+      if (iid) {
+        selectedItems.set(iid, {
+          item_id: iid,
+          memory_kind: it.memory_kind || "fact",
+          doc_type: (it.metadata && it.metadata.doc_type) || it.doc_type || "",
+        });
+      }
+    });
+    updateSelectionUI();
+    if (el("qInput").value.trim()) { runSearch(); } else { loadOverview(); }
+  });
+  el("clearSelBtn").addEventListener("click", () => {
+    selectedItems.clear();
+    updateSelectionUI();
+    if (el("qInput").value.trim()) { runSearch(); } else { loadOverview(); }
+  });
+
+  el("tabExportBtn").addEventListener("click", () => {
+    el("tabExportBtn").classList.add("active");
+    el("tabImportBtn").classList.remove("active");
+    el("packExportPane").style.display = "block";
+    el("packImportPane").style.display = "none";
+  });
+  el("tabImportBtn").addEventListener("click", () => {
+    el("tabImportBtn").classList.add("active");
+    el("tabExportBtn").classList.remove("active");
+    el("packExportPane").style.display = "none";
+    el("packImportPane").style.display = "block";
+  });
+
+  ["pkName", "pkOut", "pkFmt", "pkTitle", "pkIncTags", "pkIncExp", "pkIncWs", "pkExSup", "pkExExt"].forEach((id) => {
+    el(id).addEventListener("input", updatePackExportCommands);
+    el(id).addEventListener("change", updatePackExportCommands);
+  });
+  ["pkImpSrc", "pkImpName", "pkImpSha", "pkImpDry", "pkImpNoWs"].forEach((id) => {
+    el(id).addEventListener("input", updatePackImportCommands);
+    el(id).addEventListener("change", updatePackImportCommands);
+  });
+
+  el("copyExportCmdBtn").addEventListener("click", () => copyTextToClipboard(el("pkExportCmd").textContent, el("copyExportCmdBtn")));
+  el("copyExportPromptBtn").addEventListener("click", () => copyTextToClipboard(el("pkExportPrompt").textContent, el("copyExportPromptBtn")));
+  el("copyImportCmdBtn").addEventListener("click", () => copyTextToClipboard(el("pkImportCmd").textContent, el("copyImportCmdBtn")));
+  el("copyImportPromptBtn").addEventListener("click", () => copyTextToClipboard(el("pkImportPrompt").textContent, el("copyImportPromptBtn")));
+
+  initDocTypeChips();
+  updatePackExportCommands();
+  updatePackImportCommands();
   loadOverview();
 })();
 """

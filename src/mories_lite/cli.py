@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mories Lite CLI (`init | status | doctor | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | import-wiki | import-graph | export-graph | pipeline | merge-db | ui | calibrate | export | import | migrate | serve`)."""
+"""Mories Lite CLI (`init | status | doctor | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | import-wiki | import-graph | export-graph | pipeline | merge-db | pack | ui | calibrate | export | import | migrate | serve`)."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import ssl
 import sys
 import tempfile
 from typing import List, Optional, Sequence, Tuple
@@ -31,6 +32,13 @@ from .migration import (
     import_bundle_into_lite,
     merge_lite_db,
     migrate_bundle_to_full,
+)
+from .pack import (
+    PackSecurityError,
+    create_knowledge_pack,
+    install_knowledge_pack,
+    list_installed_packs,
+    verify_knowledge_pack,
 )
 from .pipeline import run_migration_pipeline
 from .web_ui import create_ui_server
@@ -267,6 +275,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_mdb.add_argument("--no-audit", action="store_true", help="Skip post-merge 0-LLM conflict audit")
     p_mdb.add_argument("--dry-run", action="store_true", help="Plan merge without writing")
 
+    # Shareable Knowledge Pack Standard (`mories.knowledge_pack.v1`)
+    p_pack = sub.add_parser("pack", help="Create, verify, install, or list shareable Mories Lite Knowledge Packs (GitHub/HTTPS or local)")
+    pack_sub = p_pack.add_subparsers(dest="pack_cmd", required=True)
+
+    p_pk_create = pack_sub.add_parser("create", help="Build a clean shareable knowledge pack folder (manifest.json + pack.db or pack.bundle.json)")
+    p_pk_create.add_argument("--out", required=True, help="Output directory for the knowledge pack")
+    p_pk_create.add_argument("--name", dest="pack_name", required=True, help="Pack slug (lowercase [a-z0-9][a-z0-9._-]{0,47})")
+    p_pk_create.add_argument("--project", dest="cmd_project", default="", help="Source project slug override")
+    p_pk_create.add_argument("--db-path", dest="cmd_db_path", default="", help="Explicit SQLite DB path override")
+    p_pk_create.add_argument("--home", dest="cmd_home", default="", help="Mories Lite home directory override")
+    p_pk_create.add_argument("--namespace", default="default", help="Source namespace (default: default)")
+    p_pk_create.add_argument("--format", dest="pack_format", choices=("sqlite", "json_bundle"), default="sqlite", help="Pack artifact format (default: sqlite)")
+    p_pk_create.add_argument("--version", dest="pack_version", default="1.0.0", help="Pack version (default: 1.0.0)")
+    p_pk_create.add_argument("--title", default="", help="Human-readable pack title")
+    p_pk_create.add_argument("--description", default="", help="Short pack description")
+    p_pk_create.add_argument("--author", default="", help="Pack author or team")
+    p_pk_create.add_argument("--license", dest="pack_license", default="Apache-2.0", help="SPDX license identifier")
+    p_pk_create.add_argument("--homepage", default="", help="Optional https:// homepage or repo URL")
+    p_pk_create.add_argument("--tags", default="", help="Comma-separated pack tags")
+    p_pk_create.add_argument("--include-experience", action="store_true", help="Opt-in: include project experience/run logs (excluded by default)")
+    p_pk_create.add_argument("--include-working-states", action="store_true", help="Opt-in: include working_state checkpoints (excluded by default)")
+    p_pk_create.add_argument("--exclude-superseded", action="store_true", help="Exclude superseded legacy versions (export latest active truth only)")
+    p_pk_create.add_argument("--exclude-external-packs", action="store_true", help="Exclude previously imported external packs (export original knowledge only)")
+    p_pk_create.add_argument("--doc-types", default="", help="Optional comma-separated doc_type filter (e.g. paper,patent,decision)")
+    p_pk_create.add_argument("--include-tags", default="", help="Optional comma-separated item tag filter (export matching items only)")
+    p_pk_create.add_argument("--include-ids", default="", help="Optional comma-separated item_ids to cherry-pick (e.g. selected from dashboard UI)")
+    p_pk_create.add_argument("--no-readme", action="store_true", help="Skip generating default README.md stub")
+    p_pk_create.add_argument("--allow-plaintext-export", action="store_true", help="Permit decrypted export from crypto DB")
+
+    p_pk_verify = pack_sub.add_parser("verify", help="Verify manifest.json + SHA-256 + schema of a local or HTTPS/GitHub pack (read-only)")
+    p_pk_verify.add_argument("source", help="Local pack dir/manifest/.db/.json OR https:// GitHub/pack URL")
+    p_pk_verify.add_argument("--home", dest="cmd_home", default="", help="Optional Mories Lite home directory")
+    p_pk_verify.add_argument("--sha256", dest="expected_sha256", default="", help="Optional (or required for raw remote .db) 64-hex SHA-256 pin")
+    p_pk_verify.add_argument("--ca-bundle", default="", help="Optional PEM CA bundle for enterprise HTTPS")
+
+    p_pk_install = pack_sub.add_parser("install", help="Verify and install a local or HTTPS/GitHub knowledge pack into Mories Lite")
+    p_pk_install.add_argument("source", help="Local pack dir/manifest/.db/.json OR https:// GitHub/pack URL")
+    p_pk_install.add_argument("--project", dest="cmd_project", default="", help="Target project slug override")
+    p_pk_install.add_argument("--db-path", dest="cmd_db_path", default="", help="Explicit SQLite DB path override")
+    p_pk_install.add_argument("--home", dest="cmd_home", default="", help="Mories Lite home directory override")
+    p_pk_install.add_argument("--namespace", default="", help="Optional target namespace override")
+    p_pk_install.add_argument("--pack-name", default="", help="Optional override for pack provenance tag")
+    p_pk_install.add_argument("--sha256", dest="expected_sha256", default="", help="Optional (or required for raw remote .db) 64-hex SHA-256 pin")
+    p_pk_install.add_argument("--no-working-states", action="store_true", help="Skip importing working_state checkpoints")
+    p_pk_install.add_argument("--no-audit", action="store_true", help="Skip post-install 0-LLM conflict audit")
+    p_pk_install.add_argument("--dry-run", action="store_true", help="Verify and preview install plan without writing")
+    p_pk_install.add_argument("--ca-bundle", default="", help="Optional PEM CA bundle for enterprise HTTPS")
+
+    p_pk_list = pack_sub.add_parser("list", help="List installed external knowledge packs in this Mories Lite database")
+    p_pk_list.add_argument("--project", dest="cmd_project", default="", help="Target project slug override")
+    p_pk_list.add_argument("--db-path", dest="cmd_db_path", default="", help="Explicit SQLite DB path override")
+    p_pk_list.add_argument("--home", dest="cmd_home", default="", help="Mories Lite home directory override")
+    p_pk_list.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_pk_list.add_argument("--allow-plaintext-list", action="store_true", help="Permit listing decrypted pack names from crypto DB")
+
     p_ui = sub.add_parser("ui", help="Launch loopback-only read-only local memory dashboard & search UI (zero external deps)")
     p_ui.add_argument("--project", dest="cmd_project", default="", help="Initial project slug (default: personal/bound)")
     p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host only (127.0.0.1, localhost, ::1)")
@@ -336,7 +399,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_srv.add_argument("--project", dest="cmd_project", default="", help="Optional project slug to pin")
 
     args = ap.parse_args(argv)
-    home_arg = Path(args.home).expanduser() if args.home else None
+    eff_home = (getattr(args, "cmd_home", "") or args.home or "").strip()
+    home_arg = Path(eff_home).expanduser() if eff_home else None
+    eff_db_path = (getattr(args, "cmd_db_path", "") or args.db_path or "").strip()
     eff_project = (getattr(args, "cmd_project", "") or args.project or "").strip() or None
 
     # Commands that don't require opening a memory store directly
@@ -394,6 +459,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = render_setup_snippet(args.client, project=eff_project)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "pack" and args.pack_cmd == "verify":
+        try:
+            res = verify_knowledge_pack(
+                args.source,
+                expected_sha256=args.expected_sha256,
+                ca_bundle=args.ca_bundle,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
 
     if args.cmd == "hook":
         hdb = _hooks_db_path(args.hooks_db, home=home_arg)
@@ -552,11 +630,68 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     db_path, proj_label, res_source = resolve_db_path(
-        db_path=(args.db_path or None),
+        db_path=(eff_db_path or None),
         project=eff_project,
         home=home_arg,
     )
     crypto_enabled = _resolve_crypto_flag(db_path, bool(args.crypto))
+
+    # Zero-Mutation pre-open guards for `pack` when DB does not exist yet
+    if args.cmd == "pack":
+        from .migration import _normalize_source_pack
+        from .store import _validate_namespace
+
+        if args.pack_cmd == "install" and bool(args.dry_run) and not db_path.exists():
+            try:
+                v = verify_knowledge_pack(
+                    args.source,
+                    expected_sha256=args.expected_sha256,
+                    ca_bundle=args.ca_bundle,
+                )
+                eff_pack = _normalize_source_pack(args.pack_name or None, fallback=v["pack_name"])
+                tgt_ns = _validate_namespace(args.namespace or v["source_namespace"])
+                dry_out = {
+                    "ok": True,
+                    "dry_run": True,
+                    "target_db_exists": False,
+                    "source_pack": eff_pack,
+                    "source_namespace": v["source_namespace"],
+                    "target_namespace": tgt_ns,
+                    "planned_items": v["planned_items"],
+                    "planned_relations": v["planned_relations"],
+                    "planned_working_states": v["planned_working_states"],
+                    "pack_source_mode": v["source_mode"],
+                    "pack_source_url": v.get("source_url"),
+                    "artifact_format": v["artifact_format"],
+                    "artifact_sha256": v["artifact_sha256"],
+                    "artifact_size_bytes": v["artifact_size_bytes"],
+                    "manifest": v["manifest"],
+                }
+                print(json.dumps(dry_out, ensure_ascii=False, indent=2))
+                return 0
+            except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                return 2
+        if args.pack_cmd == "list" and not db_path.exists():
+            try:
+                ns = _validate_namespace(args.namespace)
+            except (PersonalLiteValidationError, ValueError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                return 2
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "namespace": ns,
+                        "packs_count": 0,
+                        "packs": [],
+                        "target_db_exists": False,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
 
     if args.cmd == "doctor":
         deps = {}
@@ -731,6 +866,63 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
+        if args.cmd == "pack":
+            try:
+                if args.pack_cmd == "create":
+                    tag_list = [t.strip() for t in str(args.tags).split(",") if t.strip()]
+                    dt_list = [d.strip() for d in str(args.doc_types).split(",") if d.strip()]
+                    inc_tags = [t.strip() for t in str(args.include_tags).split(",") if t.strip()]
+                    inc_ids = [i.strip() for i in str(args.include_ids).split(",") if i.strip()]
+                    res = create_knowledge_pack(
+                        store,
+                        args.out,
+                        pack_name=args.pack_name,
+                        version=args.pack_version,
+                        title=args.title,
+                        description=args.description,
+                        author=args.author,
+                        license_spdx=args.pack_license,
+                        homepage=args.homepage,
+                        tags=tag_list,
+                        namespace=args.namespace,
+                        artifact_format=args.pack_format,
+                        allow_plaintext_export=bool(args.allow_plaintext_export),
+                        with_readme=not bool(args.no_readme),
+                        include_experience=bool(args.include_experience),
+                        include_working_states=bool(args.include_working_states),
+                        exclude_superseded=bool(args.exclude_superseded),
+                        exclude_external_packs=bool(args.exclude_external_packs),
+                        doc_types=dt_list or None,
+                        include_tags=inc_tags or None,
+                        include_item_ids=inc_ids or None,
+                    )
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0
+                if args.pack_cmd == "install":
+                    res = install_knowledge_pack(
+                        store,
+                        args.source,
+                        pack_name=(args.pack_name or None),
+                        target_namespace=(args.namespace or None),
+                        expected_sha256=args.expected_sha256,
+                        include_working_states=not bool(args.no_working_states),
+                        run_audit=not bool(args.no_audit),
+                        dry_run=bool(args.dry_run),
+                        ca_bundle=args.ca_bundle,
+                    )
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0
+                if args.pack_cmd == "list":
+                    res = list_installed_packs(
+                        store,
+                        namespace=args.namespace,
+                        allow_plaintext_list=bool(args.allow_plaintext_list),
+                    )
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0
+            except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                return 2
         if args.cmd == "import-wiki":
             res = run_migration_pipeline(
                 store,

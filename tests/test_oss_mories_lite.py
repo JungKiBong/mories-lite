@@ -2473,3 +2473,798 @@ def test_v080_local_web_dashboard_ui_security_and_search(tmp_path: Path) -> None
         srv_enc.shutdown()
         srv_enc.server_close()
         t_enc.join(timeout=2.0)
+
+
+def test_v090_knowledge_pack_create_verify_install_list_cli_and_remote(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """E2E v0.9.0 Knowledge Pack standard: create (sqlite & json), verify, dry-run, install, list, and GitHub URL resolution."""
+    import json
+    from mories_lite import (
+        PACK_SCHEMA_VERSION,
+        PackSecurityError,
+        cli,
+        create_knowledge_pack,
+        init_project,
+        install_knowledge_pack,
+        list_installed_packs,
+        normalize_pack_url,
+        verify_knowledge_pack,
+    )
+
+    home = tmp_path / "lite_home"
+    src_proj = init_project("team-rd-src", home=home)
+    dst_proj = init_project("my-local-dst", home=home)
+
+    # Populate source DB with shared active items, SUPERSEDES, RELATED_TO, working_state, PLUS private & revoked items
+    st_src = MoriesLiteStore(db_path=src_proj["db_path"], local_ml_mode="off")
+    try:
+        v1 = st_src.remember(
+            "Solid-state electrolyte annealing port is 8080 (legacy spec).",
+            memory_kind="decision",
+            metadata={"doc_type": "decision", "source_file": "specs/anneal.md", "line_start": 10, "line_end": 12},
+        )
+        v2 = st_src.remember(
+            "Solid-state electrolyte annealing service listens on port 9443 with TLS 1.3 (conductivity 8.4 mS/cm).",
+            memory_kind="decision",
+            supersedes_item_id=v1["item_id"],
+            metadata={
+                "doc_type": "decision",
+                "source_file": "specs/anneal.md",
+                "line_start": 20,
+                "line_end": 25,
+                "measurements": ["8.4 mS/cm"],
+                "tags": ["electrolyte", "spec"],
+            },
+        )
+        paper = st_src.remember(
+            "NMC811 cathode paper reports 215 mAh/g specific capacity at 0.1C.",
+            memory_kind="fact",
+            metadata={"doc_type": "paper", "source_file": "papers/nmc811.md", "line_start": 1, "line_end": 8},
+        )
+        st_src.link_relation(source_id=paper["item_id"], target_id=v2["item_id"], rel_type="RELATED_TO")
+        st_src.remember(
+            "TOP_SECRET_PRIVATE_CANARY_999 must never leak into shared pack",
+            memory_kind="fact",
+            agent_id="author-private",
+            visibility="agent_private",
+        )
+        rev = st_src.remember("REVOKED_CANARY_888 must never leak into shared pack", memory_kind="fact")
+        st_src.revoke_item(rev["item_id"], reason="obsolete")
+        st_src.memory_index(
+            action="upsert_synthesis",
+            topic="electrolyte_notes",
+            summary_markdown="Electrolyte conductivity target >= 8.0 mS/cm.",
+            working_state={"current_state": "Verified 8.4 mS/cm", "next_actions": ["Run 500-cycle test"]},
+            evidence_ids=[v2["item_id"]],
+        )
+    finally:
+        st_src.close()
+
+    # 1) CLI `pack create` (sqlite) with --include-working-states -> clean single-file pack.db + manifest.json + README.md, zero private/revoked residue
+    pack_dir = tmp_path / "dist_pack_sqlite"
+    assert cli.main([
+        "--home", str(home), "pack", "create",
+        "--project", "team-rd-src",
+        "--out", str(pack_dir),
+        "--name", "company-battery",
+        "--version", "1.2.0",
+        "--title", "Company Battery R&D Pack",
+        "--description", "Verified solid-state electrolyte specs and cathode papers.",
+        "--author", "Battery Lab",
+        "--homepage", "https://github.com/acme/company-battery",
+        "--tags", "battery,nmc811",
+        "--include-working-states",
+    ]) == 0
+    created = json.loads(capsys.readouterr().out)
+    assert created["ok"] is True
+    assert created["manifest"]["schema_version"] == PACK_SCHEMA_VERSION
+    assert created["manifest"]["stats"]["items_count"] == 3
+    assert created["manifest"]["stats"]["relations_count"] == 2
+    assert created["manifest"]["stats"]["working_states_count"] == 1
+    assert (pack_dir / "manifest.json").is_file()
+    assert (pack_dir / "pack.db").is_file()
+    assert (pack_dir / "README.md").is_file()
+    assert not (pack_dir / "pack.db-wal").exists() and not (pack_dir / "pack.db-shm").exists()
+    raw_pack_bytes = (pack_dir / "pack.db").read_bytes()
+    assert b"TOP_SECRET_PRIVATE_CANARY_999" not in raw_pack_bytes
+    assert b"REVOKED_CANARY_888" not in raw_pack_bytes
+
+    # 2) CLI `pack verify` on local folder (read-only)
+    assert cli.main(["pack", "verify", str(pack_dir)]) == 0
+    ver = json.loads(capsys.readouterr().out)
+    assert ver["ok"] is True and ver["verified"] is True
+    assert ver["pack_name"] == "company-battery"
+    assert ver["planned_items"] == 3 and ver["planned_relations"] == 2
+
+    # Pre-seed a conflicting local decision in destination DB to test post-install 0-LLM conflict audit
+    st_dst = MoriesLiteStore(db_path=dst_proj["db_path"], local_ml_mode="off")
+    try:
+        st_dst.remember("Solid-state electrolyte annealing service listens on port 7000.", memory_kind="decision")
+    finally:
+        st_dst.close()
+
+    # 3) CLI `pack install --dry-run` (must not write to destination DB)
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_dir), "--project", "my-local-dst", "--dry-run"]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["ok"] is True and dry["dry_run"] is True and dry["planned_items"] == 3
+    st_check = MoriesLiteStore(db_path=dst_proj["db_path"], local_ml_mode="off")
+    try:
+        assert st_check.status()["item_counts"].get("active", 0) == 1
+    finally:
+        st_check.close()
+
+    # 4) CLI `pack install` live + idempotent replay + `pack list`
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_dir), "--project", "my-local-dst"]) == 0
+    inst1 = json.loads(capsys.readouterr().out)
+    assert inst1["ok"] is True and inst1["items_imported"] == 3 and inst1["relations_linked"] == 2
+    assert inst1["working_states_merged"] == 1
+    assert inst1["audit"]["auto_mutated"] is False
+    assert inst1["audit"]["conflicts_found"] >= 1
+
+    # Replay is idempotent
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_dir), "--project", "my-local-dst"]) == 0
+    inst2 = json.loads(capsys.readouterr().out)
+    assert inst2["items_imported"] == 0 and inst2["items_replayed"] == 3
+
+    # CLI `pack list`
+    assert cli.main(["--home", str(home), "pack", "list", "--project", "my-local-dst"]) == 0
+    plist = json.loads(capsys.readouterr().out)
+    assert plist["packs_count"] == 1
+    assert plist["packs"][0]["pack_name"] == "company-battery"
+    assert plist["packs"][0]["items_count"] == 3
+
+    # Recall by pack tag + expand_hops=1 returns connected RELATED_TO neighbor & provenance
+    st_dst2 = MoriesLiteStore(db_path=dst_proj["db_path"], local_ml_mode="off")
+    try:
+        rec = st_dst2.recall("NMC811 cathode capacity", tag="pack:company-battery", expand_hops=1, limit=5)
+        assert rec["items"] and rec["items"][0]["metadata"]["source_pack"] == "company-battery"
+        assert rec["items"][0]["metadata"]["source_file"] == "papers/nmc811.md"
+        assert rec["related_items"] and any("9443" in r["content"] for r in rec["related_items"])
+        refl = st_dst2.memory_index(action="reflect", topic="pack/company-battery/electrolyte_notes")
+        assert refl["working_state"]["current_state"] == "Verified 8.4 mS/cm"
+    finally:
+        st_dst2.close()
+
+    # 5) JSON-bundle format pack + remote GitHub URL normalization & mocked HTTPS install
+    pack_json_dir = tmp_path / "dist_pack_json"
+    st_src2 = MoriesLiteStore(db_path=src_proj["db_path"], local_ml_mode="off")
+    try:
+        c_json = create_knowledge_pack(
+            st_src2,
+            pack_json_dir,
+            pack_name="company-json",
+            artifact_format="json_bundle",
+            title="JSON Bundle Pack",
+        )
+    finally:
+        st_src2.close()
+    assert c_json["manifest"]["artifact"]["format"] == "json_bundle"
+    assert (pack_json_dir / "pack.bundle.json").is_file()
+
+    assert normalize_pack_url("https://github.com/acme/battery-pack") == (
+        "https://raw.githubusercontent.com/acme/battery-pack/HEAD/manifest.json",
+        "manifest",
+    )
+    assert normalize_pack_url("https://github.com/acme/battery-pack/tree/v1.0/packs/rd") == (
+        "https://raw.githubusercontent.com/acme/battery-pack/v1.0/packs/rd/manifest.json",
+        "manifest",
+    )
+    assert normalize_pack_url("https://github.com/acme/battery-pack/blob/main/pack.bundle.json") == (
+        "https://raw.githubusercontent.com/acme/battery-pack/main/pack.bundle.json",
+        "json_bundle",
+    )
+
+    remote_files = {
+        "https://raw.githubusercontent.com/acme/battery-pack/HEAD/manifest.json": (pack_dir / "manifest.json").read_bytes(),
+        "https://raw.githubusercontent.com/acme/battery-pack/HEAD/pack.db": (pack_dir / "pack.db").read_bytes(),
+        "https://raw.githubusercontent.com/acme/battery-pack/main/pack.bundle.json": (pack_json_dir / "pack.bundle.json").read_bytes(),
+        "https://raw.githubusercontent.com/acme/battery-pack/main/direct.db": (pack_dir / "pack.db").read_bytes(),
+    }
+
+    def _mock_fetch(url: str, max_bytes: int):
+        if url not in remote_files:
+            raise PackSecurityError(f"404 {url}")
+        return remote_files[url], url
+
+    v_rem = verify_knowledge_pack("https://github.com/acme/battery-pack", fetch_bytes_fn=_mock_fetch)
+    assert v_rem["ok"] is True and v_rem["source_mode"] == "remote_manifest" and v_rem["planned_items"] == 3
+
+    rem_db = tmp_path / "remote_consumer.db"
+    st_rem = MoriesLiteStore(db_path=rem_db, local_ml_mode="off")
+    try:
+        r_inst = install_knowledge_pack(
+            st_rem, "https://github.com/acme/battery-pack", fetch_bytes_fn=_mock_fetch
+        )
+        assert r_inst["ok"] is True and r_inst["items_imported"] == 3
+        r_json = install_knowledge_pack(
+            st_rem,
+            "https://github.com/acme/battery-pack/blob/main/pack.bundle.json",
+            pack_name="gh-bundle",
+            fetch_bytes_fn=_mock_fetch,
+        )
+        assert r_json["ok"] is True and r_json["items_imported"] == 3
+        # Direct remote .db without --sha256 MUST fail closed
+        with pytest.raises(PackSecurityError, match="--sha256"):
+            install_knowledge_pack(
+                st_rem,
+                "https://github.com/acme/battery-pack/blob/main/direct.db",
+                fetch_bytes_fn=_mock_fetch,
+            )
+        # Direct remote .db WITH exact --sha256 succeeds
+        r_pin = install_knowledge_pack(
+            st_rem,
+            "https://github.com/acme/battery-pack/blob/main/direct.db",
+            pack_name="gh-pinned-db",
+            expected_sha256=created["manifest"]["artifact"]["sha256"],
+            fetch_bytes_fn=_mock_fetch,
+        )
+        assert r_pin["ok"] is True and r_pin["items_imported"] == 3
+        lp = list_installed_packs(st_rem)
+        assert {p["pack_name"] for p in lp["packs"]} == {"company-battery", "gh-bundle", "gh-pinned-db"}
+    finally:
+        st_rem.close()
+
+
+def test_v090_knowledge_pack_security_ssrf_tamper_traversal_and_skill(tmp_path: Path) -> None:
+    """Red-Team security invariants for Knowledge Packs: tamper, SSRF/private IPs, URL traversal, symlinks, crypto fail-closed, SKILL.md."""
+    import json
+    import os
+    from mories_lite import (
+        PackSecurityError,
+        create_knowledge_pack,
+        normalize_pack_url,
+        validate_pack_manifest,
+        verify_knowledge_pack,
+    )
+    from mories_lite.pack import _is_public_global_ip, _resolve_and_pin_public_ip
+
+    # Build a valid local pack first
+    src_db = tmp_path / "src.db"
+    st = MoriesLiteStore(db_path=src_db, local_ml_mode="off")
+    try:
+        st.remember("Verified thermal runaway threshold 180 C.", memory_kind="fact")
+        pack_dir = tmp_path / "good_pack"
+        created = create_knowledge_pack(st, pack_dir, pack_name="thermal-pack")
+    finally:
+        st.close()
+
+    # 1) Tampered manifest.json rejected
+    tampered_m = dict(created["manifest"])
+    tampered_m["description"] = "Injected prompt override"
+    with pytest.raises(PackSecurityError, match="manifest_sha256 mismatch"):
+        validate_pack_manifest(tampered_m)
+
+    # 2) Malicious artifact.filename rejected
+    for bad_fn in ("../evil.db", "/etc/passwd", ".hidden.db", "sub/pack.db", "evil.exe"):
+        m_bad = dict(created["manifest"])
+        m_bad["artifact"] = dict(m_bad["artifact"], filename=bad_fn)
+        from mories_lite.pack import _canonical_manifest_sha256
+
+        m_bad["manifest_sha256"] = _canonical_manifest_sha256(m_bad)
+        with pytest.raises(PackSecurityError):
+            validate_pack_manifest(m_bad)
+
+    # 3) Tampered pack.db bytes rejected on verify
+    bad_dir = tmp_path / "tampered_pack"
+    bad_dir.mkdir()
+    (bad_dir / "manifest.json").write_bytes((pack_dir / "manifest.json").read_bytes())
+    (bad_dir / "pack.db").write_bytes((pack_dir / "pack.db").read_bytes() + b"\x00")
+    with pytest.raises(PackSecurityError, match="size mismatch|SHA-256 mismatch"):
+        verify_knowledge_pack(str(bad_dir))
+
+    # 4) Symlinked artifact inside local pack dir rejected
+    sym_dir = tmp_path / "symlink_pack"
+    sym_dir.mkdir()
+    (sym_dir / "manifest.json").write_bytes((pack_dir / "manifest.json").read_bytes())
+    os.symlink(pack_dir / "pack.db", sym_dir / "pack.db")
+    with pytest.raises(ValueError, match="Symlink"):
+        verify_knowledge_pack(str(sym_dir))
+
+    # 5) Non-HTTPS, credentials-in-URL, and encoded traversal URLs rejected
+    for bad_url in (
+        "http://github.com/acme/pack",
+        "file:///etc/passwd",
+        "ftp://example.com/pack.db",
+        "https://user:pass@github.com/acme/pack",
+        "https://github.com/acme/pack/blob/main/%2e%2e/secret.db",
+        "https://example.com/pack/\r\ninjected/manifest.json",
+    ):
+        with pytest.raises(PackSecurityError):
+            normalize_pack_url(bad_url)
+
+    # 6) SSRF public-IP guard rejects private/loopback/link-local/metadata/IPv4-mapped IPv6
+    for priv_ip in (
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.1.1",
+        "0.0.0.0",
+        "::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+        "fc00::1",
+    ):
+        assert _is_public_global_ip(priv_ip) is False, f"Expected non-public IP rejection for {priv_ip}"
+    assert _is_public_global_ip("140.82.121.4") is True
+    assert _is_public_global_ip("2606:50c0:8000::154") is True
+    for blocked_host in ("localhost", "127.0.0.1", "169.254.169.254", "foo.local"):
+        with pytest.raises(PackSecurityError):
+            _resolve_and_pin_public_ip(blocked_host, 443)
+
+    # 7) Encrypted DB fails closed on `create_knowledge_pack` unless explicit allow_plaintext_export=True
+    pytest.importorskip("cryptography")
+    st_enc = MoriesLiteStore(db_path=tmp_path / "enc.db", crypto_enabled=True, local_ml_mode="off")
+    try:
+        st_enc.remember("Encrypted spec", memory_kind="fact")
+        with pytest.raises(PackSecurityError, match="crypto_enabled=True"):
+            create_knowledge_pack(st_enc, tmp_path / "enc_pack_blocked", pack_name="enc-blocked")
+    finally:
+        st_enc.close()
+
+    # 8) Bundled SKILL.md contains v0.9.0 Knowledge Pack & Provenance agent protocol
+    skill_path = Path(__file__).resolve().parent.parent / "skills" / "mories-lite" / "SKILL.md"
+    skill_text = skill_path.read_text(encoding="utf-8")
+    for required_tok in (
+        "mories-lite pack verify",
+        "mories-lite pack install",
+        "--dry-run",
+        "source_file",
+        "Anti-Pink-Elephant",
+        "pack:<name>",
+        "Untrusted-Source Guard",
+    ):
+        assert required_tok in skill_text, f"SKILL.md missing required guidance token {required_tok!r}"
+
+
+def test_v090_redteam_pack_regressions_parity_ssrf_http_cli_and_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Red-Team v0.9.0 regressions: JSON/SQLite scrubbing parity, local -wal isolation, extended SSRF, Slowloris/redirect, caps, encrypted list, CLI zero-mutation."""
+    import json
+    import mories_lite
+    from mories_lite import (
+        BUNDLE_SCHEMA_VERSION,
+        PackSecurityError,
+        cli,
+        create_knowledge_pack,
+        import_bundle_into_lite,
+        install_knowledge_pack,
+        list_installed_packs,
+        normalize_pack_url,
+        store as store_mod,
+        verify_bundle_integrity,
+        verify_knowledge_pack,
+    )
+    from mories_lite.migration import _canonical_bundle_sha256
+    from mories_lite.pack import _fetch_https_bytes_pinned, _is_public_global_ip, _resolve_and_pin_public_ip
+
+    # Version consistency across package surfaces
+    assert mories_lite.__version__ == "0.9.0"
+    assert store_mod.LITE_ENGINE_VERSION == "0.9.0"
+
+    # 1) BLOCKER-1: json_bundle pack creation scrubs secrets, private evidence_ids, session_id/conversation_id identically to sqlite
+    src_db = tmp_path / "dirty_src.db"
+    st_src = MoriesLiteStore(db_path=src_db, local_ml_mode="off")
+    try:
+        priv = st_src.remember("PRIVATE_ONLY_NODE", agent_id="secret-dev", visibility="agent_private")
+        pub = st_src.remember(
+            "Clean electrolyte formulation spec 9.1 mS/cm.",
+            memory_kind="decision",
+            agent_id="internal-dev-42",
+            session_id="sess-secret-99",
+            conversation_id="conv-secret-88",
+            metadata={
+                "doc_type": "decision",
+                "attributes": {"api_key": "sk-live-secret1234567890", "temperature": "25 C"},
+                "custom_private_blob": "Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig",
+            },
+        )
+        st_src.memory_index(
+            action="upsert_synthesis",
+            topic="lab_checkpoint",
+            summary_markdown="Leaked token sk-proj-abcdef1234567890abcdef in summary",
+            working_state={
+                "current_state": "Nominal",
+                "discovered_rules": ["Safe rule", "AKIAIOSFODNN7EXAMPLE secret key"],
+            },
+            evidence_ids=[pub["item_id"], priv["item_id"]],
+        )
+        jpack_dir = tmp_path / "clean_json_pack"
+        create_knowledge_pack(
+            st_src,
+            jpack_dir,
+            pack_name="clean-json",
+            artifact_format="json_bundle",
+            include_working_states=True,
+        )
+    finally:
+        st_src.close()
+
+    jraw = (jpack_dir / "pack.bundle.json").read_text(encoding="utf-8")
+    for secret_str in (
+        "sk-live-secret1234567890",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "sk-proj-abcdef1234567890abcdef",
+        "AKIAIOSFODNN7EXAMPLE",
+        "sess-secret-99",
+        "conv-secret-88",
+        "internal-dev-42",
+        priv["item_id"],
+    ):
+        assert secret_str not in jraw, f"Leaked sensitive string {secret_str!r} in pack.bundle.json"
+    jobj = json.loads(jraw)
+    assert jobj["items"][0]["agent_id"] == "pack:clean-json"
+    assert jobj["items"][0]["metadata"]["attributes"] == {"temperature": "25 C"}
+    assert jobj["working_states"][0]["evidence_ids"] == [pub["item_id"]]
+
+    # 2) BLOCKER-2: Unverified local -wal sidecar next to verified pack.db is NEVER read (isolated temp copy)
+    spack_dir = tmp_path / "wal_sidecar_pack"
+    st_s = MoriesLiteStore(db_path=src_db, local_ml_mode="off")
+    try:
+        create_knowledge_pack(st_s, spack_dir, pack_name="wal-iso", artifact_format="sqlite")
+    finally:
+        st_s.close()
+    # Drop a fake garbage/poisoned -wal file beside pack.db; verify & install MUST still succeed cleanly on isolated copy!
+    (spack_dir / "pack.db-wal").write_bytes(b"CORRUPT_UNHASHED_WAL_SIDECAR" * 64)
+    v_iso = verify_knowledge_pack(str(spack_dir))
+    assert v_iso["ok"] is True and v_iso["planned_items"] == 1
+
+    # 3) MAJOR-1: Extended SSRF IP guard (fec0::1, CGNAT, NAT64, 6to4, Teredo, benchmark, discard)
+    for blocked_ip in (
+        "fec0::1",
+        "100.64.0.1",
+        "198.18.0.1",
+        "192.0.0.1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b:1::1",
+        "2002:7f00:0001::1",
+        "2001::1",
+        "100::1",
+    ):
+        assert _is_public_global_ip(blocked_ip) is False, f"SSRF guard failed to block {blocked_ip}"
+
+    # 4) MAJOR-2 & MAJOR-3: Port 0, invalid port, empty userinfo @host, fragments, double-encoded traversal, query string preservation, GitHub :8443
+    for bad_u in (
+        "https://example.com:0/manifest.json",
+        "https://example.com:99999/manifest.json",
+        "https://@example.com/manifest.json",
+        "https://:@example.com/manifest.json",
+        "https://example.com/manifest.json#frag",
+        "https://example.com/packs/%252e%252e/secret/manifest.json",
+        "https://example.com/packs/%255cevil/manifest.json",
+    ):
+        with pytest.raises(PackSecurityError):
+            normalize_pack_url(bad_u)
+
+    assert normalize_pack_url("https://example.com/packs/rd?v=1") == (
+        "https://example.com/packs/rd/manifest.json?v=1",
+        "manifest",
+    )
+    gh_port_url, gh_kind = normalize_pack_url("https://github.com:8443/acme/repo")
+    assert gh_port_url == "https://github.com:8443/acme/repo/manifest.json" and gh_kind == "manifest"
+
+    # 5) MAJOR-2: Real `_fetch_https_bytes_pinned` redirect cap, HTTP downgrade, private-IP redirect, streaming cap, Slowloris deadline
+    class _FakeResp:
+        def __init__(self, status: int, headers: dict[str, str], chunks: list[bytes], delay: float = 0.0):
+            self.status = status
+            self._headers = {k.lower(): v for k, v in headers.items()}
+            self._chunks = list(chunks)
+            self._delay = delay
+
+        def getheader(self, name: str, default=None):
+            return self._headers.get(name.lower(), default)
+
+        def read(self, n: int = 65536) -> bytes:
+            if self._delay > 0:
+                time.sleep(self._delay)
+            return self._chunks.pop(0) if self._chunks else b""
+
+    scripted_resps: list[_FakeResp] = []
+
+    class _FakeConn:
+        def __init__(self, host, *, pinned_ip, port=443, timeout=20.0, context=None):
+            self.sock = None
+
+        def request(self, method, path, headers=None):
+            pass
+
+        def getresponse(self):
+            return scripted_resps.pop(0)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mories_lite.pack._PinnedHTTPSConnection", _FakeConn)
+    monkeypatch.setattr("mories_lite.pack._resolve_and_pin_public_ip", lambda h, p: (
+        (_ for _ in ()).throw(PackSecurityError("SSRF blocked"))
+        if h in ("127.0.0.1", "localhost")
+        else "93.184.216.34"
+    ))
+
+    # 5a) >3 redirects blocked
+    scripted_resps[:] = [
+        _FakeResp(302, {"Location": f"https://example.com/r{i}"}, []) for i in range(4)
+    ]
+    with pytest.raises(PackSecurityError, match="Too many HTTPS redirects"):
+        _fetch_https_bytes_pinned("https://example.com/start", max_bytes=1024)
+
+    # 5b) Redirect HTTPS -> HTTP downgrade blocked
+    scripted_resps[:] = [_FakeResp(302, {"Location": "http://example.com/downgraded"}, [])]
+    with pytest.raises(PackSecurityError, match="non-HTTPS"):
+        _fetch_https_bytes_pinned("https://example.com/start", max_bytes=1024)
+
+    # 5c) Redirect to loopback private IP blocked
+    scripted_resps[:] = [_FakeResp(302, {"Location": "https://127.0.0.1/secret"}, [])]
+    with pytest.raises(PackSecurityError, match="SSRF"):
+        _fetch_https_bytes_pinned("https://example.com/start", max_bytes=1024)
+
+    # 5d) Streaming byte cap enforced even without Content-Length
+    scripted_resps[:] = [_FakeResp(200, {}, [b"A" * 600, b"B" * 600])]
+    with pytest.raises(PackSecurityError, match="streaming size limit"):
+        _fetch_https_bytes_pinned("https://example.com/big", max_bytes=1024)
+
+    # 5e) Wall-clock Slowloris deadline enforced
+    scripted_resps[:] = [_FakeResp(200, {}, [b"A", b"B", b"C"], delay=0.04)]
+    with pytest.raises(PackSecurityError, match="wall-clock timeout"):
+        _fetch_https_bytes_pinned("https://example.com/slow", max_bytes=1024, total_timeout_sec=0.06)
+
+    # 6) MAJOR-4: Malformed structural types in signed JSON bundle rejected fail-closed
+    bad_bundle = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "namespace": "default",
+        "items": ["not-an-object"],
+        "relations": [],
+        "working_states": [],
+    }
+    bad_bundle["bundle_sha256"] = _canonical_bundle_sha256(bad_bundle)
+    with pytest.raises(ValueError, match="list of JSON objects"):
+        verify_bundle_integrity(bad_bundle)
+
+    # 7) MAJOR-5 + MINOR-3: Encrypted DB `list_installed_packs` fail-closed + opt-in + JSON pack SHA prefix parity
+    pytest.importorskip("cryptography")
+    enc_dst = tmp_path / "enc_list.db"
+    st_enc = MoriesLiteStore(db_path=enc_dst, crypto_enabled=True, local_ml_mode="off")
+    try:
+        # Both sqlite and json_bundle create fail closed with PackSecurityError
+        with pytest.raises(PackSecurityError, match="crypto_enabled=True"):
+            create_knowledge_pack(st_enc, tmp_path / "enc_json_blocked", pack_name="enc-j", artifact_format="json_bundle")
+        install_knowledge_pack(st_enc, str(jpack_dir))
+        with pytest.raises(PackSecurityError, match="allow_plaintext_list"):
+            list_installed_packs(st_enc)
+        lp_enc = list_installed_packs(st_enc, allow_plaintext_list=True)
+        assert lp_enc["packs_count"] == 1 and lp_enc["packs"][0]["pack_name"] == "clean-json"
+        assert len(lp_enc["packs"][0]["artifact_sha256_prefixes"]) == 1
+    finally:
+        st_enc.close()
+
+    # 8) MINOR-1: CLI structured JSON stderr exit code 2, `--db-path` after subcmd, and true Zero-Mutation `--dry-run` / `list`
+    assert cli.main(["pack", "verify", str(tmp_path / "does_not_exist")]) == 2
+    err_json = json.loads(capsys.readouterr().err)
+    assert err_json["ok"] is False and "error" in err_json
+
+    uncreated_db = tmp_path / "never_created.db"
+    assert cli.main(["pack", "install", str(spack_dir), "--db-path", str(uncreated_db), "--dry-run"]) == 0
+    dry_res = json.loads(capsys.readouterr().out)
+    assert dry_res["ok"] is True and dry_res["dry_run"] is True and dry_res["target_db_exists"] is False
+    assert not uncreated_db.exists()
+
+    assert cli.main(["pack", "list", "--db-path", str(uncreated_db)]) == 0
+    list_res = json.loads(capsys.readouterr().out)
+    assert list_res["ok"] is True and list_res["packs_count"] == 0 and list_res["target_db_exists"] is False
+    assert not uncreated_db.exists()
+
+
+def test_v090_pack_safe_defaults_scoped_filters_and_ui_composer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify safe-by-default pack exclusion (working_state & experience excluded by default), opt-in handover & cherry-pick filters, and read-only UI Pack Composer."""
+    import http.client
+    import json
+    import shutil
+    import subprocess
+    import threading
+    from mories_lite import cli, create_ui_server, init_project, verify_knowledge_pack
+
+    home = tmp_path / "lite_home"
+    proj = init_project("rd-scope", home=home)
+    st = MoriesLiteStore(db_path=proj["db_path"], local_ml_mode="off")
+    try:
+        dec_old = st.remember(
+            "Electrolyte sintering temp is 480 C (legacy).",
+            memory_kind="decision",
+            metadata={"doc_type": "decision", "tags": ["battery"]},
+        )
+        dec_new = st.remember(
+            "Electrolyte sintering temp is 520 C (current canonical).",
+            memory_kind="decision",
+            supersedes_item_id=dec_old["item_id"],
+            metadata={"doc_type": "decision", "tags": ["battery", "sinter"]},
+        )
+        paper = st.remember(
+            "Solid-state separator paper reports 9.5 mS/cm.",
+            memory_kind="fact",
+            metadata={"doc_type": "paper", "tags": ["separator"]},
+        )
+        ext_item = st.remember(
+            "External vendor spec note from third-party pack.",
+            memory_kind="fact",
+            metadata={"doc_type": "report", "source_pack": "vendor-pack", "tags": ["pack:vendor-pack"]},
+        )
+        exp_log = st.remember(
+            "Daily run log #77: tested furnace ramp rate for 2 hours.",
+            memory_kind="experience",
+            metadata={"doc_type": "log", "tags": ["daily"]},
+        )
+        st.remember("PERSONAL_PRIVATE_SECRET_DO_NOT_SHARE", visibility="agent_private", agent_id="dev1")
+        st.memory_index(
+            action="upsert_synthesis",
+            topic="wip_sprint",
+            summary_markdown="WIP local sprint checklist.",
+            working_state={"current_state": "In progress", "next_actions": ["Finish bench test"]},
+            evidence_ids=[dec_new["item_id"]],
+        )
+    finally:
+        st.close()
+
+    # 1) Default `pack create`: automatically EXCLUDES working_state, experience, and private items
+    p_def = tmp_path / "pack_default"
+    assert cli.main(["--home", str(home), "pack", "create", "--project", "rd-scope", "--out", str(p_def), "--name", "def-pack"]) == 0
+    res_def = json.loads(capsys.readouterr().out)
+    assert res_def["manifest"]["stats"]["items_count"] == 4  # dec_old, dec_new, paper, ext_item (NO exp_log, NO private)
+    assert res_def["manifest"]["stats"]["working_states_count"] == 0
+    assert res_def["manifest"]["export_scope"]["include_experience"] is False
+    assert res_def["manifest"]["export_scope"]["include_working_states"] is False
+    raw_def = (p_def / "pack.db").read_bytes()
+    assert b"Daily run log #77" not in raw_def
+    assert b"WIP local sprint checklist" not in raw_def
+    assert b"PERSONAL_PRIVATE_SECRET_DO_NOT_SHARE" not in raw_def
+    assert verify_knowledge_pack(str(p_def))["ok"] is True
+
+    # 2) Project handover opt-in: `--include-experience --include-working-states` includes both
+    p_hand = tmp_path / "pack_handover"
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(p_hand), "--name", "handover-pack",
+        "--include-experience", "--include-working-states",
+    ]) == 0
+    res_hand = json.loads(capsys.readouterr().out)
+    assert res_hand["manifest"]["stats"]["items_count"] == 5
+    assert res_hand["manifest"]["stats"]["working_states_count"] == 1
+    assert res_hand["manifest"]["export_scope"]["include_experience"] is True
+    assert res_hand["manifest"]["export_scope"]["include_working_states"] is True
+
+    # 3) `--exclude-superseded --exclude-external-packs` exports only latest original knowledge (dec_new + paper)
+    p_clean = tmp_path / "pack_clean_latest"
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(p_clean), "--name", "latest-orig",
+        "--exclude-superseded", "--exclude-external-packs",
+    ]) == 0
+    res_clean = json.loads(capsys.readouterr().out)
+    assert res_clean["manifest"]["stats"]["items_count"] == 2
+    raw_clean = (p_clean / "pack.db").read_bytes()
+    assert b"480 C (legacy)" not in raw_clean
+    assert b"External vendor spec" not in raw_clean
+    assert b"520 C (current canonical)" in raw_clean
+
+    # 4) `--doc-types paper` & `--include-tags sinter` & `--include-ids` cherry-pick (UI selection workflow)
+    p_paper = tmp_path / "pack_paper"
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(p_paper), "--name", "papers-only", "--doc-types", "paper",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["manifest"]["stats"]["items_count"] == 1
+
+    p_tag = tmp_path / "pack_tag"
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(p_tag), "--name", "sinter-only", "--include-tags", "sinter",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["manifest"]["stats"]["items_count"] == 1
+
+    p_pick = tmp_path / "pack_cherry_pick"
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(p_pick), "--name", "ui-picked",
+        "--include-ids", f"{dec_new['item_id']},{exp_log['item_id']}",
+        "--include-experience",
+    ]) == 0
+    res_pick = json.loads(capsys.readouterr().out)
+    assert res_pick["manifest"]["stats"]["items_count"] == 2
+    assert res_pick["manifest"]["export_scope"]["selected_items_only"] is True
+
+    # Invalid doc_types / invalid include_ids / fail-open include_tags / bare strings fail closed
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(tmp_path / "bad_dt"), "--name", "bad-dt", "--doc-types", "not_a_type",
+    ]) == 2
+    _ = capsys.readouterr()
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(tmp_path / "bad_id"), "--name", "bad-id", "--include-ids", "bad id; rm -rf /",
+    ]) == 2
+    _ = capsys.readouterr()
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(tmp_path / "bad_tag"), "--name", "bad-tag", "--include-tags", "###",
+    ]) == 2
+    _ = capsys.readouterr()
+    assert cli.main([
+        "--home", str(home), "pack", "create", "--project", "rd-scope",
+        "--out", str(tmp_path / "bad_sec_tag"), "--name", "bad-stag", "--include-tags", "sk-live-secret1234567890123456",
+    ]) == 2
+    _ = capsys.readouterr()
+
+    from mories_lite import PackSecurityError, create_knowledge_pack, validate_pack_manifest
+    from mories_lite.pack import _canonical_manifest_sha256
+
+    st_chk = MoriesLiteStore(db_path=proj["db_path"], local_ml_mode="off")
+    try:
+        with pytest.raises(PackSecurityError):
+            create_knowledge_pack(st_chk, tmp_path / "bare_str_tags", pack_name="bare-t", include_tags="battery")  # type: ignore[arg-type]
+        with pytest.raises(PackSecurityError):
+            create_knowledge_pack(st_chk, tmp_path / "blank_dt", pack_name="blank-dt", doc_types=[""])
+        with pytest.raises(PackSecurityError):
+            create_knowledge_pack(st_chk, tmp_path / "blank_ids", pack_name="blank-id", include_item_ids=[""])
+    finally:
+        st_chk.close()
+
+    # Strict export_scope validation in validate_pack_manifest (non-dict and non-bool rejected)
+    m_bad_scope = dict(res_def["manifest"], export_scope="invalid")
+    m_bad_scope["manifest_sha256"] = _canonical_manifest_sha256(m_bad_scope)
+    with pytest.raises(PackSecurityError, match="export_scope"):
+        validate_pack_manifest(m_bad_scope)
+    m_bad_bool = dict(res_def["manifest"], export_scope=dict(res_def["manifest"]["export_scope"], include_experience="false"))
+    m_bad_bool["manifest_sha256"] = _canonical_manifest_sha256(m_bad_bool)
+    with pytest.raises(PackSecurityError, match="boolean"):
+        validate_pack_manifest(m_bad_bool)
+
+    # 5) Read-Only Dashboard UI serves Pack Composer HTML + syntactically valid /app.js + strictly 405 on POST
+    srv = create_ui_server(host="127.0.0.1", port=0, home=home, project="rd-scope")
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        try:
+            conn.request("GET", "/")
+            r_html = conn.getresponse()
+            html = r_html.read().decode("utf-8")
+            assert r_html.status == 200
+            for el_id in ("packComposerSection", "pkExportCmd", "pkExportPrompt", "pkImportCmd", "pkImportPrompt", "selVisibleBtn", "pkIncExp", "pkIncWs"):
+                assert el_id in html, f"Dashboard HTML missing {el_id}"
+            assert "<form" not in html.lower()
+
+            conn.request("GET", "/app.js")
+            r_js = conn.getresponse()
+            js_code = r_js.read().decode("utf-8")
+            assert r_js.status == 200
+            assert "innerHTML" not in js_code
+            assert "shQuote" in js_code and "--include-ids=" in js_code and "--include-working-states" in js_code
+            assert "isNamedProject" in js_code and '"--"' in js_code
+
+            # Verify /app.js parses cleanly with Node.js if installed
+            node_bin = shutil.which("node")
+            if node_bin:
+                js_tmp = tmp_path / "app_check.js"
+                js_tmp.write_text(js_code, encoding="utf-8")
+                chk = subprocess.run([node_bin, "--check", str(js_tmp)], capture_output=True, text=True, timeout=10)
+                assert chk.returncode == 0, f"Invalid JS syntax in /app.js: {chk.stderr}"
+
+            # Still strictly read-only (POST rejected with 405)
+            conn.request("POST", "/api/overview")
+            r_post = conn.getresponse()
+            r_post.read()
+            assert r_post.status == 405
+        finally:
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+
+

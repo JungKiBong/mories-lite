@@ -348,7 +348,7 @@ def _canonical_bundle_sha256(bundle: Mapping[str, Any]) -> str:
 
 
 def verify_bundle_integrity(bundle: Mapping[str, Any]) -> Dict[str, Any]:
-    """Fail-Closed verification of schema version and `bundle_sha256`."""
+    """Fail-Closed verification of schema version, structural types, resource caps, and `bundle_sha256`."""
     if not isinstance(bundle, Mapping):
         raise ValueError("Export bundle must be a JSON object")
     schema = str(bundle.get("schema_version") or "")
@@ -362,15 +362,64 @@ def verify_bundle_integrity(bundle: Mapping[str, Any]) -> Dict[str, Any]:
         raise ValueError(
             f"Bundle integrity check failed (bundle_sha256 mismatch: expected {computed[:16]}..., got {declared[:16]}...)"
         )
+    raw_items = bundle.get("items")
+    raw_rels = bundle.get("relations")
+    raw_ws = bundle.get("working_states")
+    items = [] if raw_items is None else raw_items
+    rels = [] if raw_rels is None else raw_rels
+    wss = [] if raw_ws is None else raw_ws
+    if not isinstance(items, list) or not all(isinstance(x, Mapping) for x in items):
+        raise ValueError("Invalid export bundle: 'items' must be a list of JSON objects")
+    if not isinstance(rels, list) or not all(isinstance(x, Mapping) for x in rels):
+        raise ValueError("Invalid export bundle: 'relations' must be a list of JSON objects")
+    if not isinstance(wss, list) or not all(isinstance(x, Mapping) for x in wss):
+        raise ValueError("Invalid export bundle: 'working_states' must be a list of JSON objects")
+    if len(items) > MAX_MERGE_ITEMS:
+        raise ValueError(f"Bundle exceeds max items limit ({MAX_MERGE_ITEMS})")
+    if len(rels) > MAX_MERGE_RELATIONS:
+        raise ValueError(f"Bundle exceeds max relations limit ({MAX_MERGE_RELATIONS})")
+    if len(wss) > 200:
+        raise ValueError("Bundle exceeds max working_states limit (200)")
     return {
         "ok": True,
         "schema_version": schema,
         "bundle_sha256": computed,
         "namespace": str(bundle.get("namespace") or "default"),
-        "items_count": len(bundle.get("items") or ()),
-        "relations_count": len(bundle.get("relations") or ()),
-        "working_states_count": len(bundle.get("working_states") or ()),
+        "items_count": len(items),
+        "relations_count": len(rels),
+        "working_states_count": len(wss),
     }
+
+
+def _read_regular_text_bounded(path: Path, *, max_bytes: int = MAX_MERGE_DB_BYTES) -> str:
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), open_flags)
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Non-regular file (FIFO/device/dir) forbidden: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds max size ({max_bytes} bytes): {path}")
+        fd_owned = False
+        chunks: List[bytes] = []
+        seen = 0
+        with os.fdopen(fd, "rb") as fh:
+            while True:
+                buf = fh.read(65536)
+                if not buf:
+                    break
+                seen += len(buf)
+                if seen > max_bytes:
+                    raise ValueError(f"File exceeds max size ({max_bytes} bytes): {path}")
+                chunks.append(buf)
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _load_bundle(bundle_or_path: Mapping[str, Any] | str | os.PathLike[str]) -> Dict[str, Any]:
@@ -380,7 +429,7 @@ def _load_bundle(bundle_or_path: Mapping[str, Any] | str | os.PathLike[str]) -> 
         src = _validate_safe_file_path(bundle_or_path, label="bundle_path")
         if not src.is_file():
             raise FileNotFoundError(f"Bundle file not found: {src}")
-        data = json.loads(src.read_text(encoding="utf-8"))
+        data = json.loads(_read_regular_text_bounded(src, max_bytes=MAX_MERGE_DB_BYTES))
     verify_bundle_integrity(data)
     return data
 
@@ -439,6 +488,7 @@ def import_bundle_into_lite(
     *,
     namespace: Optional[str] = None,
     source_pack: Optional[str] = None,
+    include_working_states: bool = True,
     run_audit: bool = False,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
@@ -451,8 +501,14 @@ def import_bundle_into_lite(
         # Shared external packs only import shared_local knowledge (never private drafts)
         items = [it for it in items if str(it.get("visibility") or "shared_local") == "shared_local"]
     items.sort(key=lambda x: (str(x.get("created_at") or ""), str(x.get("item_id") or "")))
+    for it in items:
+        if str(it.get("content") or "").strip().startswith(_ENC_PREFIX):
+            raise ValueError("Refusing to import encrypted ciphertext (ENC_V1:) from bundle")
     relations = list(bundle.get("relations") or [])
-    working_states = list(bundle.get("working_states") or [])
+    working_states = list(bundle.get("working_states") or []) if include_working_states else []
+    for ws in working_states:
+        if str(ws.get("summary_markdown") or "").startswith(_ENC_PREFIX):
+            raise ValueError("Refusing to import encrypted working_state ciphertext (ENC_V1:) from bundle")
 
     if dry_run:
         return {
@@ -477,7 +533,11 @@ def import_bundle_into_lite(
         if content.startswith(_ENC_PREFIX):
             raise ValueError("Refusing to import encrypted ciphertext (ENC_V1:) from bundle")
         meta = _sanitize_imported_metadata(
-            it.get("metadata"), orig_id=orig_id, source_pack=pack_norm, strict_untrusted=bool(pack_norm)
+            it.get("metadata"),
+            orig_id=orig_id,
+            source_pack=pack_norm,
+            source_db_sha256=(bundle["bundle_sha256"] if pack_norm else None),
+            strict_untrusted=bool(pack_norm),
         )
         kind = str(it.get("memory_kind") or "fact").strip().lower()
         if kind not in ALLOWED_MEMORY_KINDS:
@@ -513,12 +573,15 @@ def import_bundle_into_lite(
             relations_skipped += 1
             continue
         try:
+            clean_reason = _strip_ctrl(str(rel.get("reason") or ""))[:200] or None
+            if clean_reason and _SENSITIVE_VALUE_RE.search(clean_reason):
+                clean_reason = None
             rres = store.link_relation(
                 source_id=src,
                 target_id=tgt,
                 rel_type=rtype,
                 namespace=target_ns,
-                reason=rel.get("reason"),
+                reason=clean_reason,
             )
             if not rres.get("already_active"):
                 relations_linked += 1
@@ -527,7 +590,12 @@ def import_bundle_into_lite(
 
     ws_restored = 0
     for ws in working_states:
-        mapped_eids = [id_map[e] for e in (ws.get("evidence_ids") or []) if e in id_map]
+        raw_eids = ws.get("evidence_ids")
+        mapped_eids = (
+            [id_map[e] for e in raw_eids if isinstance(e, str) and e in id_map]
+            if isinstance(raw_eids, list)
+            else []
+        )
         raw_topic = _strip_ctrl(str(ws.get("topic") or ""))
         if not raw_topic:
             continue

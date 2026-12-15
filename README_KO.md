@@ -87,7 +87,16 @@ Mem0, Zep/Graphiti, Letta, LLM-Wiki 같은 기존 에이전트 메모리 도구�
 
 ---
 
-## `v0.8.0` 신규 기능: 공유 지식팩 병합 (`merge-db`) & 로컬 읽기 전용 대시보드 (`ui`)
+## `v0.9.0` 신규 기능: 공유 지식팩 표준 (`mories-lite pack`) & 에이전트 자동 설치 스킬
+
+- **원커맨드 GitHub / HTTPS / 로컬 지식팩 표준 (`mories-lite pack`)**: 팀·연구자가 GitHub에 `manifest.json` + `pack.db`(또는 `pack.bundle.json`) + `README.md` 형태로 지식팩을 올려두면, 로컬 AI 에이전트가 주소 하나로 안전하게 검증·설치할 수 있는 표준 포맷(`mories.knowledge_pack.v1`)을 제공합니다.
+  - `mories-lite pack create`: `active` + `shared_local` 정본 지식(`decision`/`fact`/`synthesis`)만 선별해 새 `VACUUM` 단일 파일 `pack.db`(개인 DB·private·삭제 잔여 데이터·WAL 사이드카 0바이트, **기본값에서 `working_state` 작업기억과 `experience` 일지 자동 제외**, 암호화 DB 기본 차단)와 SHA-256 봉인 `manifest.json`·`README.md`를 생성합니다. 프로젝트 이력/인수인계나 선택 공유 시 `--include-experience`, `--include-working-states`, `--exclude-superseded`, `--exclude-external-packs`, `--doc-types`, `--include-tags`, `--include-ids`로 정밀 선택할 수 있습니다.
+  - **로컬 대시보드(`mories-lite ui`) 지식 선택 내보내기/불러오기 빌더**: 대시보드의 완전 읽기 전용 보안(쓰기 API 0개·CSRF 0%)을 유지한 채, 사람이 화면에서 원하는 기억을 체크박스·필터로 고르면 단일 따옴표 이스케이프 CLI 명령어와 **에이전트 지시 프롬프트**를 1클릭 생성·복사해 에이전트가 안전하게 내보내기(`pack create`)·불러오기(`pack verify` → `--dry-run` → `pack install`)를 수행하게 할 수 있습니다.
+  - `mories-lite pack verify <github-url-or-path>` & `mories-lite pack install <github-url-or-path>`: GitHub 저장소/트리/파일 URL과 HTTPS `manifest.json`/`.bundle.json`, SHA-256 고정 `.db` URL을 지원하며 **HTTPS 전용**, **공인 IP 고정 SSRF·DNS 리바인딩 차단**, **리다이렉트 검증**, **스트리밍 용량 제한**, **`manifest_sha256` + `artifact.sha256` + `size_bytes` 무결성 검증**, **`--dry-run` 미리보기**, `pack:<이름>` 출처 태깅 및 설치 후 0-LLM 모순 감사를 자동 수행합니다.
+  - `mories-lite pack list`: 현재 DB에 설치된 외부 지식팩 목록과 항목·문서 유형 통계를 조회합니다.
+- **번들 [`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md) `v0.9.0` 업그레이드**: Claude Code·Codex·Cursor·Antigravity가 GitHub 지식팩 주소를 받았을 때의 표준 절차(`pack verify` → `--dry-run` → `pack install` → 모순 보고), `tag="pack:..."`/`doc_type`/`expand_hops` 그래프 검색, `source_file:line_start-line_end` 출처 필수 인용 규칙을 내장했습니다.
+
+## `v0.8.0`: 공유 `.db` 병합 (`merge-db`) & 로컬 읽기 전용 대시보드 (`ui`)
 
 - **안전한 `.db` · JSON 지식팩 공유/병합 (`merge-db`, `import --source-pack`)**: 회사·동료의 Mories Lite `.db` 파일을 **완전 읽기 전용**(`?mode=ro`, `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`, `shared_local` 전용, 암호화 소스 DB 차단)으로 열어 `SUPERSEDES`/`CONTRADICTS`/`RELATED_TO` 관계와 함께 멱등 병합합니다. 모든 항목에 `source_pack`·`pack:<이름>` 태그·원본 DB SHA-256 출처를 자동 부착하고 `working_state`는 `pack/<이름>/...`로 격리하며, 병합 직후 내 기존 결정문과의 모순 여부를 0-LLM `audit`으로 자동 점검합니다.
 - **로컬 메모리 현황 대시보드 & 실시간 검색 UI (`mories-lite ui`)**: 외부 CDN·의존성 0개의 순수 stdlib 로컬 웹 화면(`127.0.0.1` 루프백 전용, `GET`/`HEAD` 읽기 전용, DNS 리바인딩 `Host` 차단, 엄격한 CSP, `textContent` DOM 렌더링, 암호화 DB 기본 차단)으로 프로젝트별 KPI·문서 유형·공유 팩·0-LLM 모순 현황과 한·영 BM25 검색(`doc_type`/`tag`/`C3`/`expand_hops=1..2` 연관 그래프 및 출처 카드)을 한눈에 조회할 수 있습니다.
@@ -140,14 +149,18 @@ mories-lite wiki-export --project my-app --out ./memory-wiki --include-supersede
 mories-lite promote <item_id> --from-project my-app
 mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# 4) 0-LLM 마이그레이션 · 공유 지식팩 병합 · 로컬 대시보드 UI (`v0.7.0`–`v0.8.0`)
+# 4) 0-LLM 마이그레이션 · 공유 지식팩 표준 (`v0.9.0`) · 로컬 대시보드 UI
 mories-lite import-wiki --dir ./my-obsidian-wiki --project my-app --dry-run
 mories-lite pipeline --from-wiki ./my-rd-docs --profile rd --project my-rd --wiki-out ./clean-wiki --graph-out ./rd_graph.cypher
 mories-lite import-wiki --dir ./CLAUDE.md --profile claude-md --project my-app
 mories-lite import-graph --in ./neo4j_apoc.jsonl --project my-app
 mories-lite export-graph --project my-app --format cypher --out ./mories_graph.cypher
+mories-lite pack create --out ./dist/company-rd-pack --name company-rd --project my-rd --title "Company R&D Pack"
+mories-lite pack verify https://github.com/your-org/company-rd-pack
+mories-lite pack install https://github.com/your-org/company-rd-pack --project my-rd --dry-run
+mories-lite pack install https://github.com/your-org/company-rd-pack --project my-rd
+mories-lite pack list --project my-rd
 mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd --dry-run
-mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd
 mories-lite ui --project my-rd --port 18480 --open
 
 # 5) 0-토큰 Pull 훅 CLI (별도 mories_event_hooks.sqlite3 버스) & 1-커맨드 Full 승급
