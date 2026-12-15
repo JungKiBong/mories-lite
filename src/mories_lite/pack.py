@@ -625,7 +625,7 @@ def _fetch_https_bytes_pinned(
                 req_path,
                 headers={
                     "Host": parsed.netloc,
-                    "User-Agent": "mories-lite-pack/0.9.0",
+                    "User-Agent": "mories-lite-pack/0.9.1",
                     "Accept": "application/octet-stream, application/json;q=0.9",
                     "Accept-Encoding": "identity",
                     "Connection": "close",

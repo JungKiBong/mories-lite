@@ -57,7 +57,7 @@ When the user explicitly gives you a GitHub repo URL, `manifest.json` URL, `.db`
 ## 5. End-of-Milestone Hygiene, Migration & Human-Readable Views
 1. Checkpoint concise positive-only synthesis + structured `working_state` via `mories_lite_index(action="upsert_synthesis", topic=..., summary_markdown=..., working_state=...)`.
 2. Run 0-LLM conflict hygiene via `mories_lite_index(action="audit", auto_link=True)` (non-destructive; surfaces `CONFLICT_HOLD` without auto-mutating active records).
-3. Ingest existing Markdown/R&D folders or Obsidian vaults with zero LLM cost via `mories-lite pipeline --from-wiki <dir> --profile rd --project <slug>`.
+3. Ingest existing Obsidian vaults, LLM-Wiki folders, R&D Markdown/TXT directories, or offline Neo4j/GraphML dumps with zero LLM cost via `mories-lite pipeline --from-wiki='<dir>' --profile='obsidian|llm-wiki|rd|claude-md' --project='<slug>'` (users can preview folders and generate exact commands/prompts in the read-only `mories-lite ui` **Migrate Docs / Vault** tab).
 4. Render a browseable Markdown folder via `mories_lite_index(action="wiki_export", out_dir="./memory-wiki")` or launch the read-only local dashboard via `mories-lite ui --project <slug>`.
 
 ## 6. Multi-Agent & Privacy Rules

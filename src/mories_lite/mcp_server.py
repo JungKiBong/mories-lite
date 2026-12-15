@@ -14,7 +14,7 @@ from fastmcp import FastMCP
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",

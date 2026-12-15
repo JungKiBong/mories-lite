@@ -2842,8 +2842,8 @@ def test_v090_redteam_pack_regressions_parity_ssrf_http_cli_and_caps(
     from mories_lite.pack import _fetch_https_bytes_pinned, _is_public_global_ip, _resolve_and_pin_public_ip
 
     # Version consistency across package surfaces
-    assert mories_lite.__version__ == "0.9.0"
-    assert store_mod.LITE_ENGINE_VERSION == "0.9.0"
+    assert mories_lite.__version__ == "0.9.1"
+    assert store_mod.LITE_ENGINE_VERSION == "0.9.1"
 
     # 1) BLOCKER-1: json_bundle pack creation scrubs secrets, private evidence_ids, session_id/conversation_id identically to sqlite
     src_db = tmp_path / "dirty_src.db"
@@ -3234,7 +3234,12 @@ def test_v090_pack_safe_defaults_scoped_filters_and_ui_composer(
             r_html = conn.getresponse()
             html = r_html.read().decode("utf-8")
             assert r_html.status == 200
-            for el_id in ("packComposerSection", "pkExportCmd", "pkExportPrompt", "pkImportCmd", "pkImportPrompt", "selVisibleBtn", "pkIncExp", "pkIncWs"):
+            for el_id in (
+                "packComposerSection", "pkExportCmd", "pkExportPrompt",
+                "pkImportCmd", "pkImportPrompt", "selVisibleBtn", "pkIncExp", "pkIncWs",
+                "tabMigrateBtn", "packMigratePane", "migSrc", "migPickBtn", "migDirPicker",
+                "migProfile", "migCmd", "migPrompt",
+            ):
                 assert el_id in html, f"Dashboard HTML missing {el_id}"
             assert "<form" not in html.lower()
 
@@ -3245,6 +3250,7 @@ def test_v090_pack_safe_defaults_scoped_filters_and_ui_composer(
             assert "innerHTML" not in js_code
             assert "shQuote" in js_code and "--include-ids=" in js_code and "--include-working-states" in js_code
             assert "isNamedProject" in js_code and '"--"' in js_code
+            assert "handlePickedFolderFiles" in js_code and "updateMigrateCommands" in js_code and "--from-wiki=" in js_code
 
             # Verify /app.js parses cleanly with Node.js if installed
             node_bin = shutil.which("node")

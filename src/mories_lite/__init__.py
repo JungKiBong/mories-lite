@@ -81,7 +81,7 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 __all__ = [
     "ALLOWED_UI_HOSTS",

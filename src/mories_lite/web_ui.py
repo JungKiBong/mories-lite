@@ -448,11 +448,12 @@ _DASHBOARD_HTML = """<!doctype html>
   </section>
 
   <section class="card" style="margin-bottom:16px;" id="packComposerSection">
-    <h2>Knowledge Pack Share &amp; Import (Human Selects &rarr; Agent Executes)</h2>
-    <div class="sub" style="margin-bottom:10px;">Dashboard stays strictly Read-Only (zero write endpoints). Select items or filters here, then copy the verified CLI command or Agent prompt.</div>
+    <h2>Knowledge Pack Share, Import &amp; Vault Migration (Human Selects &rarr; Agent Executes)</h2>
+    <div class="sub" style="margin-bottom:10px;">Dashboard stays strictly Read-Only (zero write endpoints). Select items, packs, or local Obsidian / LLM-Wiki / R&amp;D folders here, then copy the verified CLI command or Agent prompt.</div>
     <div class="tabs">
       <button class="tab-btn active" id="tabExportBtn" type="button">Export Pack (pack create)</button>
       <button class="tab-btn" id="tabImportBtn" type="button">Import Pack (pack verify / install)</button>
+      <button class="tab-btn" id="tabMigrateBtn" type="button">Migrate Docs / Vault (Obsidian · LLM-Wiki · R&amp;D)</button>
     </div>
 
     <div id="packExportPane">
@@ -540,6 +541,74 @@ _DASHBOARD_HTML = """<!doctype html>
           <button id="copyImportPromptBtn" type="button">Copy Agent Prompt</button>
         </div>
         <pre class="cmd-box" id="pkImportPrompt"></pre>
+      </div>
+    </div>
+
+    <div id="packMigratePane" style="display:none;">
+      <div class="pack-grid">
+        <div class="pack-field" style="grid-column: span 2;">
+          <label for="migSrc">Obsidian Vault / LLM-Wiki / R&amp;D Folder Path (or Neo4j Graph File)</label>
+          <div class="controls">
+            <input id="migSrc" type="text" style="flex:1; min-width:220px;" placeholder="./my-obsidian-vault or /Users/you/Documents/Vault" />
+            <button class="secondary" id="migPickBtn" type="button">Pick Local Folder (Preview)</button>
+            <input id="migDirPicker" type="file" webkitdirectory multiple style="display:none;" />
+          </div>
+        </div>
+        <div class="pack-field">
+          <label for="migProfile">Source Structure / Profile</label>
+          <select id="migProfile">
+            <option value="obsidian" selected>obsidian (Obsidian Vault · [[WikiLink]] · YAML)</option>
+            <option value="llm-wiki">llm-wiki (LLM-Wiki · index.md · structured notes)</option>
+            <option value="rd">rd (R&amp;D / General .md/.txt · tables · LaTeX · citations)</option>
+            <option value="claude-md">claude-md (CLAUDE.md / AGENTS.md -> blocked_paths)</option>
+            <option value="neo4j-graph">neo4j-graph (Offline Neo4j APOC JSONL / GraphML)</option>
+          </select>
+        </div>
+        <div class="pack-field">
+          <label for="migKind">Default memory_kind</label>
+          <select id="migKind">
+            <option value="fact" selected>fact (default knowledge)</option>
+            <option value="decision">decision (canonical specs/rules)</option>
+            <option value="experience">experience (logs/history)</option>
+          </select>
+        </div>
+        <div class="pack-field">
+          <label for="migWikiOut">Optional Clean Wiki Output Dir (--wiki-out)</label>
+          <input id="migWikiOut" type="text" placeholder="e.g. ./clean-memory-wiki" />
+        </div>
+        <div class="pack-field">
+          <label for="migGraphOut">Optional Graph Export File (--graph-out)</label>
+          <input id="migGraphOut" type="text" placeholder="e.g. ./knowledge_graph.cypher" />
+        </div>
+        <div class="pack-field">
+          <label for="migGraphFmt">Graph Export Format</label>
+          <select id="migGraphFmt">
+            <option value="cypher" selected>cypher (.cypher)</option>
+            <option value="graphml">graphml (.graphml)</option>
+            <option value="jsonld">jsonld (.jsonld)</option>
+          </select>
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input id="migDry" type="checkbox" checked /> Run <code>--dry-run</code> scan first (Recommended)</label>
+        <label><input id="migAutoRel" type="checkbox" checked /> Auto-link <code>RELATED_TO</code> graph edges</label>
+        <label><input id="migAutoConflict" type="checkbox" /> Auto-link <code>CONTRADICTS</code> edges on 0-LLM conflicts (<code>--auto-link</code>)</label>
+      </div>
+      <div id="migPickInfo" class="muted"></div>
+      <div id="migWarn" class="warn-text"></div>
+      <div class="cmd-wrap">
+        <div class="cmd-head">
+          <span class="sub">Generated 0-LLM Migration Commands</span>
+          <button class="secondary" id="copyMigCmdBtn" type="button">Copy CLI</button>
+        </div>
+        <pre class="cmd-box" id="migCmd"></pre>
+      </div>
+      <div class="cmd-wrap">
+        <div class="cmd-head">
+          <span class="sub">Agent Instruction Prompt (paste to Claude Code / Codex / Cursor)</span>
+          <button id="copyMigPromptBtn" type="button">Copy Agent Prompt</button>
+        </div>
+        <pre class="cmd-box" id="migPrompt"></pre>
       </div>
     </div>
   </section>
@@ -764,6 +833,123 @@ _DASHBOARD_JS = """(function() {
       "3. Report any 0-LLM conflicts detected against my existing local decisions without overwriting them."
     ];
     el("pkImportPrompt").textContent = promptLines.join("\\n");
+  }
+
+  function updateMigrateCommands() {
+    const src = stripCtrl(el("migSrc").value);
+    const prof = el("migProfile").value || "obsidian";
+    const kind = el("migKind").value || "fact";
+    const wikiOut = stripCtrl(el("migWikiOut").value);
+    const graphOut = stripCtrl(el("migGraphOut").value);
+    const graphFmt = el("migGraphFmt").value || "cypher";
+    const doDry = Boolean(el("migDry").checked);
+    const autoRel = Boolean(el("migAutoRel").checked);
+    const autoConf = Boolean(el("migAutoConflict").checked);
+    const pinnedDbMode = Boolean(currentProject && !isNamedProject(currentProject));
+
+    const warns = [];
+    if (src && src.includes("..")) {
+      warns.push("Path traversal ('..') is rejected fail-closed by Mories Lite; use a clean absolute or relative path.");
+    }
+    if (pinnedDbMode) {
+      warns.push("Dashboard is viewing a pinned/custom DB path; insert --db-path='<your-db-path>' right after 'mories-lite'.");
+    }
+    el("migWarn").textContent = warns.join(" ");
+
+    const effectiveSrc = src || (prof === "neo4j-graph" ? "./neo4j_apoc.jsonl" : (prof === "claude-md" ? "./CLAUDE.md" : "./my-obsidian-vault"));
+    let baseParts;
+    if (prof === "neo4j-graph") {
+      baseParts = ["mories-lite", "import-graph", "--in=" + shQuote(effectiveSrc)];
+      if (isNamedProject(currentProject)) baseParts.push("--project=" + shQuote(currentProject));
+      if (kind !== "fact") baseParts.push("--default-kind=" + shQuote(kind));
+      if (autoRel) baseParts.push("--auto-link-related");
+      if (autoConf) baseParts.push("--auto-link");
+    } else {
+      baseParts = ["mories-lite", "pipeline", "--from-wiki=" + shQuote(effectiveSrc), "--profile=" + shQuote(prof)];
+      if (isNamedProject(currentProject)) baseParts.push("--project=" + shQuote(currentProject));
+      if (kind !== "fact") baseParts.push("--default-kind=" + shQuote(kind));
+      if (!autoRel) baseParts.push("--no-auto-link-related");
+      if (autoConf) baseParts.push("--auto-link");
+      if (wikiOut) baseParts.push("--wiki-out=" + shQuote(wikiOut));
+      if (graphOut) {
+        baseParts.push("--graph-out=" + shQuote(graphOut));
+        if (graphFmt !== "cypher") baseParts.push("--graph-format=" + shQuote(graphFmt));
+      }
+    }
+
+    const dryCmd = baseParts.concat(["--dry-run"]).join(" ");
+    const liveCmd = baseParts.join(" ");
+    el("migCmd").textContent = doDry ? (dryCmd + "\\n" + liveCmd) : liveCmd;
+
+    const targetLabel = isNamedProject(currentProject) ? currentProject : (pinnedDbMode ? "your pinned DB" : "personal");
+    const promptLines = [
+      "Migrate local knowledge from " + shQuote(effectiveSrc) + " (profile: " + prof + ") into Mories Lite project " + targetLabel + " (0-LLM):",
+      "1. Run dry-run preview first:",
+      "    " + dryCmd,
+      "2. Show me the scanned file/item/tag/relation counts, then run the live migration:",
+      "    " + liveCmd,
+      "3. Report the imported item count, RELATED_TO graph edges created, and any 0-LLM conflicts detected."
+    ];
+    el("migPrompt").textContent = promptLines.join("\\n");
+  }
+
+  function handlePickedFolderFiles(fileList) {
+    if (!fileList || !fileList.length) return;
+    const MAX_PREVIEW_FILES = 5000;
+    const totalFiles = fileList.length;
+    const scanLimit = Math.min(totalFiles, MAX_PREVIEW_FILES);
+    let folderName = "";
+    let firstGraphRel = "";
+    let mdCount = 0;
+    let txtCount = 0;
+    let graphCount = 0;
+    let hasObsidian = false;
+    let hasLlmWiki = false;
+    let hasRdHints = false;
+    let hasClaudeMd = false;
+    for (let i = 0; i < scanLimit; i++) {
+      const f = fileList[i];
+      if (!f) continue;
+      const rel = stripCtrl(f.webkitRelativePath || f.name || "");
+      if (!rel) continue;
+      const segs = rel.split("/").filter(Boolean);
+      if (segs.some((s) => s === "..")) continue;
+      if (!folderName && segs.length >= 1 && segs[0] !== ".") folderName = segs[0];
+      const low = rel.toLowerCase();
+      if (low.includes("/.obsidian/") || segs.includes(".obsidian")) hasObsidian = true;
+      if (low.endsWith("/index.md") || low.includes("/wiki/") || low.includes("/concepts/") || low.includes("/entities/")) hasLlmWiki = true;
+      if (low.includes("/papers/") || low.includes("/patents/") || low.includes("/reports/")) hasRdHints = true;
+      const base = (segs[segs.length - 1] || "").toLowerCase();
+      if (base === "claude.md" || base === "agents.md") hasClaudeMd = true;
+      if (base.endsWith(".md") || base.endsWith(".markdown")) mdCount += 1;
+      else if (base.endsWith(".txt")) txtCount += 1;
+      else if (base.endsWith(".jsonl") || base.endsWith(".graphml")) {
+        graphCount += 1;
+        if (!firstGraphRel) firstGraphRel = segs.join("/");
+      }
+    }
+    let suggested = "obsidian";
+    if (hasObsidian) suggested = "obsidian";
+    else if (hasLlmWiki) suggested = "llm-wiki";
+    else if (hasRdHints || (txtCount > 0 && mdCount === 0)) suggested = "rd";
+    else if (mdCount === 0 && graphCount > 0) suggested = "neo4j-graph";
+    else if (hasClaudeMd && mdCount <= 2) suggested = "claude-md";
+    else if (txtCount > 0) suggested = "rd";
+
+    el("migProfile").value = suggested;
+    if (suggested === "neo4j-graph" && firstGraphRel) {
+      el("migSrc").value = "./" + firstGraphRel;
+    } else if (folderName && folderName !== "." && folderName !== "..") {
+      el("migSrc").value = "./" + folderName;
+    }
+    const sampleNote = totalFiles > MAX_PREVIEW_FILES
+      ? (" (sampled first " + MAX_PREVIEW_FILES + " of " + totalFiles + " files)")
+      : "";
+    el("migPickInfo").textContent =
+      "Previewed local folder '" + (folderName || "selected") + "' (client-side only, 0 bytes uploaded" + sampleNote + "): " +
+      mdCount + " Markdown, " + txtCount + " TXT, " + graphCount + " graph files · Suggested profile: " + suggested +
+      ". (Browsers hide full OS parent paths — edit the path above if this folder is outside your current working directory.)";
+    updateMigrateCommands();
   }
 
   function initDocTypeChips() {
@@ -998,6 +1184,7 @@ _DASHBOARD_JS = """(function() {
     }
     updatePackExportCommands();
     updatePackImportCommands();
+    updateMigrateCommands();
   }
 
   async function runSearch() {
@@ -1058,6 +1245,7 @@ _DASHBOARD_JS = """(function() {
     selectedItems.clear();
     updateSelectionUI();
     updatePackImportCommands();
+    updateMigrateCommands();
     if (el("qInput").value.trim()) { loadOverview().then(runSearch); } else { loadOverview(); }
   });
   el("refreshBtn").addEventListener("click", () => { loadOverview(); if (el("qInput").value.trim()) runSearch(); });
@@ -1083,18 +1271,21 @@ _DASHBOARD_JS = """(function() {
     if (el("qInput").value.trim()) { runSearch(); } else { loadOverview(); }
   });
 
-  el("tabExportBtn").addEventListener("click", () => {
-    el("tabExportBtn").classList.add("active");
-    el("tabImportBtn").classList.remove("active");
-    el("packExportPane").style.display = "block";
-    el("packImportPane").style.display = "none";
-  });
-  el("tabImportBtn").addEventListener("click", () => {
-    el("tabImportBtn").classList.add("active");
-    el("tabExportBtn").classList.remove("active");
-    el("packExportPane").style.display = "none";
-    el("packImportPane").style.display = "block";
-  });
+  function activateComposerTab(which) {
+    const map = [
+      ["export", "tabExportBtn", "packExportPane"],
+      ["import", "tabImportBtn", "packImportPane"],
+      ["migrate", "tabMigrateBtn", "packMigratePane"],
+    ];
+    map.forEach(([key, btnId, paneId]) => {
+      const on = key === which;
+      el(btnId).classList.toggle("active", on);
+      el(paneId).style.display = on ? "block" : "none";
+    });
+  }
+  el("tabExportBtn").addEventListener("click", () => activateComposerTab("export"));
+  el("tabImportBtn").addEventListener("click", () => activateComposerTab("import"));
+  el("tabMigrateBtn").addEventListener("click", () => activateComposerTab("migrate"));
 
   ["pkName", "pkOut", "pkFmt", "pkTitle", "pkIncTags", "pkIncExp", "pkIncWs", "pkExSup", "pkExExt"].forEach((id) => {
     el(id).addEventListener("input", updatePackExportCommands);
@@ -1104,15 +1295,27 @@ _DASHBOARD_JS = """(function() {
     el(id).addEventListener("input", updatePackImportCommands);
     el(id).addEventListener("change", updatePackImportCommands);
   });
+  ["migSrc", "migProfile", "migKind", "migWikiOut", "migGraphOut", "migGraphFmt", "migDry", "migAutoRel", "migAutoConflict"].forEach((id) => {
+    el(id).addEventListener("input", updateMigrateCommands);
+    el(id).addEventListener("change", updateMigrateCommands);
+  });
+  el("migPickBtn").addEventListener("click", () => el("migDirPicker").click());
+  el("migDirPicker").addEventListener("change", (e) => {
+    handlePickedFolderFiles(e.target.files);
+    e.target.value = "";
+  });
 
   el("copyExportCmdBtn").addEventListener("click", () => copyTextToClipboard(el("pkExportCmd").textContent, el("copyExportCmdBtn")));
   el("copyExportPromptBtn").addEventListener("click", () => copyTextToClipboard(el("pkExportPrompt").textContent, el("copyExportPromptBtn")));
   el("copyImportCmdBtn").addEventListener("click", () => copyTextToClipboard(el("pkImportCmd").textContent, el("copyImportCmdBtn")));
   el("copyImportPromptBtn").addEventListener("click", () => copyTextToClipboard(el("pkImportPrompt").textContent, el("copyImportPromptBtn")));
+  el("copyMigCmdBtn").addEventListener("click", () => copyTextToClipboard(el("migCmd").textContent, el("copyMigCmdBtn")));
+  el("copyMigPromptBtn").addEventListener("click", () => copyTextToClipboard(el("migPrompt").textContent, el("copyMigPromptBtn")));
 
   initDocTypeChips();
   updatePackExportCommands();
   updatePackImportCommands();
+  updateMigrateCommands();
   loadOverview();
 })();
 """
