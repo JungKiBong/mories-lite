@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mories Lite CLI (`init | status | doctor | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | import-wiki | import-graph | export-graph | pipeline | calibrate | export | import | migrate | serve`)."""
+"""Mories Lite CLI (`init | status | doctor | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | import-wiki | import-graph | export-graph | pipeline | merge-db | ui | calibrate | export | import | migrate | serve`)."""
 from __future__ import annotations
 
 import argparse
@@ -29,9 +29,11 @@ from .local_ml import _resolve_hf_local_snapshot
 from .migration import (
     export_bundle_to_file,
     import_bundle_into_lite,
+    merge_lite_db,
     migrate_bundle_to_full,
 )
 from .pipeline import run_migration_pipeline
+from .web_ui import create_ui_server
 from .projects import (
     bind_directory,
     init_project,
@@ -247,11 +249,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_exp.add_argument("--include-revoked", action="store_true", help="Include revoked items in export bundle")
     p_exp.add_argument("--allow-plaintext-export", action="store_true", help="Permit decrypted export from crypto DB")
 
-    p_imp = sub.add_parser("import", help="Idempotently import a SHA-256-sealed JSON bundle into Mories Lite")
+    p_imp = sub.add_parser("import", help="Idempotently import a SHA-256-sealed JSON bundle (knowledge pack) into Mories Lite")
     p_imp.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_imp.add_argument("--in", dest="in_path", required=True, help="Input bundle JSON file path")
     p_imp.add_argument("--namespace", default="", help="Optional target namespace override")
+    p_imp.add_argument("--source-pack", default="", help="Optional provenance pack tag (e.g. company-rd, alice-battery)")
+    p_imp.add_argument("--audit", action="store_true", help="Run post-import 0-LLM conflict audit against local knowledge")
     p_imp.add_argument("--dry-run", action="store_true", help="Verify bundle and print import plan without writing")
+
+    p_mdb = sub.add_parser("merge-db", help="Safely merge another Mories Lite `.db` file (read-only) as a tagged knowledge pack")
+    p_mdb.add_argument("--from", dest="source_db", required=True, help="Source Mories Lite `.db` file path (opened strictly read-only)")
+    p_mdb.add_argument("--project", dest="cmd_project", default="", help="Target project slug override")
+    p_mdb.add_argument("--source-namespace", default="default", help="Source namespace (default: default)")
+    p_mdb.add_argument("--namespace", default="", help="Target namespace override (default: same as source)")
+    p_mdb.add_argument("--source-pack", default="", help="Pack provenance tag (defaults to source filename stem)")
+    p_mdb.add_argument("--no-working-states", action="store_true", help="Skip importing working_state checkpoints")
+    p_mdb.add_argument("--no-audit", action="store_true", help="Skip post-merge 0-LLM conflict audit")
+    p_mdb.add_argument("--dry-run", action="store_true", help="Plan merge without writing")
+
+    p_ui = sub.add_parser("ui", help="Launch loopback-only read-only local memory dashboard & search UI (zero external deps)")
+    p_ui.add_argument("--project", dest="cmd_project", default="", help="Initial project slug (default: personal/bound)")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host only (127.0.0.1, localhost, ::1)")
+    p_ui.add_argument("--port", type=int, default=18480, help="Local TCP port (default: 18480)")
+    p_ui.add_argument("--open", dest="open_browser", action="store_true", help="Open the local dashboard URL in default browser")
+    p_ui.add_argument("--allow-plaintext-ui", action="store_true", help="Explicitly permit viewing an encrypted DB locally")
 
     # 0-LLM Migration Pipeline & Offline Graph Interop (v0.7.0)
     p_iw = sub.add_parser("import-wiki", help="Idempotently migrate an Obsidian / LLM-Wiki / CLAUDE.md folder or file into Mories Lite (0-LLM)")
@@ -321,6 +342,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Commands that don't require opening a memory store directly
     if args.cmd == "projects":
         print(json.dumps(list_projects(home=home_arg), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "ui":
+        pinned_db = Path(args.db_path).expanduser() if args.db_path else None
+        srv = create_ui_server(
+            host=args.host,
+            port=int(args.port),
+            home=home_arg,
+            project=eff_project,
+            db_path=pinned_db,
+            allow_plaintext_ui=bool(args.allow_plaintext_ui),
+        )
+        host_bound, port_bound = srv.server_address[:2]
+        url_host = f"[{host_bound}]" if ":" in str(host_bound) else str(host_bound)
+        url = f"http://{url_host}:{port_bound}/"
+        print(f"Mories Lite Local Dashboard (read-only) listening at {url} (Ctrl-C to stop)", flush=True)
+        if args.open_browser:
+            import webbrowser
+
+            webbrowser.open(url)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
         return 0
 
     if args.cmd == "project":
@@ -665,6 +712,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 store,
                 args.in_path,
                 namespace=(args.namespace or None),
+                source_pack=(args.source_pack or None),
+                run_audit=bool(args.audit),
+                dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.cmd == "merge-db":
+            res = merge_lite_db(
+                store,
+                args.source_db,
+                source_namespace=args.source_namespace,
+                target_namespace=(args.namespace or None),
+                source_pack=(args.source_pack or None),
+                include_working_states=not bool(args.no_working_states),
+                run_audit=not bool(args.no_audit),
                 dry_run=bool(args.dry_run),
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))

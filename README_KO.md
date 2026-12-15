@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30초-빠른-시작)
-[![Tests](https://img.shields.io/badge/Tests-31_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-33_Passed_%C2%B7_Pure_Stdlib-16a34a)](tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp-및-에이전트-스킬-연동)
 
 **[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[아키텍처 문서](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 블로그 상세편](docs/BLOG_DRAFT_KO.md)**
@@ -87,6 +87,11 @@ Mem0, Zep/Graphiti, Letta, LLM-Wiki 같은 기존 에이전트 메모리 도구�
 
 ---
 
+## `v0.8.0` 신규 기능: 공유 지식팩 병합 (`merge-db`) & 로컬 읽기 전용 대시보드 (`ui`)
+
+- **안전한 `.db` · JSON 지식팩 공유/병합 (`merge-db`, `import --source-pack`)**: 회사·동료의 Mories Lite `.db` 파일을 **완전 읽기 전용**(`?mode=ro`, `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`, `shared_local` 전용, 암호화 소스 DB 차단)으로 열어 `SUPERSEDES`/`CONTRADICTS`/`RELATED_TO` 관계와 함께 멱등 병합합니다. 모든 항목에 `source_pack`·`pack:<이름>` 태그·원본 DB SHA-256 출처를 자동 부착하고 `working_state`는 `pack/<이름>/...`로 격리하며, 병합 직후 내 기존 결정문과의 모순 여부를 0-LLM `audit`으로 자동 점검합니다.
+- **로컬 메모리 현황 대시보드 & 실시간 검색 UI (`mories-lite ui`)**: 외부 CDN·의존성 0개의 순수 stdlib 로컬 웹 화면(`127.0.0.1` 루프백 전용, `GET`/`HEAD` 읽기 전용, DNS 리바인딩 `Host` 차단, 엄격한 CSP, `textContent` DOM 렌더링, 암호화 DB 기본 차단)으로 프로젝트별 KPI·문서 유형·공유 팩·0-LLM 모순 현황과 한·영 BM25 검색(`doc_type`/`tag`/`C3`/`expand_hops=1..2` 연관 그래프 및 출처 카드)을 한눈에 조회할 수 있습니다.
+
 ## `v0.7.0` 신규 기능: 범용·R&D 문서 자동 추출, 관계 그래프 & 0-LLM 마이그레이션
 
 `Mories Lite v0.7.0`은 AI 에이전트 메모리 원장뿐 아니라 **일반 문서·옵시디언·R&D(논문·특허·보고서·지식·이력·일지) 지식베이스**로도 외부 의존성과 LLM 호출 없이 바로 동작합니다.
@@ -135,12 +140,15 @@ mories-lite wiki-export --project my-app --out ./memory-wiki --include-supersede
 mories-lite promote <item_id> --from-project my-app
 mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# 4) 0-LLM 마이그레이션 파이프라인 (Obsidian / LLM-Wiki / 범용·R&D 문서 / CLAUDE.md / 오프라인 Neo4j·GraphML)
+# 4) 0-LLM 마이그레이션 · 공유 지식팩 병합 · 로컬 대시보드 UI (`v0.7.0`–`v0.8.0`)
 mories-lite import-wiki --dir ./my-obsidian-wiki --project my-app --dry-run
 mories-lite pipeline --from-wiki ./my-rd-docs --profile rd --project my-rd --wiki-out ./clean-wiki --graph-out ./rd_graph.cypher
 mories-lite import-wiki --dir ./CLAUDE.md --profile claude-md --project my-app
 mories-lite import-graph --in ./neo4j_apoc.jsonl --project my-app
 mories-lite export-graph --project my-app --format cypher --out ./mories_graph.cypher
+mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd --dry-run
+mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd
+mories-lite ui --project my-rd --port 18480 --open
 
 # 5) 0-토큰 Pull 훅 CLI (별도 mories_event_hooks.sqlite3 버스) & 1-커맨드 Full 승급
 mories-lite hook register --name team-bus --event-types agent_handoff

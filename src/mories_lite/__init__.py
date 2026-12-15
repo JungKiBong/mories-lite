@@ -42,10 +42,12 @@ from .migration import (
     BUNDLE_SCHEMA_VERSION,
     export_bundle_to_file,
     import_bundle_into_lite,
+    merge_lite_db,
     migrate_bundle_to_full,
     verify_bundle_integrity,
 )
 from .pipeline import ingest_parsed_bundle, run_migration_pipeline
+from .web_ui import ALLOWED_UI_HOSTS, MoriesLiteUIServer, create_ui_server
 from .projects import (
     bind_directory,
     init_project,
@@ -69,9 +71,10 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
+    "ALLOWED_UI_HOSTS",
     "BUNDLE_SCHEMA_VERSION",
     "CALIBRATION_SCHEMA_VERSION",
     "DEFAULT_CONFORMAL_MODEL",
@@ -79,6 +82,7 @@ __all__ = [
     "LocalEmbeddedConformalCertifier",
     "LocalEmbeddedEmbedder",
     "MoriesLiteStore",
+    "MoriesLiteUIServer",
     "MoriesPersonalLiteEngine",
     "ParsedRecord",
     "ParsedWikiBundle",
@@ -92,6 +96,7 @@ __all__ = [
     "bind_directory",
     "build_conflict_handoff_payload",
     "compact_store",
+    "create_ui_server",
     "detect_multi_agent_conflicts",
     "detect_structural_conflict",
     "enforce_positive_intent_query",
@@ -107,6 +112,7 @@ __all__ = [
     "load_bindings",
     "load_calibration_file",
     "lookup_bound_project",
+    "merge_lite_db",
     "migrate_bundle_to_full",
     "normalize_agent_claim",
     "parse_graph_file",

@@ -2177,3 +2177,299 @@ def test_v070_rd_tables_latex_figures_block_safe_chunking_and_provenance(tmp_pat
         assert all(it["item_id"] != fig_item["item_id"] for it in st.recall("canary999", limit=5)["items"])
     finally:
         st.close()
+
+
+def test_v080_merge_db_and_knowledge_pack_sharing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify safe read-only `.db` merge, `RELATED_TO` JSON pack roundtrip, `source_pack` provenance, conflict audit, and fail-closed guards."""
+    import sqlite3
+    from mories_lite import cli, export_bundle_to_file, import_bundle_into_lite, init_project, merge_lite_db
+
+    home = tmp_path / "mories_home"
+    # 1) Create a colleague/company shared DB with SUPERSEDES, RELATED_TO, working_state, and a private draft
+    shared_db = tmp_path / "company_rd.db"
+    st_src = MoriesLiteStore(db_path=shared_db, local_ml_mode="off")
+    try:
+        p1 = st_src.remember(
+            "Solid electrolyte Li6PS5Cl ionic conductivity reaches 8.4 mS/cm.",
+            memory_kind="fact",
+            metadata={
+                "doc_type": "paper",
+                "tags": [f"tag-{i}" for i in range(22)] + ["solid-state"],
+                "attributes": {"api_key": "LEAK_MUST_SCRUB", "lab": "Seoul"},
+                "protected": True,
+                "labels": ["ConstitutionalAnchor"],
+                "figures": [{"caption": "Evil", "path": "JavaScript:alert(1)"}, {"caption": "Good", "path": "figs/ok.png"}],
+                "tables": [{"headers": ["Svc", "Password"], "sample_rows": [["db", "pw_secret_99"]]}],
+            },
+        )
+        pat = st_src.remember(
+            "Patent KR10-2025-0999999 dry-ball-milling synthesis of Li6PS5Cl.",
+            memory_kind="fact",
+            metadata={"doc_type": "patent", "tags": ["solid-state", "patent-ip"]},
+        )
+        st_src.link_relation(source_id=pat["item_id"], target_id=p1["item_id"], rel_type="RELATED_TO", reason="cites_paper")
+        g_old = st_src.remember("Payment gateway ingress service listens on port 7000.", memory_kind="decision", valid_time="2026-01-01T00:00:00Z")
+        g_new = st_src.remember(
+            "Payment gateway ingress service listens on port 8080.",
+            memory_kind="decision",
+            valid_time="2026-02-01T00:00:00Z",
+            supersedes_item_id=g_old["item_id"],
+        )
+        st_src.remember(
+            "PRIVATE_COLLEAGUE_SECRET_DRAFT",
+            memory_kind="fact",
+            agent_id="colleague",
+            visibility="agent_private",
+        )
+        st_src.memory_index(
+            action="upsert_synthesis",
+            topic="electrolyte_roadmap",
+            summary_markdown="Company solid-state electrolyte roadmap",
+            working_state={"current_state": "Phase 2 validation", "next_actions": ["Scale dry process"]},
+            evidence_ids=[p1["item_id"]],
+        )
+        # Also export a SHA-256 JSON knowledge pack to verify RELATED_TO + source_pack import
+        pack_json = tmp_path / "company_pack.json"
+        export_bundle_to_file(st_src, pack_json)
+    finally:
+        st_src.close()
+
+    # 2) User's own project DB has a conflicting local decision (port 9443 vs company's port 8080)
+    proj = init_project("my-rd", home=home)
+    st_dst = MoriesLiteStore(db_path=proj["db_path"], local_ml_mode="off")
+    try:
+        st_dst.remember("Payment gateway ingress service listens on port 9443.", memory_kind="decision", valid_time="2026-03-01T00:00:00Z")
+    finally:
+        st_dst.close()
+
+    # 3) CLI dry-run + live merge-db + idempotent replay
+    assert cli.main(["--home", str(home), "merge-db", "--from", str(shared_db), "--project", "my-rd", "--source-pack", "company-rd", "--dry-run"]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["dry_run"] is True and dry["planned_items"] == 4 and dry["planned_relations"] == 2
+
+    assert cli.main(["--home", str(home), "merge-db", "--from", str(shared_db), "--project", "my-rd", "--source-pack", "company-rd"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["ok"] is True and res["items_imported"] == 4 and res["relations_linked"] == 2 and res["working_states_merged"] == 1
+    # 0-LLM post-merge audit MUST flag port 8080 vs 9443 conflict without mutating local truth
+    assert res["audit"]["conflicts_found"] >= 1 and res["audit"]["auto_mutated"] is False
+
+    # Replay must be 100% idempotent
+    assert cli.main(["--home", str(home), "merge-db", "--from", str(shared_db), "--project", "my-rd", "--source-pack", "company-rd"]) == 0
+    rep2 = json.loads(capsys.readouterr().out)
+    assert rep2["items_imported"] == 0 and rep2["items_replayed"] == 4 and rep2["relations_linked"] == 0
+
+    # Verify merged search by pack tag, RELATED_TO expansion, private exclusion, secret scrub, & namespaced working_state
+    st_chk = MoriesLiteStore(db_path=proj["db_path"], local_ml_mode="off")
+    try:
+        assert st_chk.recall("PRIVATE_COLLEAGUE_SECRET_DRAFT", limit=3)["items"] == []
+        assert st_chk.recall("LEAK_MUST_SCRUB", limit=3)["items"] == []
+        assert st_chk.recall("pw_secret_99", limit=3)["items"] == []
+        rec = st_chk.recall("KR10-2025-0999999", tag="pack:company-rd", doc_type="patent", expand_hops=1, limit=3)
+        assert rec["items"] and rec["items"][0]["metadata"]["source_pack"] == "company-rd"
+        assert rec["items"][0]["metadata"]["imported_from_db_sha256"] == res["source_db_sha256"]
+        assert len(rec.get("related_items") or []) == 1
+        assert rec["related_items"][0]["relation_type"] == "RELATED_TO"
+        # Verify untrusted metadata allowlist, pack tag preservation past 20 tags, & figure/table scrubbing on paper p1
+        p1_meta = rec["related_items"][0]["metadata"]
+        assert "protected" not in p1_meta and "labels" not in p1_meta
+        assert "pack:company-rd" in (p1_meta.get("tags") or [])
+        assert [f["path"] for f in p1_meta.get("figures", [])] == ["figs/ok.png"]
+        ws = st_chk.memory_index(action="reflect", topic="pack/company-rd/electrolyte_roadmap")
+        assert ws["ok"] is True and ws["working_state"]["current_state"] == "Phase 2 validation"
+
+        # Security fail-closed checks: self-merge, non-Lite SQLite DB, symlink source DB, encrypted source DB
+        with pytest.raises(ValueError, match="into itself"):
+            merge_lite_db(st_chk, proj["db_path"])
+        bogus_db = tmp_path / "bogus.db"
+        bcon = sqlite3.connect(str(bogus_db))
+        bcon.execute("CREATE TABLE foo(x INT)")
+        bcon.commit()
+        bcon.close()
+        with pytest.raises(ValueError, match="missing tables"):
+            merge_lite_db(st_chk, bogus_db)
+        sym_db = tmp_path / "sym.db"
+        sym_db.symlink_to(shared_db)
+        with pytest.raises(ValueError, match="Symlink"):
+            merge_lite_db(st_chk, sym_db)
+        pytest.importorskip("cryptography")
+        enc_src_db = tmp_path / "enc_src.db"
+        st_enc = MoriesLiteStore(db_path=enc_src_db, crypto_enabled=True, local_ml_mode="off")
+        try:
+            st_enc.remember("Encrypted knowledge item.")
+        finally:
+            st_enc.close()
+        with pytest.raises(ValueError, match="encrypted source DB"):
+            merge_lite_db(st_chk, enc_src_db)
+    finally:
+        st_chk.close()
+
+    # 4) Verify JSON knowledge pack import preserves RELATED_TO + source_pack provenance
+    st_pack = MoriesLiteStore(db_path=tmp_path / "pack_target.db", local_ml_mode="off")
+    try:
+        imp_res = import_bundle_into_lite(st_pack, pack_json, source_pack="alice-pack", run_audit=True)
+        assert imp_res["ok"] is True and imp_res["relations_linked"] == 2
+        prec = st_pack.recall("KR10-2025-0999999", tag="pack:alice-pack", expand_hops=1, limit=2)
+        assert prec["items"] and len(prec.get("related_items") or []) == 1
+    finally:
+        st_pack.close()
+
+
+def test_v080_local_web_dashboard_ui_security_and_search(tmp_path: Path) -> None:
+    """Verify loopback-only read-only local web UI (`mories-lite ui`): overview, search+graph, item detail, CSP, 405, DNS-rebinding 403, and crypto fail-closed."""
+    import http.client
+    import threading
+    from mories_lite import PersonalLiteValidationError, create_ui_server, init_project
+
+    home = tmp_path / "ui_home"
+    proj = init_project("rd-ui", home=home)
+    st = MoriesLiteStore(db_path=proj["db_path"], local_ml_mode="off")
+    try:
+        p = st.remember(
+            "Solid electrolyte Li6PS5Cl reaches 8.4 mS/cm.",
+            memory_kind="fact",
+            metadata={"doc_type": "paper", "tags": ["solid-state", "pack:company-rd"], "source_pack": "company-rd", "source_file": "papers/p1.md", "line_start": 3, "line_end": 12},
+        )
+        pat = st.remember(
+            "Patent KR10-2025-0123456 dry synthesis.",
+            memory_kind="fact",
+            metadata={"doc_type": "patent", "tags": ["solid-state", "pack:company-rd"], "source_pack": "company-rd"},
+        )
+        st.link_relation(source_id=pat["item_id"], target_id=p["item_id"], rel_type="RELATED_TO", reason="cites")
+        st.memory_index(
+            action="upsert_synthesis",
+            topic="rd_checkpoint",
+            summary_markdown="Active R&D battery synthesis",
+            working_state={"current_state": "Evaluating Li6PS5Cl"},
+            evidence_ids=[p["item_id"]],
+        )
+        st.remember("PRIVATE_UI_SECRET_NEVER_EXPOSE", agent_id="other-agent", visibility="agent_private")
+    finally:
+        st.close()
+
+    # Fail-closed on non-loopback bind host
+    with pytest.raises(PersonalLiteValidationError, match="non-loopback"):
+        create_ui_server(host="0.0.0.0", port=0, home=home, project="rd-ui")
+
+    # Fail-closed on encrypted DB without allow_plaintext_ui=True
+    pytest.importorskip("cryptography")
+    init_project("enc-ui", home=home, crypto_enabled=True)
+    with pytest.raises(PersonalLiteValidationError, match="crypto_enabled=True"):
+        create_ui_server(host="127.0.0.1", port=0, home=home, project="enc-ui")
+
+    # Fail-closed on symlink --db-path (must NOT pre-resolve before _validate_db_path)
+    sym_ui_db = tmp_path / "sym_ui.db"
+    sym_ui_db.symlink_to(proj["db_path"])
+    with pytest.raises(PersonalLiteValidationError, match="symlink"):
+        create_ui_server(host="127.0.0.1", port=0, db_path=sym_ui_db)
+
+    # IPv6 ::1 bind must use AF_INET6 cleanly (skip only if OS disables IPv6 loopback)
+    try:
+        srv6 = create_ui_server(host="::1", port=0, home=home, project="rd-ui")
+        srv6.server_close()
+    except OSError:
+        pass
+
+    # Spin up live local UI server on ephemeral loopback port
+    srv = create_ui_server(host="127.0.0.1", port=0, home=home, project="rd-ui")
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        def _req(method: str, path: str, headers: Optional[Dict[str, str]] = None) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                conn.request(method, path, headers=headers or {})
+                resp = conn.getresponse()
+                body = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+            finally:
+                conn.close()
+
+        # 1) HTML dashboard + /app.js + strict CSP (zero unsafe-inline in script-src)
+        code, hdrs, body = _req("GET", "/")
+        assert code == 200
+        assert "Mories Lite — Local Memory Dashboard" in body.decode("utf-8")
+        csp = hdrs.get("content-security-policy", "")
+        assert "default-src 'none'" in csp and "script-src 'self';" in csp and "form-action 'none'" in csp
+        assert hdrs.get("x-frame-options") == "DENY"
+        assert hdrs.get("x-content-type-options") == "nosniff"
+        code_js, hdrs_js, body_js = _req("GET", "/app.js")
+        assert code_js == 200 and "structural_conflict" in body_js.decode("utf-8")
+
+        # 2) /api/overview KPIs, packs, tags, zero private leakage, and zero filesystem db_path leakage
+        code, _, body = _req("GET", "/api/overview?project=rd-ui")
+        assert code == 200
+        ov = json.loads(body.decode("utf-8"))
+        assert ov["ok"] is True and ov["total_active"] == 2 and ov["by_rel_type"].get("RELATED_TO") == 1
+        assert any(sp["pack"] == "company-rd" for sp in ov["source_packs"])
+        assert any(ws["topic"] == "rd_checkpoint" and ws["working_state"]["current_state"] == "Evaluating Li6PS5Cl" for ws in ov["working_states"])
+        assert all("db_path" not in p_entry for p_entry in ov["projects"])
+        assert "PRIVATE_UI_SECRET_NEVER_EXPOSE" not in body.decode("utf-8")
+
+        # 3) Switching to encrypted project via HTTP ?project=enc-ui MUST fail closed (400)
+        code, _, body = _req("GET", "/api/overview?project=enc-ui")
+        assert code == 400 and "crypto_enabled=True" in body.decode("utf-8")
+
+        # 4) /api/search with doc_type, pack tag, and expand_hops=1
+        code, _, body = _req("GET", "/api/search?project=rd-ui&q=KR10-2025-0123456&doc_type=patent&tag=pack:company-rd&expand_hops=1")
+        assert code == 200
+        sr = json.loads(body.decode("utf-8"))
+        assert sr["ok"] is True and len(sr["items"]) == 1
+        assert len(sr.get("related_items") or []) == 1
+        assert "PRIVATE_UI_SECRET_NEVER_EXPOSE" not in body.decode("utf-8")
+
+        # 5) /api/item/<id> (single-item lookup) and /api/audit
+        code, _, body = _req("GET", f"/api/item/{pat['item_id']}?project=rd-ui")
+        assert code == 200
+        det = json.loads(body.decode("utf-8"))
+        assert det["ok"] is True and len(det["links"]) == 1 and det["links"][0]["rel_type"] == "RELATED_TO"
+        code, _, body = _req("GET", "/api/audit?project=rd-ui")
+        assert code == 200 and json.loads(body.decode("utf-8"))["ok"] is True
+
+        # 6) Read-only 405 on POST/OPTIONS/PROPFIND with full security headers, DNS-rebinding 403 on malformed Hosts, 400 on traversal project
+        for verb in ("POST", "OPTIONS", "PROPFIND"):
+            code, vhdrs, _ = _req(verb, "/api/search")
+            assert code == 405 and "default-src 'none'" in vhdrs.get("content-security-policy", "")
+        for bad_host in ("evil.attacker.com:18480", "[::1]evil.com", "localhost:evil.com", "127.0.0.1:99999"):
+            code, _, _ = _req("GET", "/api/overview", headers={"Host": bad_host})
+            assert code == 403, f"Expected 403 for bad Host={bad_host!r}, got {code}"
+        code, _, _ = _req("GET", "/api/overview?project=../../etc")
+        assert code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+    # Verify allow_plaintext_ui=True cleanly decrypts encrypted working_state rows (no ENC_V1: leak)
+    enc_proj_db = Path(home) / "projects" / "enc-ui.db"
+    st_e = MoriesLiteStore(db_path=enc_proj_db, crypto_enabled=True, local_ml_mode="off")
+    try:
+        ei = st_e.remember("Encrypted R&D spec", memory_kind="decision")
+        st_e.memory_index(
+            action="upsert_synthesis",
+            topic="enc_topic",
+            summary_markdown="Decrypted summary text",
+            working_state={"current_state": "Decrypted state OK"},
+            evidence_ids=[ei["item_id"]],
+        )
+    finally:
+        st_e.close()
+    srv_enc = create_ui_server(host="127.0.0.1", port=0, home=home, project="enc-ui", allow_plaintext_ui=True)
+    enc_port = srv_enc.server_address[1]
+    t_enc = threading.Thread(target=srv_enc.serve_forever, daemon=True)
+    t_enc.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", enc_port, timeout=5.0)
+        try:
+            conn.request("GET", "/api/overview?project=enc-ui")
+            resp = conn.getresponse()
+            assert resp.status == 200
+            ov_enc = json.loads(resp.read().decode("utf-8"))
+            assert ov_enc["working_states"][0]["summary_markdown"] == "Decrypted summary text"
+            assert ov_enc["working_states"][0]["working_state"]["current_state"] == "Decrypted state OK"
+        finally:
+            conn.close()
+    finally:
+        srv_enc.shutdown()
+        srv_enc.server_close()
+        t_enc.join(timeout=2.0)

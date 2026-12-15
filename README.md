@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/JungKiBong/mories-lite/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://github.com/JungKiBong/mories-lite/blob/main/pyproject.toml)
 [![Zero Docker](https://img.shields.io/badge/Runtime-Zero_Docker_%C2%B7_Stdlib_Core-059669)](#30-second-quickstart)
-[![Tests](https://img.shields.io/badge/Tests-31_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
+[![Tests](https://img.shields.io/badge/Tests-33_Passed_%C2%B7_Pure_Stdlib-16a34a)](https://github.com/JungKiBong/mories-lite/blob/main/tests/test_oss_mories_lite.py)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp--agent-skill-setup)
 
 **[English](https://github.com/JungKiBong/mories-lite/blob/main/README.md)** · **[한국어 (Korean)](https://github.com/JungKiBong/mories-lite/blob/main/README_KO.md)** · **[Architecture](https://github.com/JungKiBong/mories-lite/blob/main/docs/ARCHITECTURE.md)** · **[Agent Skill](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)** · **[Technical Deep-Dive (KO)](https://github.com/JungKiBong/mories-lite/blob/main/docs/BLOG_DRAFT_KO.md)**
@@ -90,6 +90,11 @@ All results below were measured directly on Apple Silicon (`mps`) using **real n
 
 ---
 
+## New in `v0.8.0`: Shareable Knowledge Packs (`merge-db`) & Local Read-Only Web Dashboard (`ui`)
+
+- **Safe `.db` & JSON Knowledge Pack Sharing (`merge-db`, `import --source-pack`)**: Merge a company or colleague's Mories Lite `.db` strictly read-only (`?mode=ro`, `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`, `shared_local`-only, encrypted source DBs fail closed) or import SHA-256-sealed JSON packs — preserving `SUPERSEDES`/`CONTRADICTS`/`RELATED_TO` edges, tagging every item with `source_pack` + `pack:<name>` + `imported_from_db_sha256`, namespacing imported `working_state` under `pack/<name>/...`, scrubbing sensitive attributes, and running a post-merge 0-LLM conflict audit against your local knowledge (`auto_mutated=False`).
+- **Local Read-Only Memory Dashboard & Search UI (`mories-lite ui`)**: Pure-stdlib `127.0.0.1` loopback-only web UI (zero external CDNs, `GET`/`HEAD` read-only, DNS-rebinding `Host` guard, strict CSP, `textContent`-only DOM rendering, crypto DB fail-closed) showing project KPIs, `doc_type`/`memory_kind`/relation distributions, shared packs, 0-LLM conflicts, and live EN/KO BM25 search with `doc_type`/`tag`/`C3`/`expand_hops=1..2` graph expansion and full provenance cards.
+
 ## New in `v0.7.0`: General & R&D Knowledge Graph, Auto-Extraction & 0-LLM Migration
 
 Mories Lite `v0.7.0` works out of the box as both an **AI agent memory SoR** and a **general-purpose / R&D Markdown & plain-text knowledge base** (papers, patents, specs, engineering reports, meeting logs, Obsidian vaults, `CLAUDE.md`) — with **zero LLMs and zero mandatory third-party dependencies**:
@@ -158,12 +163,15 @@ mories-lite wiki-export --project my-app --out ./memory-wiki --include-supersede
 mories-lite promote <item_id> --from-project my-app   # Idempotent local copy -> personal.db
 mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# 4) 0-LLM Migration Pipeline (Obsidian / LLM-Wiki / General & R&D Docs / CLAUDE.md / Offline Neo4j & GraphML)
+# 4) 0-LLM Migration Pipeline, Shareable Knowledge Packs & Local Web Dashboard (`v0.7.0`–`v0.8.0`)
 mories-lite import-wiki --dir ./my-obsidian-wiki --project my-app --dry-run
 mories-lite pipeline --from-wiki ./my-rd-docs --profile rd --project my-rd --wiki-out ./clean-wiki --graph-out ./rd_graph.cypher
 mories-lite import-wiki --dir ./CLAUDE.md --profile claude-md --project my-app
 mories-lite import-graph --in ./neo4j_apoc.jsonl --project my-app
 mories-lite export-graph --project my-app --format cypher --out ./mories_graph.cypher
+mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd --dry-run
+mories-lite merge-db --from ./company_rd.db --project my-rd --source-pack company-rd
+mories-lite ui --project my-rd --port 18480 --open
 
 # 5) 0-Token Pull Hooks CLI (separate mories_event_hooks.sqlite3 bus)
 mories-lite hook register --name team-bus --event-types agent_handoff
