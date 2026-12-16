@@ -2,6 +2,12 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.9.3] - 2026-12-16
+### Bug Fixes & Hardening
+- **UTF-8 BOM (`\ufeff`) & trailing-space frontmatter fix (`importers.py`)**: Decoded local Markdown files with `utf-8-sig`, stripped leading `\ufeff` in `parse_yaml_frontmatter` and `body_start_line` computation, and permitted trailing spaces after `---` fences so Windows/Obsidian/Notion BOM exports parse YAML frontmatter and H1 headings cleanly.
+- **Single-file import parity guards (`importers.py`)**: Enforced dotfile, sensitive ancestor directory (`secrets/`, `credentials/`, `.ssh/`, etc.), and allowed-extension checks in single-file mode to match directory-walk security.
+- **Full multiline PEM & token redaction (`store.py`)**: Expanded `_SENSITIVE_VALUE_RE` to cover complete multiline PEM private key bodies plus `pypi-`, `github_pat_`, `glpat-`, `hf_`, and `sk_live_`/`sk_test_` tokens.
+
 ## [0.9.2] - 2026-12-16
 ### Security & Reliability Hardening (Full-Codebase Audit)
 - **`[CRITICAL]` HMAC owner binding (`hooks.py`)**: Enforced `canonical_obj["owner"] = owner` *after* copying v1.3+ payload fields and rejected any payload containing an embedded `"owner"` key during `_verify_rows`, closing cross-tenant HMAC forgery.

@@ -158,7 +158,7 @@ def _safe_read_text_file(path: Path, *, max_bytes: int = MAX_IMPORT_FILE_BYTES) 
             raw = fh.read(max_bytes + 1)
         if len(raw) > max_bytes:
             return None
-        return raw.decode("utf-8", errors="replace")
+        return raw.decode("utf-8-sig", errors="replace")
     finally:
         if fd_owned:
             try:
@@ -177,16 +177,16 @@ def _strip_quotes(val: str) -> str:
 def parse_yaml_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
     """Pure-stdlib parser for common Markdown/Obsidian YAML frontmatter (scalars & lists)."""
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
-    if not norm.startswith("---\n"):
+    if norm.startswith("\ufeff"):
+        norm = norm[1:]
+    open_m = re.match(r"^---[ \t]*\n", norm)
+    if not open_m:
         return {}, norm
-    end_idx = norm.find("\n---", 4)
-    if end_idx == -1:
+    close_m = re.search(r"\n---[ \t]*(?:\n|$)", norm[open_m.end() :])
+    if not close_m:
         return {}, norm
-    after = norm[end_idx + 4 :]
-    if after and not after.startswith("\n"):
-        return {}, norm
-    fm_block = norm[4:end_idx]
-    body = after[1:] if after.startswith("\n") else after
+    fm_block = norm[open_m.end() : open_m.end() + close_m.start()]
+    body = norm[open_m.end() + close_m.end() :]
 
     meta: Dict[str, Any] = {}
     cur_list_key: Optional[str] = None
@@ -1081,9 +1081,20 @@ def parse_wiki_source(
 
     md_files: List[Tuple[Path, Path]] = []
     if resolved.is_file():
-        if _SENSITIVE_NAME_RE.search(resolved.name):
+        strict_sensitive_ancestors = frozenset({".ssh", ".gnupg", ".aws", ".kube", "secrets", "credentials"})
+        parent_sensitive = (
+            resolved.parent.name.lower() in _SKIP_DIRS
+            or bool(_SENSITIVE_NAME_RE.search(resolved.parent.name))
+            or any(part.lower() in strict_sensitive_ancestors for part in resolved.parent.parts)
+        )
+        if resolved.name.startswith(".") or _SENSITIVE_NAME_RE.search(resolved.name) or parent_sensitive:
             bundle.files_skipped_sensitive += 1
             return bundle
+        allowed_exts = (".md", ".markdown", ".txt") if prof == "rd" else (".md", ".markdown")
+        if resolved.suffix.lower() not in allowed_exts:
+            raise PersonalLiteValidationError(
+                f"Unsupported single-file extension {resolved.suffix!r}; allowed: {allowed_exts}"
+            )
         md_files.append((resolved, Path(resolved.name)))
     elif resolved.is_dir():
         for dirpath, dirnames, filenames in os.walk(resolved, topdown=True, followlinks=False):
@@ -1138,8 +1149,10 @@ def parse_wiki_source(
 
         fm, body = parse_yaml_frontmatter(raw_text)
         norm_raw = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        if norm_raw.startswith("\ufeff"):
+            norm_raw = norm_raw[1:]
         body_start_line = 1
-        if fm or (norm_raw.startswith("---\n") and body != norm_raw):
+        if fm or (bool(re.match(r"^---[ \t]*\n", norm_raw)) and body != norm_raw):
             prefix_raw = norm_raw[: len(norm_raw) - len(body)]
             body_start_line = prefix_raw.count("\n") + 1
         rel_posix = rel.as_posix()

@@ -2842,8 +2842,8 @@ def test_v090_redteam_pack_regressions_parity_ssrf_http_cli_and_caps(
     from mories_lite.pack import _fetch_https_bytes_pinned, _is_public_global_ip, _resolve_and_pin_public_ip
 
     # Version consistency across package surfaces
-    assert mories_lite.__version__ == "0.9.2"
-    assert store_mod.LITE_ENGINE_VERSION == "0.9.2"
+    assert mories_lite.__version__ == "0.9.3"
+    assert store_mod.LITE_ENGINE_VERSION == "0.9.3"
 
     # 1) BLOCKER-1: json_bundle pack creation scrubs secrets, private evidence_ids, session_id/conversation_id identically to sqlite
     src_db = tmp_path / "dirty_src.db"
@@ -3553,6 +3553,60 @@ def test_v092_full_codebase_security_and_reliability_regressions(
         assert pc["audit_skipped_encrypted"] is True and "skipped (encrypted)" in pc["reminder_text"]
     finally:
         st_e.close()
+
+
+def test_v093_bom_frontmatter_single_file_guard_and_pem_redaction(tmp_path: Path) -> None:
+    """Verify UTF-8 BOM frontmatter/heading parsing, single-file safety guards, and multiline PEM matching."""
+    from mories_lite.importers import parse_wiki_source, parse_yaml_frontmatter
+    from mories_lite.store import PersonalLiteValidationError, _SENSITIVE_VALUE_RE
+
+    # 1) Direct string parse with UTF-8 BOM + trailing spaces on fence
+    fm, body = parse_yaml_frontmatter("\ufeff---  \ntitle: BOM Note\nkind: decision\ntags: [win, bom]\n--- \n# First Heading\nLine 2.\n")
+    assert fm["title"] == "BOM Note"
+    assert fm["kind"] == "decision"
+    assert fm["tags"] == ["win", "bom"]
+    assert body.startswith("# First Heading")
+
+    # 2) File on disk with UTF-8 BOM frontmatter AND BOM file without frontmatter
+    vdir = tmp_path / "bom_vault"
+    vdir.mkdir()
+    (vdir / "with_fm.md").write_bytes(
+        b"\xef\xbb\xbf---  \ntitle: Win Spec\ndate: 2026-12-16\nkind: decision\n---\n# Section A\nSpec body.\n"
+    )
+    (vdir / "no_fm.md").write_bytes(b"\xef\xbb\xbf# Direct Heading\nPlain body without frontmatter.\n")
+    parsed = parse_wiki_source(vdir, profile="obsidian")
+    assert parsed.files_scanned == 2
+    by_file = {r.source_file: r for r in parsed.records}
+    assert by_file["with_fm.md"].memory_kind == "decision"
+    assert by_file["with_fm.md"].metadata.get("heading") == "Section A"
+    assert by_file["with_fm.md"].metadata.get("line_start") == 7
+    assert "\ufeff" not in by_file["with_fm.md"].content
+    assert by_file["no_fm.md"].metadata.get("heading") == "Direct Heading"
+    assert "\ufeff" not in by_file["no_fm.md"].content
+
+    # 3) Single-file mode blocks dotfiles, sensitive parents, and disallowed extensions
+    dot_f = vdir / ".hidden.md"
+    dot_f.write_text("# Hidden\n", encoding="utf-8")
+    assert parse_wiki_source(dot_f, profile="obsidian").files_skipped_sensitive == 1
+    sec_dir = vdir / "secrets"
+    sec_dir.mkdir()
+    sec_f = sec_dir / "note.md"
+    sec_f.write_text("# Secret\n", encoding="utf-8")
+    assert parse_wiki_source(sec_f, profile="obsidian").files_skipped_sensitive == 1
+    bad_ext = vdir / "hosts.cfg"
+    bad_ext.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+    with pytest.raises(PersonalLiteValidationError, match="Unsupported single-file extension"):
+        parse_wiki_source(bad_ext, profile="obsidian")
+
+    # 4) Multiline PEM private key matches entire body, not just BEGIN header
+    pem_sample = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEpAIBAAKCAQEASECRETBODY123\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    scrubbed = _SENSITIVE_VALUE_RE.sub("[REDACTED]", pem_sample)
+    assert "SECRETBODY123" not in scrubbed
+
 
 
 

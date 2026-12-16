@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.9.2"
+LITE_ENGINE_VERSION = "0.9.3"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -396,12 +396,17 @@ _SENSITIVE_VALUE_RE = re.compile(
     r"(?:"
     r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"
     r"|[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:[^/\s@]{1,128}@"
-    r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}"
+    r"|(?<![A-Za-z0-9])sk-(?:live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|(?<![A-Za-z0-9])sk_(?:live|test)_[A-Za-z0-9]{16,}"
     r"|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"
+    r"|(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}"
+    r"|(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}"
+    r"|(?<![A-Za-z0-9])pypi-[A-Za-z0-9_-]{24,}"
     r"|(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"
     r"|(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r"|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----"
+    r"|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END\s+[A-Z0-9 ]*PRIVATE KEY-----|$)"
     r"|(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}"
     r")"
 )
