@@ -590,6 +590,11 @@ def _make_local_nli_contradiction_scorer(
     return _score
 
 
+DEFAULT_MAX_AUDIT_ITEMS = 10_000
+DEFAULT_MAX_AUDIT_PAIRS = 100_000
+DEFAULT_MAX_NLI_PAIRS = 512
+
+
 def audit_store_conflicts(
     store: Any,
     *,
@@ -603,6 +608,9 @@ def audit_store_conflicts(
     entailment_scorer: Optional[Any] = None,
     contradiction_threshold: float = DEFAULT_CONTRADICTION_THRESHOLD,
     contradiction_margin: float = DEFAULT_CONTRADICTION_MARGIN,
+    max_items: int = DEFAULT_MAX_AUDIT_ITEMS,
+    max_pairs: int = DEFAULT_MAX_AUDIT_PAIRS,
+    max_nli_pairs: int = DEFAULT_MAX_NLI_PAIRS,
 ) -> Dict[str, Any]:
     """Audit active non-superseded items in a MoriesLiteStore for deterministic (and opt-in NLI) conflicts.
 
@@ -646,11 +654,14 @@ def audit_store_conflicts(
         candidates.append(it)
 
     candidates.sort(key=lambda x: str(x["item_id"]))
-    max_audit_items = 2_000
-    max_audit_pairs = 25_000
-    max_nli_pairs = 512
+    total_candidates = len(candidates)
+    max_audit_items = int(max_items)
+    max_audit_pairs = int(max_pairs)
+    eff_max_nli_pairs = max(1, int(max_nli_pairs))
+    if max_audit_items < 0 or max_audit_pairs < 0:
+        raise ValueError("max_items and max_pairs must be >= 0 (0 = unlimited)")
     audit_truncated = False
-    if len(candidates) > max_audit_items:
+    if max_audit_items > 0 and len(candidates) > max_audit_items:
         candidates = candidates[-max_audit_items:]
         audit_truncated = True
 
@@ -665,35 +676,44 @@ def audit_store_conflicts(
     nli_candidate_pairs: List[Tuple[int, int]] = []
     pairs_evaluated = 0
 
-    # Inverted bucket index by (family, attr_key) / polarity slot / topic tokens to avoid O(N^2) blowups
+    # Inverted bucket index:
+    # 1) Spec buckets by (family, attr_key)
+    # 2) Subject-keyed opposite-polarity buckets ((p_idx, subject) -> (side_a, side_b))
+    #    Eliminates wasted same-polarity pairs and avoids truncating large wikis (4,000+ items).
     det_buckets: Dict[str, List[int]] = {}
+    pol_buckets: Dict[Tuple[int, str], Tuple[List[int], List[int]]] = {}
     for idx, feat in enumerate(precomputed):
-        keys: Set[str] = set()
+        sp_keys: Set[str] = set()
         for sp in feat["specs"]:
-            keys.add(f"sp:{sp['family']}:{sp['attr_key']}")
-        for p_idx, (a_f, b_f, _code) in enumerate(feat["pol_flags"]):
-            if (a_f and not b_f) or (b_f and not a_f):
-                keys.add(f"pol:{p_idx}")
-        for k in keys:
+            sp_keys.add(f"sp:{sp['family']}:{sp['attr_key']}")
+        for k in sp_keys:
             det_buckets.setdefault(k, []).append(idx)
+        for p_idx, (a_f, b_f, subjs) in enumerate(feat["pol_flags"]):
+            if not subjs:
+                continue
+            if a_f and not b_f:
+                for s_tok in subjs:
+                    pol_buckets.setdefault((p_idx, s_tok), ([], []))[0].append(idx)
+            elif b_f and not a_f:
+                for s_tok in subjs:
+                    pol_buckets.setdefault((p_idx, s_tok), ([], []))[1].append(idx)
 
     seen_pair_idxs: Set[Tuple[int, int]] = set()
+    max_spec_bucket = 1_000 if max_audit_pairs > 0 else 0
     for bucket_idxs in det_buckets.values():
         if len(bucket_idxs) < 2:
             continue
-        # Cap pathological single-bucket fan-out cleanly
-        if len(bucket_idxs) > 400:
-            bucket_idxs = bucket_idxs[-400:]
+        if max_spec_bucket > 0 and len(bucket_idxs) > max_spec_bucket:
+            bucket_idxs = bucket_idxs[-max_spec_bucket:]
             audit_truncated = True
         for bi in range(len(bucket_idxs)):
             i = bucket_idxs[bi]
-            feat_a = precomputed[i]
             for bj in range(bi + 1, len(bucket_idxs)):
                 j = bucket_idxs[bj]
                 pair_ij = (i, j) if i < j else (j, i)
                 if pair_ij in seen_pair_idxs:
                     continue
-                if pairs_evaluated >= max_audit_pairs:
+                if max_audit_pairs > 0 and pairs_evaluated >= max_audit_pairs:
                     audit_truncated = True
                     break
                 seen_pair_idxs.add(pair_ij)
@@ -701,10 +721,35 @@ def audit_store_conflicts(
                 reason_code = _detect_conflict_from_features(precomputed[pair_ij[0]], precomputed[pair_ij[1]])
                 if reason_code is not None:
                     detected_pairs.append((candidates[pair_ij[0]], candidates[pair_ij[1]], reason_code))
-            if pairs_evaluated >= max_audit_pairs:
+            if max_audit_pairs > 0 and pairs_evaluated >= max_audit_pairs:
                 break
-        if pairs_evaluated >= max_audit_pairs:
+        if max_audit_pairs > 0 and pairs_evaluated >= max_audit_pairs:
             break
+
+    # Opposite-polarity subject-matched pairs
+    if max_audit_pairs == 0 or pairs_evaluated < max_audit_pairs:
+        for side_a, side_b in pol_buckets.values():
+            if not side_a or not side_b:
+                continue
+            for i in side_a:
+                for j in side_b:
+                    if i == j:
+                        continue
+                    pair_ij = (i, j) if i < j else (j, i)
+                    if pair_ij in seen_pair_idxs:
+                        continue
+                    if max_audit_pairs > 0 and pairs_evaluated >= max_audit_pairs:
+                        audit_truncated = True
+                        break
+                    seen_pair_idxs.add(pair_ij)
+                    pairs_evaluated += 1
+                    reason_code = _detect_conflict_from_features(precomputed[pair_ij[0]], precomputed[pair_ij[1]])
+                    if reason_code is not None:
+                        detected_pairs.append((candidates[pair_ij[0]], candidates[pair_ij[1]], reason_code))
+                if max_audit_pairs > 0 and pairs_evaluated >= max_audit_pairs:
+                    break
+            if max_audit_pairs > 0 and pairs_evaluated >= max_audit_pairs:
+                break
 
     if active_scorer is not None:
         tok_buckets: Dict[str, List[int]] = {}
@@ -728,12 +773,12 @@ def audit_store_conflicts(
                         overlap = len(ta & tb) / max(1, min(len(ta), len(tb)))
                         if overlap >= DEFAULT_TOPICAL_OVERLAP_MIN:
                             nli_candidate_pairs.append(pair_ij)
-                            if len(nli_candidate_pairs) >= max_nli_pairs:
+                            if len(nli_candidate_pairs) >= eff_max_nli_pairs:
                                 audit_truncated = True
                                 break
-                if len(nli_candidate_pairs) >= max_nli_pairs:
+                if len(nli_candidate_pairs) >= eff_max_nli_pairs:
                     break
-            if len(nli_candidate_pairs) >= max_nli_pairs:
+            if len(nli_candidate_pairs) >= eff_max_nli_pairs:
                 break
 
     nli_backend = "none"
@@ -839,6 +884,7 @@ def audit_store_conflicts(
         "namespace": namespace,
         "audited_at": _now_utc_iso(),
         "items_scanned": len(candidates),
+        "total_candidates": total_candidates,
         "superseded_excluded": len(superseded_ids),
         "pairs_evaluated": pairs_evaluated,
         "audit_truncated": audit_truncated,
@@ -855,6 +901,9 @@ def audit_store_conflicts(
 __all__ = [
     "DEFAULT_CONTRADICTION_MARGIN",
     "DEFAULT_CONTRADICTION_THRESHOLD",
+    "DEFAULT_MAX_AUDIT_ITEMS",
+    "DEFAULT_MAX_AUDIT_PAIRS",
+    "DEFAULT_MAX_NLI_PAIRS",
     "DEFAULT_TOPICAL_OVERLAP_MIN",
     "PROTECTED_MEMORY_LABELS",
     "audit_store_conflicts",

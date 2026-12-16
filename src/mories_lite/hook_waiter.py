@@ -716,6 +716,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--once", action="store_true", help="Check once and exit (0 if matched, 1 if none)")
     ap.add_argument("--max-wait-seconds", type=float, default=0.0, help="Optional timeout (0 = wait indefinitely)")
     args = ap.parse_args(argv)
+    for _st in (sys.stdout, sys.stderr):
+        _enc = str(getattr(_st, "encoding", "") or "").lower().replace("_", "-")
+        if _enc and _enc != "utf-8" and hasattr(_st, "reconfigure"):
+            try:
+                _st.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
     if args.ack_seq is not None:
         if str(args.hook_id or "").strip() or args.once:
@@ -725,7 +732,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except HookFatalError as exc:
             print(json.dumps({"status": "FATAL_ERROR", "error": str(exc)}), file=sys.stderr, flush=True)
             return 3
-        print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+        try:
+            print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+        except UnicodeEncodeError:
+            print(json.dumps(res, ensure_ascii=True, indent=2), flush=True)
         return 0
 
     if not str(args.hook_id or "").strip():

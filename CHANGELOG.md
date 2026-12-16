@@ -2,6 +2,13 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.9.4] - 2026-12-16
+### Real-World Bug Fixes (Windows CP949, Cross-Root Dedup, Free-Text `supersedes`, Large-Vault Audit)
+- **Windows CP949 console crash fix (`cli.py`, `hook_waiter.py`)**: Reconfigures non-UTF-8 stdio streams to UTF-8 on entry and wraps all CLI JSON/text output in `_emit_json` / `_safe_print_text` with lossless `ensure_ascii=True` / `errors="replace"` fallbacks so Unicode/emoji output never crashes with `UnicodeEncodeError` after DB writes succeed.
+- **Cross-root `--from-wiki` duplicate prevention (`pipeline.py`, `cli.py`)**: Added content-hash deduplication (`--dedup-mode content|warn|path`, default `content`) across different import roots (`/vault` vs `/vault/sub`), reusing existing active `item_id`s, reporting `items_deduped_by_content` and `duplicate_warnings`, and previewing `planned_dedup_skips` in `--dry-run`.
+- **Free-text `supersedes` resolution & honest `--dry-run` parity (`pipeline.py`)**: Added deterministic 3-tier reference resolution (exact key → NFKC normalized slug with parenthetical stripping → unique unambiguous substring) across both the current bundle and existing active DB items; `--dry-run` runs the exact same resolver and reports `planned_relations` (resolvable), `declared_relations`, `planned_unresolved_relations`, and `unresolved_refs`.
+- **Large-vault conflict audit (`dream_audit.py`, `pipeline.py`, `cli.py`)**: Raised default audit bounds from `max_items=2,000` / `max_pairs=25,000` to `max_items=10,000` / `max_pairs=100,000` with explicit `--max-items` / `--max-pairs` (`0 = unlimited`), added `total_candidates`, and replaced coarse polarity buckets with subject-keyed opposite-polarity bucketing so 4,000+ item wikis audit cleanly without truncation.
+
 ## [0.9.3] - 2026-12-16
 ### Bug Fixes & Hardening
 - **UTF-8 BOM (`\ufeff`) & trailing-space frontmatter fix (`importers.py`)**: Decoded local Markdown files with `utf-8-sig`, stripped leading `\ufeff` in `parse_yaml_frontmatter` and `body_start_line` computation, and permitted trailing spaces after `---` fences so Windows/Obsidian/Notion BOM exports parse YAML frontmatter and H1 headings cleanly.

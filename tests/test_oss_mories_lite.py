@@ -2842,8 +2842,8 @@ def test_v090_redteam_pack_regressions_parity_ssrf_http_cli_and_caps(
     from mories_lite.pack import _fetch_https_bytes_pinned, _is_public_global_ip, _resolve_and_pin_public_ip
 
     # Version consistency across package surfaces
-    assert mories_lite.__version__ == "0.9.3"
-    assert store_mod.LITE_ENGINE_VERSION == "0.9.3"
+    assert mories_lite.__version__ == "0.9.4"
+    assert store_mod.LITE_ENGINE_VERSION == "0.9.4"
 
     # 1) BLOCKER-1: json_bundle pack creation scrubs secrets, private evidence_ids, session_id/conversation_id identically to sqlite
     src_db = tmp_path / "dirty_src.db"
@@ -3606,6 +3606,186 @@ def test_v093_bom_frontmatter_single_file_guard_and_pem_redaction(tmp_path: Path
     )
     scrubbed = _SENSITIVE_VALUE_RE.sub("[REDACTED]", pem_sample)
     assert "SECRETBODY123" not in scrubbed
+
+
+def test_v094_user_bug_reports_cp949_dedup_supersedes_and_4000_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for 4 real-world user bug reports:
+    1) Windows CP949 console UnicodeEncodeError crash in cli.py
+    2) --from-wiki duplicate import across different root directories
+    3) Free-text frontmatter `supersedes` resolution & honest dry-run parity
+    4) Full 4,000-item conflict audit without max_items=2000 truncation
+    """
+    import io
+    import time
+    from mories_lite import cli, run_migration_pipeline
+    from mories_lite.dream_audit import audit_store_conflicts
+
+    # ── Bug 1: Strict CP949 console stream (reconfigure disabled) MUST NOT crash CLI ──
+    vault = tmp_path / "vault"
+    sub = vault / "sub"
+    sub.mkdir(parents=True)
+    (sub / "emoji_note.md").write_text(
+        "---\ntitle: 상태 ⚡ 체크\nkind: decision\n---\n# 배포 상태 🚀\n결과: ✅ 성공 → 25°C ≤ 30°C\n",
+        encoding="utf-8",
+    )
+
+    class _StrictCP949Stream(io.TextIOWrapper):
+        def reconfigure(self, *args, **kwargs):
+            raise OSError("console does not support reconfigure")
+
+    raw_buf = io.BytesIO()
+    cp949_out = _StrictCP949Stream(raw_buf, encoding="cp949", errors="strict")
+    monkeypatch.setattr(cli.sys, "stdout", cp949_out)
+    db_path = tmp_path / "cp949.db"
+    rc = cli.main(["--db-path", str(db_path), "pipeline", "--from-wiki", str(vault)])
+    cp949_out.flush()
+    assert rc == 0
+    out_obj = json.loads(raw_buf.getvalue().decode("cp949"))
+    assert out_obj["ok"] is True and out_obj["items_imported"] == 1
+
+    # Plain-text safe printer also survives strict CP949 without crashing
+    txt_buf = io.BytesIO()
+    cp949_txt = _StrictCP949Stream(txt_buf, encoding="cp949", errors="strict")
+    cli._safe_print_text("상태 ⚡ 배포 🚀 완료 ✅", file=cp949_txt)
+    cp949_txt.flush()
+    assert "상태" in txt_buf.getvalue().decode("cp949")
+    monkeypatch.undo()
+
+    # ── Bug 2: Re-importing same file via a DIFFERENT root (`vault/sub`) MUST dedup by content ──
+    st = MoriesLiteStore(db_path=db_path, local_ml_mode="off")
+    try:
+        dry_sub = run_migration_pipeline(st, from_wiki=sub, dry_run=True)
+        assert dry_sub["planned_dedup_skips"] == 1
+        assert dry_sub["planned_new_items"] == 0
+        assert len(dry_sub["duplicate_warnings"]) == 1
+
+        res_sub = run_migration_pipeline(st, from_wiki=sub, dry_run=False)
+        assert res_sub["items_imported"] == 0
+        assert res_sub["items_deduped_by_content"] == 1
+        assert len(res_sub["duplicate_warnings"]) == 1
+        assert len(st.export_bundle(include_revoked=False)["items"]) == 1  # zero duplicates in DB!
+
+        # dedup_mode="warn" records duplicate warning without silently hiding it
+        res_warn = run_migration_pipeline(st, from_wiki=sub, dedup_mode="warn", dry_run=False)
+        assert len(res_warn["duplicate_warnings"]) == 1
+    finally:
+        st.close()
+
+    # ── Bug 3: Free-text Korean `supersedes` resolves normalized title + dry-run matches live 1:1 ──
+    v3_dir = tmp_path / "sup_vault"
+    v3_dir.mkdir()
+    (v3_dir / "old_arch.md").write_text(
+        "---\ntitle: 구버전 아키텍처\nkind: decision\n---\n# 구버전\n레거시 8080 포트 사용.\n",
+        encoding="utf-8",
+    )
+    (v3_dir / "new_arch.md").write_text(
+        '---\ntitle: 신규 아키텍처\nkind: decision\nsupersedes: ["구버전 아키텍처 (v1)", "존재하지 않는 수기문서"]\n---\n# 신규\n신규 9090 포트 사용.\n',
+        encoding="utf-8",
+    )
+    st_sup = MoriesLiteStore(db_path=tmp_path / "sup.db", local_ml_mode="off")
+    try:
+        dry_s = run_migration_pipeline(st_sup, from_wiki=v3_dir, dry_run=True)
+        assert dry_s["declared_relations"]["SUPERSEDES"] == 2
+        assert dry_s["planned_relations"]["SUPERSEDES"] == 1  # honest: only 1 actually resolves!
+        assert dry_s["planned_unresolved_relations"] == 1
+        assert dry_s["unresolved_refs"][0]["ref"] == "존재하지 않는 수기문서"
+        assert dry_s["unresolved_refs"][0]["reason"] == "target_not_found"
+
+        live_s = run_migration_pipeline(st_sup, from_wiki=v3_dir, dry_run=False)
+        assert live_s["relations_linked"] == 1
+        assert live_s["relations_unresolved"] == 1
+        assert live_s["unresolved_refs"][0]["ref"] == "존재하지 않는 수기문서"
+
+        # Cross-batch resolution: subsequent import referencing an ALREADY-imported DB item by Korean title!
+        v3_extra = tmp_path / "sup_vault_v3"
+        v3_extra.mkdir()
+        (v3_extra / "v3_arch.md").write_text(
+            '---\ntitle: v3 아키텍처\nkind: decision\nsupersedes: ["신규 아키텍처"]\n---\n# v3\n최신 9443 포트 사용.\n',
+            encoding="utf-8",
+        )
+        live_v3 = run_migration_pipeline(st_sup, from_wiki=v3_extra, dry_run=False)
+        assert live_v3["relations_linked"] == 1
+        assert live_v3["relations_unresolved"] == 0
+    finally:
+        st_sup.close()
+
+    # ── Bug 4: 4,000-item full audit completes cleanly with audit_truncated=False and < 3s ──
+    big_items = [
+        {
+            "item_id": f"mem_{i:04d}",
+            "memory_kind": "fact",
+            "state": "active",
+            "content": f"Module svc{i:04d} telemetry is active and enabled with shard key k{i:04d}.",
+            "valid_time": "2026-12-16T00:00:00Z",
+            "created_at": "2026-12-16T00:00:00Z",
+            "metadata": {},
+        }
+        for i in range(3996)
+    ]
+    big_items.extend([
+        {
+            "item_id": "mem_c_port_1",
+            "memory_kind": "decision",
+            "state": "active",
+            "content": "Gateway authproxy listens on port 8080.",
+            "valid_time": "2026-12-15T00:00:00Z",
+            "created_at": "2026-12-15T00:00:00Z",
+            "metadata": {},
+        },
+        {
+            "item_id": "mem_c_port_2",
+            "memory_kind": "decision",
+            "state": "active",
+            "content": "Gateway authproxy listens on port 9090.",
+            "valid_time": "2026-12-16T00:00:00Z",
+            "created_at": "2026-12-16T00:00:00Z",
+            "metadata": {},
+        },
+        {
+            "item_id": "mem_c_pol_1",
+            "memory_kind": "decision",
+            "state": "active",
+            "content": "Feature xenon_cache is enabled in prod.",
+            "valid_time": "2026-12-15T00:00:00Z",
+            "created_at": "2026-12-15T00:00:00Z",
+            "metadata": {},
+        },
+        {
+            "item_id": "mem_c_pol_2",
+            "memory_kind": "decision",
+            "state": "active",
+            "content": "Feature xenon_cache is disabled in prod.",
+            "valid_time": "2026-12-16T00:00:00Z",
+            "created_at": "2026-12-16T00:00:00Z",
+            "metadata": {},
+        },
+    ])
+    big_bundle = {"items": big_items, "relations": [], "working_states": []}
+    st_aud = MoriesLiteStore(db_path=tmp_path / "aud.db", local_ml_mode="off")
+    try:
+        t0 = time.perf_counter()
+        ares = audit_store_conflicts(st_aud, bundle=big_bundle)
+        elapsed = time.perf_counter() - t0
+        assert ares["items_scanned"] == 4000
+        assert ares["total_candidates"] == 4000
+        assert ares["audit_truncated"] is False
+        assert ares["conflicts_found"] == 2
+        assert elapsed < 3.0, f"4,000-item audit too slow: {elapsed:.2f}s"
+
+        # Explicit cap still works & reports total_candidates honestly
+        ares_cap = audit_store_conflicts(st_aud, bundle=big_bundle, max_items=500)
+        assert ares_cap["items_scanned"] == 500
+        assert ares_cap["total_candidates"] == 4000
+        assert ares_cap["audit_truncated"] is True
+
+        # max_items=0, max_pairs=0 runs unlimited
+        ares_unlim = audit_store_conflicts(st_aud, bundle=big_bundle, max_items=0, max_pairs=0)
+        assert ares_unlim["items_scanned"] == 4000 and ares_unlim["audit_truncated"] is False
+    finally:
+        st_aud.close()
+
 
 
 

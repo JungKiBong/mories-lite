@@ -11,11 +11,15 @@ import sqlite3
 import ssl
 import sys
 import tempfile
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 import urllib.parse
 
 from .conformal import DEFAULT_CONFORMAL_MODEL, SplitConformalVerifier
-from .dream_audit import audit_store_conflicts
+from .dream_audit import (
+    DEFAULT_MAX_AUDIT_ITEMS,
+    DEFAULT_MAX_AUDIT_PAIRS,
+    audit_store_conflicts,
+)
 from .graph_interop import export_graph_to_file
 from . import hook_waiter as _hook_waiter
 from .hooks import EventHookStore
@@ -57,6 +61,38 @@ from .store import MoriesPersonalLiteEngine, PersonalLiteValidationError
 from .wiki_export import export_markdown_wiki
 
 
+def _configure_stdio_utf8() -> None:
+    """Best-effort UTF-8 stdio reconfiguration for Windows CP949 and non-UTF-8 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = str(getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _safe_print_text(text: str, *, file: Any = None, flush: bool = False) -> None:
+    """Print plain text without crashing on legacy Windows CP949/ASCII console streams."""
+    target = sys.stdout if file is None else file
+    try:
+        print(text, file=target, flush=flush)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "utf-8"
+        safe = str(text).encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=target, flush=flush)
+
+
+def _emit_json(obj: Any, *, file: Any = None, indent: Optional[int] = 2) -> None:
+    """Print JSON cleanly with lossless `ensure_ascii=True` fallback for CP949/non-UTF-8 streams."""
+    target = sys.stdout if file is None else file
+    rendered = json.dumps(obj, ensure_ascii=False, indent=indent)
+    try:
+        print(rendered, file=target)
+    except UnicodeEncodeError:
+        print(json.dumps(obj, ensure_ascii=True, indent=indent), file=target)
+
+
 def _detect_existing_crypto_mode(db_path: Path) -> Optional[bool]:
     if not db_path.is_file() or db_path.is_symlink():
         return None
@@ -95,7 +131,7 @@ def _load_calibration_negatives_jsonl(
     if target.stat().st_size > max_bytes:
         raise ValueError(f"Negatives JSONL file exceeds {max_bytes} bytes: {target}")
     pairs: List[Tuple[str, str]] = []
-    for lineno, raw in enumerate(target.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, raw in enumerate(target.read_text(encoding="utf-8-sig").splitlines(), 1):
         line = raw.strip()
         if not line:
             continue
@@ -124,6 +160,7 @@ def _hooks_db_path(explicit_hooks_db: str, *, home: Optional[Path]) -> Path:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_stdio_utf8()
     ap = argparse.ArgumentParser(prog="mories-lite", description="Zero-Docker Certified Agent Memory CLI")
     ap.add_argument("--db-path", default="", help="Explicit SQLite WAL database path (overrides --project)")
     ap.add_argument("--project", default="", help="Named project store slug (e.g. 'personal' or 'my-app')")
@@ -235,6 +272,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_audit.add_argument("--include-experience", action="store_true", help="Also scan chronological experience logs")
     p_audit.add_argument("--nli", action="store_true", help="Opt-in local offline 3-class NLI semantic contradiction check")
     p_audit.add_argument("--nli-model", default="MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli", help="Local HF NLI model")
+    p_audit.add_argument(
+        "--max-items",
+        type=int,
+        default=DEFAULT_MAX_AUDIT_ITEMS,
+        help=f"Max active items to scan (default: {DEFAULT_MAX_AUDIT_ITEMS}; 0 = unlimited)",
+    )
+    p_audit.add_argument(
+        "--max-pairs",
+        type=int,
+        default=DEFAULT_MAX_AUDIT_PAIRS,
+        help=f"Max candidate pairs to evaluate (default: {DEFAULT_MAX_AUDIT_PAIRS}; 0 = unlimited)",
+    )
 
     p_wiki = sub.add_parser("wiki-export", help="Render SQLite WAL memory into a Markdown Wiki View folder")
     p_wiki.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
@@ -345,7 +394,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_iw.add_argument("--profile", choices=("obsidian", "llm-wiki", "rd", "claude-md"), default="obsidian")
     p_iw.add_argument("--default-kind", choices=("fact", "decision", "experience"), default="fact")
     p_iw.add_argument("--dry-run", action="store_true", help="Scan & plan migration without writing to SQLite")
+    p_iw.add_argument(
+        "--dedup-mode",
+        choices=("content", "warn", "path"),
+        default="content",
+        help="Duplicate handling across roots: content (skip identical content, default), warn, or path",
+    )
     p_iw.add_argument("--no-audit", action="store_true", help="Skip post-import 0-LLM conflict audit")
+    p_iw.add_argument("--max-items", type=int, default=DEFAULT_MAX_AUDIT_ITEMS, help="Audit max items (0 = unlimited)")
+    p_iw.add_argument("--max-pairs", type=int, default=DEFAULT_MAX_AUDIT_PAIRS, help="Audit max pairs (0 = unlimited)")
     p_iw.add_argument("--no-auto-link-related", action="store_true", help="Disable 0-LLM auto RELATED_TO linking by shared identifiers/rare tags")
     p_iw.add_argument("--auto-link", action="store_true", help="Link CONTRADICTS edges for conflicts detected during post-import audit")
     p_iw.add_argument("--nli", action="store_true", help="Opt-in local offline DeBERTa-v3 semantic conflict audit")
@@ -376,9 +433,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pipe.add_argument("--namespace", default="default", help="Target namespace (default: default)")
     p_pipe.add_argument("--default-kind", choices=("fact", "decision", "experience"), default="fact")
     p_pipe.add_argument("--dry-run", action="store_true", help="Plan pipeline without writing")
+    p_pipe.add_argument(
+        "--dedup-mode",
+        choices=("content", "warn", "path"),
+        default="content",
+        help="Duplicate handling across roots: content (skip identical content, default), warn, or path",
+    )
     p_pipe.add_argument("--auto-link", action="store_true", help="Link CONTRADICTS edges on detected conflicts")
     p_pipe.add_argument("--no-auto-link-related", action="store_true", help="Disable 0-LLM auto RELATED_TO linking by shared identifiers/rare tags")
     p_pipe.add_argument("--no-audit", action="store_true", help="Skip post-import 0-LLM conflict audit")
+    p_pipe.add_argument("--max-items", type=int, default=DEFAULT_MAX_AUDIT_ITEMS, help="Audit max items (0 = unlimited)")
+    p_pipe.add_argument("--max-pairs", type=int, default=DEFAULT_MAX_AUDIT_PAIRS, help="Audit max pairs (0 = unlimited)")
     p_pipe.add_argument("--wiki-out", default="", help="Optional clean Markdown Wiki View output directory")
     p_pipe.add_argument("--graph-out", default="", help="Optional offline graph output file (.cypher/.graphml/.jsonld)")
     p_pipe.add_argument("--graph-format", choices=("cypher", "graphml", "jsonld"), default="cypher")
@@ -406,7 +471,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Commands that don't require opening a memory store directly
     if args.cmd == "projects":
-        print(json.dumps(list_projects(home=home_arg), ensure_ascii=False, indent=2))
+        _emit_json(list_projects(home=home_arg))
         return 0
 
     if args.cmd == "ui":
@@ -422,7 +487,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         host_bound, port_bound = srv.server_address[:2]
         url_host = f"[{host_bound}]" if ":" in str(host_bound) else str(host_bound)
         url = f"http://{url_host}:{port_bound}/"
-        print(f"Mories Lite Local Dashboard (read-only) listening at {url} (Ctrl-C to stop)", flush=True)
+        _safe_print_text(f"Mories Lite Local Dashboard (read-only) listening at {url} (Ctrl-C to stop)", flush=True)
         if args.open_browser:
             import webbrowser
 
@@ -444,20 +509,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 bind_dir=bind_dir,
                 crypto_enabled=bool(args.crypto),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.proj_cmd == "bind":
             res = bind_directory(args.bind_dir, args.slug, home=home_arg)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.proj_cmd == "unbind":
             res = unbind_directory(args.bind_dir, home=home_arg)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
 
     if args.cmd == "setup":
         res = render_setup_snippet(args.client, project=eff_project)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _emit_json(res)
         return 0
 
     if args.cmd == "pack" and args.pack_cmd == "verify":
@@ -467,10 +532,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 expected_sha256=args.expected_sha256,
                 ca_bundle=args.ca_bundle,
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
-            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
             return 2
 
     if args.cmd == "hook":
@@ -494,15 +559,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 event_types=ev_types,
                 target_agent=(args.target_agent.strip() or None),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.hook_cmd == "list":
             res = hstore.list_hooks(owner=args.owner, project=args.hook_project)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.hook_cmd == "delete":
             res = hstore.delete_hook(owner=args.owner, project=args.hook_project, hook_id=args.hook_id)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.hook_cmd == "emit":
             ids = [x.strip() for x in str(args.item_ids).split(",") if x.strip()]
@@ -515,7 +580,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 topic=args.topic,
                 item_ids=ids,
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.hook_cmd == "poll":
             res = hstore.poll_events(
@@ -527,17 +592,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 from_agent=(args.from_agent.strip() or None),
                 limit=args.limit,
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
 
     if args.cmd == "calibrate":
         alphas = [float(a.strip()) for a in str(args.alphas).split(",") if a.strip()]
         snap = _resolve_hf_local_snapshot(args.model)
         if snap is None:
-            print(
-                json.dumps({"ok": False, "error": f"Local offline HF snapshot not found for {args.model!r}"}),
-                file=sys.stderr,
-            )
+            _emit_json({"ok": False, "error": f"Local offline HF snapshot not found for {args.model!r}"}, file=sys.stderr, indent=None)
             return 2
         verifier = SplitConformalVerifier(
             model_name=args.model,
@@ -551,21 +613,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         verifier.calibrate_from_pairs(pairs, alphas=alphas)
         saved = verifier.save_calibration(args.out)
-        print(json.dumps({"ok": True, "out_path": str(Path(args.out).expanduser()), "calibration": saved}, indent=2))
+        _emit_json({"ok": True, "out_path": str(Path(args.out).expanduser()), "calibration": saved})
         return 0
 
     if args.cmd == "migrate":
         if bool(args.in_path) == bool(args.from_project):
-            print(
-                json.dumps({"ok": False, "error": "Specify exactly one of --in <bundle.json> or --from-project <slug>"}),
-                file=sys.stderr,
-            )
+            _emit_json({"ok": False, "error": "Specify exactly one of --in <bundle.json> or --from-project <slug>"}, file=sys.stderr, indent=None)
             return 2
         if args.from_project:
             src_slug = validate_project_slug(args.from_project, allow_personal=True)
             src_db = project_db_path(src_slug, home=home_arg)
             if not src_db.is_file():
-                print(json.dumps({"ok": False, "error": f"Project DB not found: {src_db}"}), file=sys.stderr)
+                _emit_json({"ok": False, "error": f"Project DB not found: {src_db}"}, file=sys.stderr, indent=None)
                 return 2
             src_crypto = _resolve_crypto_flag(src_db, bool(args.crypto))
             with tempfile.TemporaryDirectory(prefix="mories_mig_") as td:
@@ -589,7 +648,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ca_bundle=args.ca_bundle,
                 )
             res["source_project"] = src_slug
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         res = migrate_bundle_to_full(
             args.in_path,
@@ -599,7 +658,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             allow_insecure_http=bool(args.allow_insecure_http),
             ca_bundle=args.ca_bundle,
         )
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _emit_json(res)
         return 0
 
     if args.cmd == "promote":
@@ -626,7 +685,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         finally:
             src_eng.close()
             pers_eng.close()
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _emit_json(res)
         return 0
 
     db_path, proj_label, res_source = resolve_db_path(
@@ -667,29 +726,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "artifact_size_bytes": v["artifact_size_bytes"],
                     "manifest": v["manifest"],
                 }
-                print(json.dumps(dry_out, ensure_ascii=False, indent=2))
+                _emit_json(dry_out)
                 return 0
             except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
-                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
                 return 2
         if args.pack_cmd == "list" and not db_path.exists():
             try:
                 ns = _validate_namespace(args.namespace)
             except (PersonalLiteValidationError, ValueError) as exc:
-                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
                 return 2
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "namespace": ns,
-                        "packs_count": 0,
-                        "packs": [],
-                        "target_db_exists": False,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
+            _emit_json(
+                {
+                    "ok": True,
+                    "namespace": ns,
+                    "packs_count": 0,
+                    "packs": [],
+                    "target_db_exists": False,
+                }
             )
             return 0
 
@@ -701,18 +756,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 deps[mod] = getattr(m, "__version__", "installed")
             except Exception:
                 deps[mod] = None
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "python": sys.version.split()[0],
-                    "project": proj_label,
-                    "resolution_source": res_source,
-                    "db_path": str(db_path),
-                    "deps": deps,
-                },
-                indent=2,
-            )
+        _emit_json(
+            {
+                "ok": True,
+                "python": sys.version.split()[0],
+                "project": proj_label,
+                "resolution_source": res_source,
+                "db_path": str(db_path),
+                "deps": deps,
+            }
         )
         return 0
 
@@ -728,11 +780,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             from . import mcp_server
         except ImportError as exc:
-            print(
-                json.dumps(
-                    {"ok": False, "error": "Install optional MCP extra: pip install 'mories-lite[mcp]'", "detail": str(exc)}
-                ),
+            _emit_json(
+                {"ok": False, "error": "Install optional MCP extra: pip install 'mories-lite[mcp]'", "detail": str(exc)},
                 file=sys.stderr,
+                indent=None,
             )
             return 2
         mcp_server.main()
@@ -762,9 +813,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if pers_eng is not None:
                 pers_eng.close()
         if args.as_json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
         else:
-            print(res["rendered_context"])
+            _safe_print_text(res["rendered_context"])
         return 0
 
     local_ml_for_cmd = "off"
@@ -775,32 +826,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.cmd == "init":
             st = store.status()
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "initialized": True,
-                        "project": proj_label,
-                        "resolution_source": res_source,
-                        "db_path": str(db_path),
-                        "status": st,
-                    },
-                    indent=2,
-                )
+            _emit_json(
+                {
+                    "ok": True,
+                    "initialized": True,
+                    "project": proj_label,
+                    "resolution_source": res_source,
+                    "db_path": str(db_path),
+                    "status": st,
+                }
             )
             return 0
         if args.cmd == "status":
             st = store.status()
             st["project"] = proj_label
             st["resolution_source"] = res_source
-            print(json.dumps(st, indent=2))
+            _emit_json(st)
             return 0
         if args.cmd == "pre-compact":
             res = render_pre_compact(store, project_label=proj_label, namespace=args.namespace)
             if args.as_json:
-                print(json.dumps(res, ensure_ascii=False, indent=2))
+                _emit_json(res)
             else:
-                print(res["reminder_text"])
+                _safe_print_text(res["reminder_text"])
             return 0
         if args.cmd == "compact":
             res = compact_store(
@@ -809,7 +857,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 prune_acked_inbox=bool(args.prune_acked_inbox),
                 prune_closed_sessions=bool(args.prune_closed_sessions),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "audit":
             res = audit_store_conflicts(
@@ -819,8 +867,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 auto_link_contradicts=bool(args.auto_link),
                 use_nli=bool(args.nli),
                 nli_model=args.nli_model,
+                max_items=int(args.max_items),
+                max_pairs=int(args.max_pairs),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "wiki-export":
             res = export_markdown_wiki(
@@ -830,7 +880,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_superseded=bool(args.include_superseded),
                 allow_plaintext_export=bool(args.allow_plaintext_export),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "export":
             res = export_bundle_to_file(
@@ -840,7 +890,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_revoked=bool(args.include_revoked),
                 allow_plaintext_export=bool(args.allow_plaintext_export),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "import":
             res = import_bundle_into_lite(
@@ -851,7 +901,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_audit=bool(args.audit),
                 dry_run=bool(args.dry_run),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "merge-db":
             res = merge_lite_db(
@@ -864,7 +914,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_audit=not bool(args.no_audit),
                 dry_run=bool(args.dry_run),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "pack":
             try:
@@ -896,7 +946,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         include_tags=inc_tags or None,
                         include_item_ids=inc_ids or None,
                     )
-                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    _emit_json(res)
                     return 0
                 if args.pack_cmd == "install":
                     res = install_knowledge_pack(
@@ -910,7 +960,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         dry_run=bool(args.dry_run),
                         ca_bundle=args.ca_bundle,
                     )
-                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    _emit_json(res)
                     return 0
                 if args.pack_cmd == "list":
                     res = list_installed_packs(
@@ -918,10 +968,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         namespace=args.namespace,
                         allow_plaintext_list=bool(args.allow_plaintext_list),
                     )
-                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    _emit_json(res)
                     return 0
             except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
-                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
                 return 2
         if args.cmd == "import-wiki":
             res = run_migration_pipeline(
@@ -931,12 +981,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 default_kind=args.default_kind,
                 namespace=args.namespace,
                 dry_run=bool(args.dry_run),
+                dedup_mode=args.dedup_mode,
                 run_audit=not bool(args.no_audit),
                 auto_link_contradicts=bool(args.auto_link),
                 auto_link_related=not bool(args.no_auto_link_related),
+                audit_max_items=int(args.max_items),
+                audit_max_pairs=int(args.max_pairs),
                 use_nli=bool(args.nli),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "import-graph":
             res = run_migration_pipeline(
@@ -949,7 +1002,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 auto_link_contradicts=bool(args.auto_link),
                 auto_link_related=bool(args.auto_link_related),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "export-graph":
             res = export_graph_to_file(
@@ -960,7 +1013,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_superseded=not bool(args.active_only),
                 allow_plaintext_export=bool(args.allow_plaintext_export),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
         if args.cmd == "pipeline":
             res = run_migration_pipeline(
@@ -971,15 +1024,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 default_kind=args.default_kind,
                 namespace=args.namespace,
                 dry_run=bool(args.dry_run),
+                dedup_mode=args.dedup_mode,
                 run_audit=not bool(args.no_audit),
                 auto_link_contradicts=bool(args.auto_link),
                 auto_link_related=not bool(args.no_auto_link_related),
+                audit_max_items=int(args.max_items),
+                audit_max_pairs=int(args.max_pairs),
                 wiki_out=(args.wiki_out or None),
                 graph_out=(args.graph_out or None),
                 graph_format=args.graph_format,
                 allow_plaintext_export=bool(args.allow_plaintext_export),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _emit_json(res)
             return 0
     finally:
         store.close()
