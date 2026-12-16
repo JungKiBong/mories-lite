@@ -2,6 +2,24 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.9.5] - 2026-12-17
+### Read-Only & Encrypted Knowledge Packs, Online Multi-DB Switching, DB Original Viewer & Web UI Upgrade
+- **Read-only Knowledge Pack guardrail (`store.py`, `lifecycle.py`, `projects.py`, `pack.py`, `cli.py`, `web_ui.py`)**:
+  - Enforced `lite_meta.read_only` inside `MoriesPersonalLiteEngine._write_tx()` (double-checked before and inside `BEGIN IMMEDIATE`), `remember`, `compact_store`, and `install_knowledge_pack` while preserving `promote` into `personal.db`.
+  - Added provider `access_mode` (`read_only` | `read_write`) to `pack create --read-only`; `read_only` packs auto-install as isolated `projects/<slug>.db` (`0o600` SQLite with `read_only=1` so FTS5, Web UI, `show`, and `list_projects` work immediately) and block accidental re-export unless `--force` is passed.
+  - Added local owner lock/unlock commands (`mories-lite project lock|unlock <slug>`, refusing `personal`), `[RO]` badges in Web UI, and `read_only` metadata across `list_projects`, `switch_project`, and `status`.
+- **Opt-in `MLPK1` AEAD transit/hosting encryption (`pack_crypto.py`, `pack.py`, `cli.py`)**:
+  - Added pure opt-in `AES-256-GCM` pack encryption (`pip install "mories-lite[crypto]"`; core stays pure stdlib) with `mories-lite pack keygen --out <keyfile>` (`raw256`, `0o600`), bounded `scrypt` passphrase mode (`maxmem=64 MiB`), canonical AAD binding `(schema_version, pack_name, version, namespace, access_mode, inner_format)`, and KDF cross-checks.
+  - Never accepts keys on CLI argv or MCP; fails fast (`pack_key_required`) before `init_project` in non-TTY shells, refuses `--key-file` without `--encrypt`, and refuses `--key-file` inside `--out`.
+- **Curated Knowledge DB Gate (`pack.py`, `cli.py`, `SKILL.md`)**:
+  - Stamped `lite_meta.pack_kind='knowledge_pack'` and `pack_access_mode` into exported `pack.db` files; rejects arbitrary non-pack `.db` files without `manifest.json` unless `--allow-raw-db` is explicitly passed (v0.9.4 manifested packs remain 100% backward compatible).
+- **Online Multi-DB Switching & Upgraded Web UI (`mcp_server.py`, `cli.py`, `web_ui.py`)**:
+  - Added `list_projects` and `switch_project` actions to `mories_lite_index` (preserving the strict 7-tool MCP surface invariant) plus `pack install --as-project <slug>`.
+  - Added embedded daemon-thread UI (`serve --with-ui`) and zombie-free lifecycle commands (`mories-lite ui start|status|stop`) with `0o600` `ui.state.json` and `X-Mories-UI-Token` authenticated `/api/health`.
+  - Upgraded Web UI with a pure-SVG interactive Knowledge Graph (fixing missing hit-to-hit edges), Korean/English (`KO`/`EN`) i18n, Light/Dark theme, and `--read-only`/`--encrypt` pack composer options.
+- **DB Original-Content Viewer (`web_ui.py`, `cli.py`, `SKILL.md`)**:
+  - Added `/item/<id>`, `/source`, `/api/source`, and serverless `mories-lite show <item_id|--source <file>>` so citations render stored DB text cleanly even if original local Markdown files moved or were deleted.
+
 ## [0.9.4] - 2026-12-16
 ### Real-World Bug Fixes (Windows CP949, Cross-Root Dedup, Free-Text `supersedes`, Large-Vault Audit)
 - **Windows CP949 console crash fix (`cli.py`, `hook_waiter.py`)**: Reconfigures non-UTF-8 stdio streams to UTF-8 on entry and wraps all CLI JSON/text output in `_emit_json` / `_safe_print_text` with lossless `ensure_ascii=True` / `errors="replace"` fallbacks so Unicode/emoji output never crashes with `UnicodeEncodeError` after DB writes succeed.

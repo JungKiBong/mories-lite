@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
-"""Mories Lite CLI (`init | status | doctor | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | import-wiki | import-graph | export-graph | pipeline | merge-db | pack | ui | calibrate | export | import | migrate | serve`)."""
+"""Mories Lite CLI (`init | status | doctor | show | project | projects | prime | pre-compact | setup | compact | promote | hook | audit | wiki-export | import-wiki | import-graph | export-graph | pipeline | merge-db | pack | ui | calibrate | export | import | migrate | serve`)."""
 from __future__ import annotations
 
 import argparse
+import hmac
+import http.client
 import importlib
 import json
 import os
 from pathlib import Path
+import re
+import secrets
+import signal
 import sqlite3
 import ssl
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any, List, Optional, Sequence, Tuple
 import urllib.parse
 
@@ -38,15 +47,28 @@ from .migration import (
     migrate_bundle_to_full,
 )
 from .pack import (
+    PackCryptoError,
     PackSecurityError,
     create_knowledge_pack,
+    generate_pack_keyfile,
     install_knowledge_pack,
     list_installed_packs,
     verify_knowledge_pack,
 )
 from .pipeline import run_migration_pipeline
-from .web_ui import create_ui_server
+from .web_ui import (
+    ALLOWED_UI_HOSTS,
+    _build_viewer_href,
+    _detect_db_crypto_fail_closed,
+    _item_detail_with_links,
+    _safe_anchor_id,
+    _validate_item_id_param,
+    create_ui_server,
+    get_source_document_chunks,
+    render_item_html,
+)
 from .projects import (
+    MAX_PROJECTS_LIMIT,
     bind_directory,
     init_project,
     list_projects,
@@ -54,10 +76,11 @@ from .projects import (
     promote_item_to_personal,
     resolve_db_path,
     resolve_lite_home,
+    set_project_read_only,
     unbind_directory,
     validate_project_slug,
 )
-from .store import MoriesPersonalLiteEngine, PersonalLiteValidationError
+from .store import MoriesPersonalLiteEngine, PersonalLiteError, PersonalLiteValidationError
 from .wiki_export import export_markdown_wiki
 
 
@@ -119,6 +142,248 @@ def _resolve_crypto_flag(db_path: Path, explicit_crypto: bool) -> bool:
     return bool(detected) if detected is not None else False
 
 
+_OS_SYSTEM_ROOT_SYMLINKS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
+_WIN_RESERVED_STEMS: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+_ALLOWED_HTML_SUFFIXES: frozenset[str] = frozenset({".html", ".htm"})
+
+
+def _safe_view_stem(item_id: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_.-]", "_", str(item_id or ""))[:80].strip("._") or "item"
+    if stem.split(".", 1)[0].lower() in _WIN_RESERVED_STEMS:
+        stem = f"item_{stem}"
+    return stem
+
+
+def _write_safe_view_html(raw_out: Path, html_text: str) -> Path:
+    """Atomically write an offline HTML view (`0o600`), rejecting traversal, symlinks, UNC paths, and non-HTML suffixes."""
+    raw_str = str(raw_out or "")
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise PersonalLiteValidationError("Invalid HTML output path")
+    if raw_str.startswith("\\\\") or raw_str.startswith("//"):
+        raise PersonalLiteValidationError("Refusing UNC/network HTML output path")
+    if ".." in raw_out.parts:
+        raise PersonalLiteValidationError("Refusing HTML output path containing '..' traversal")
+    expanded = raw_out.expanduser()
+    if ".." in expanded.parts:
+        raise PersonalLiteValidationError("Refusing HTML output path containing '..' traversal")
+    if expanded.suffix.lower() not in _ALLOWED_HTML_SUFFIXES:
+        raise PersonalLiteValidationError("HTML output path must end with .html or .htm")
+    # Anchor relative paths to CWD without resolving symlinks so symlinked CWD/ancestors are inspected.
+    cand = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    if cand.is_symlink():
+        raise PersonalLiteValidationError("Refusing to write HTML view through a symlink target")
+    if cand.exists() and cand.is_dir():
+        raise PersonalLiteValidationError("HTML output path must be a file, not a directory")
+    for anc in (cand.parent, *cand.parent.parents):
+        if str(anc) in _OS_SYSTEM_ROOT_SYMLINKS:
+            continue
+        if anc.is_symlink():
+            raise PersonalLiteValidationError(f"Refusing to write HTML view through symlink ancestor: {anc.name}")
+    parent = cand.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    elif not parent.is_dir():
+        raise PersonalLiteValidationError("HTML output parent path is not a directory")
+    tmp_name = ""
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".mories_view_", suffix=".tmp", dir=str(parent))
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(html_text)
+            fh.flush()
+        os.replace(tmp_name, cand)
+        tmp_name = ""
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return cand
+
+
+def _format_show_text(
+    detail: dict[str, Any],
+    *,
+    project: str,
+    namespace: str,
+    ui_url: str,
+    source_ui_url: Optional[str],
+    source_doc: Optional[dict[str, Any]],
+) -> str:
+    item = detail.get("item") if isinstance(detail.get("item"), dict) else {}
+    links = detail.get("links") if isinstance(detail.get("links"), list) else []
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    lines: List[str] = [
+        f"=== Mories Lite Stored Record ({project} / {namespace}) ===",
+        f"Item ID     : {item.get('item_id', '')}",
+        f"Kind / Type : {item.get('memory_kind', 'fact')} / {meta.get('doc_type', 'knowledge')}",
+        f"Valid Time  : {item.get('valid_time', '')}",
+    ]
+    sf = str(meta.get("source_file") or "").strip()
+    if sf:
+        loc = sf
+        ls = meta.get("line_start")
+        le = meta.get("line_end") or ls
+        if ls:
+            loc += f":{ls}-{le}"
+        if meta.get("page"):
+            loc += f" (p.{meta.get('page')})"
+        lines.append(f"Source      : {loc}")
+    if meta.get("source_pack"):
+        lines.append(f"Pack        : pack:{meta.get('source_pack')}")
+    lines.append(f"DB View URL : {ui_url}")
+    if source_ui_url:
+        lines.append(f"Source URL  : {source_ui_url}")
+    lines.append("")
+    lines.append(str(item.get("content") or ""))
+    if links:
+        lines.append("")
+        lines.append(f"--- Graph Relations ({len(links)}) ---")
+        for lk in links:
+            arrow = "->" if lk.get("direction") == "outbound" else "<-"
+            reason = f" ({lk.get('reason')})" if lk.get("reason") else ""
+            lines.append(
+                f"  [{lk.get('rel_type')}] {arrow} {lk.get('peer_id')}{reason}: {lk.get('peer_preview', '')}"
+            )
+    if source_doc and source_doc.get("ok"):
+        chunks = source_doc.get("chunks") or []
+        lines.append("")
+        lines.append(f"=== Reassembled Source Document ({source_doc.get('source_file')}, {source_doc.get('total_chunks')} chunks) ===")
+        target_id = str(item.get("item_id") or "")
+        for idx, ch in enumerate(chunks, start=1):
+            cid = str(ch.get("item_id") or "")
+            cmeta = ch.get("metadata") if isinstance(ch.get("metadata"), dict) else {}
+            ls = cmeta.get("line_start")
+            le = cmeta.get("line_end") or ls
+            loc = f"lines {ls}-{le}" if ls else f"chunk #{idx}"
+            marker = " <<< CITED" if cid == target_id else ""
+            lines.append(f"\n[{loc}] ({cid}){marker}")
+            lines.append(str(ch.get("content") or ""))
+    return "\n".join(lines)
+
+
+_MAX_UI_STATE_BYTES = 16 * 1024
+
+
+def _ui_state_path(home: Optional[Path]) -> Path:
+    root = resolve_lite_home(home)
+    p = root / "ui.state.json"
+    if p.is_symlink():
+        raise PersonalLiteValidationError(f"Refusing symlinked UI state file: {p}")
+    return p
+
+
+def _read_ui_state(home: Optional[Path]) -> Optional[dict[str, Any]]:
+    p = _ui_state_path(home)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PersonalLiteValidationError(f"Refusing to open UI state file {p}: {exc}") from exc
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_UI_STATE_BYTES:
+            return None
+        fd_owned = False
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _write_ui_state(home: Optional[Path], state: dict[str, Any]) -> Path:
+    p = _ui_state_path(home)
+    p.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    tmp_name = ""
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".ui_state_", suffix=".tmp", dir=str(p.parent))
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+        os.replace(tmp_name, p)
+        tmp_name = ""
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return p
+
+
+def _remove_ui_state_if_token(home: Optional[Path], expected_token: Optional[str] = None) -> bool:
+    try:
+        p = _ui_state_path(home)
+    except PersonalLiteValidationError:
+        return False
+    if expected_token is not None:
+        cur = _read_ui_state(home)
+        if cur is None or not hmac.compare_digest(str(cur.get("server_token") or ""), str(expected_token)):
+            return False
+    try:
+        p.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def _probe_ui_health(host: str, port: int, *, expected_token: Optional[str] = None, expected_pid: Optional[int] = None) -> Optional[dict[str, Any]]:
+    h = str(host or "127.0.0.1").strip().lower()
+    if h not in ALLOWED_UI_HOSTS or not isinstance(port, int) or port < 1 or port > 65535:
+        return None
+    url_host = f"[{h}]" if ":" in h else h
+    hdrs = {"Host": f"{url_host}:{port}"}
+    if expected_token is not None:
+        hdrs["X-Mories-UI-Token"] = str(expected_token)
+    conn = http.client.HTTPConnection(h, port, timeout=1.5)
+    try:
+        conn.request("GET", "/api/health", headers=hdrs)
+        resp = conn.getresponse()
+        body = resp.read(8192)
+        if resp.status != 200:
+            return None
+        data = json.loads(body.decode("utf-8"))
+        if not isinstance(data, dict) or not data.get("ok"):
+            return None
+        if expected_token is not None and data.get("token_match") is not True:
+            return None
+        if expected_pid is not None and int(data.get("pid") or -1) != int(expected_pid):
+            return None
+        return data
+    except Exception:
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _load_calibration_negatives_jsonl(
     path: Path, *, premise_hypothesis_order: bool
 ) -> List[Tuple[str, str]]:
@@ -176,6 +441,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_doc = sub.add_parser("doctor", help="Check runtime & optional dependencies")
     p_doc.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
 
+    # Serverless DB original-content viewer (`mories-lite show <item_id>`)
+    p_show = sub.add_parser(
+        "show",
+        help="Show a stored SQLite memory record (and optional full reassembled source document) without needing the UI server",
+    )
+    p_show.add_argument("item_id", help="Stored item_id to inspect from SQLite DB")
+    p_show.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_show.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_show.add_argument("--text", action="store_true", help="Render human-readable text to stdout instead of JSON")
+    p_show.add_argument("--full-source", action="store_true", help="Also reassemble all stored chunks sharing metadata.source_file")
+    p_show.add_argument("--html-out", default="", help="Write standalone zero-JS offline HTML view to this file path")
+    p_show.add_argument("--open-html", action="store_true", help="Generate offline HTML view (0o600) and open it in the default browser")
+    p_show.add_argument("--ui-port", type=int, default=18480, help="Local UI port for deep-link URLs (default: 18480)")
+    p_show.add_argument(
+        "--allow-plaintext-stdout",
+        action="store_true",
+        help="Explicitly permit decrypted JSON/--text stdout from a crypto_enabled=True DB",
+    )
+    p_show.add_argument(
+        "--allow-plaintext-export",
+        action="store_true",
+        help="Explicitly permit decrypted offline HTML export from a crypto_enabled=True DB",
+    )
+
     # Project management (zero catalog.db)
     p_proj = sub.add_parser("project", help="Manage isolated per-project SQLite databases and 0600 directory bindings")
     proj_sub = p_proj.add_subparsers(dest="proj_cmd", required=True)
@@ -187,6 +476,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pbind.add_argument("--dir", dest="bind_dir", default=".", help="Directory to bind (default: current directory)")
     p_punbind = proj_sub.add_parser("unbind", help="Remove a directory binding from bindings.json")
     p_punbind.add_argument("--dir", dest="bind_dir", default=".", help="Directory to unbind (default: current directory)")
+    p_plock = proj_sub.add_parser("lock", help="Mark a named project DB read-only (blocks agent/CLI writes)")
+    p_plock.add_argument("slug", help="Target project slug (cannot lock 'personal')")
+    p_punlock = proj_sub.add_parser("unlock", help="Make a read-only project DB writable again (local owner control)")
+    p_punlock.add_argument("slug", help="Target project slug")
     sub.add_parser("projects", help="List personal and per-project SQLite stores via directory scan")
 
     # 0-LLM Agent Lifecycle Helpers
@@ -350,23 +643,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pk_create.add_argument("--doc-types", default="", help="Optional comma-separated doc_type filter (e.g. paper,patent,decision)")
     p_pk_create.add_argument("--include-tags", default="", help="Optional comma-separated item tag filter (export matching items only)")
     p_pk_create.add_argument("--include-ids", default="", help="Optional comma-separated item_ids to cherry-pick (e.g. selected from dashboard UI)")
+    p_pk_create.add_argument("--access-mode", choices=("read_only", "read_write"), default="read_write", help="Provider access policy for installed standalone pack DBs (default: read_write)")
+    p_pk_create.add_argument("--read-only", action="store_true", help="Shorthand for --access-mode read_only (recommended for reference/SOP packs)")
+    p_pk_create.add_argument("--encrypt", action="store_true", help="Encrypt pack artifact (`pack.db.enc`) via AES-256-GCM (requires `mories-lite[crypto]`)")
+    p_pk_create.add_argument("--key-file", default="", help="Path to 0600 access keyfile (generated by `pack keygen`) or passphrase file")
+    p_pk_create.add_argument("--force", action="store_true", help="Allow re-exporting from a read-only shared pack DB")
     p_pk_create.add_argument("--no-readme", action="store_true", help="Skip generating default README.md stub")
     p_pk_create.add_argument("--allow-plaintext-export", action="store_true", help="Permit decrypted export from crypto DB")
+
+    p_pk_keygen = pack_sub.add_parser("keygen", help="Generate a 256-bit random access keyfile (0600) for encrypted Knowledge Packs")
+    p_pk_keygen.add_argument("--out", required=True, help="Output keyfile path (store OUTSIDE the shareable pack folder)")
+    p_pk_keygen.add_argument("--overwrite", action="store_true", help="Overwrite an existing keyfile")
 
     p_pk_verify = pack_sub.add_parser("verify", help="Verify manifest.json + SHA-256 + schema of a local or HTTPS/GitHub pack (read-only)")
     p_pk_verify.add_argument("source", help="Local pack dir/manifest/.db/.json OR https:// GitHub/pack URL")
     p_pk_verify.add_argument("--home", dest="cmd_home", default="", help="Optional Mories Lite home directory")
     p_pk_verify.add_argument("--sha256", dest="expected_sha256", default="", help="Optional (or required for raw remote .db) 64-hex SHA-256 pin")
+    p_pk_verify.add_argument("--key-file", default="", help="Optional access keyfile to also verify decrypted inner DB schema")
+    p_pk_verify.add_argument("--allow-raw-db", action="store_true", help="Permit verifying a bare local/remote .db without manifest.json or pack_kind='knowledge_pack'")
     p_pk_verify.add_argument("--ca-bundle", default="", help="Optional PEM CA bundle for enterprise HTTPS")
 
     p_pk_install = pack_sub.add_parser("install", help="Verify and install a local or HTTPS/GitHub knowledge pack into Mories Lite")
     p_pk_install.add_argument("source", help="Local pack dir/manifest/.db/.json OR https:// GitHub/pack URL")
     p_pk_install.add_argument("--project", dest="cmd_project", default="", help="Target project slug override")
+    p_pk_install.add_argument(
+        "--as-project",
+        dest="as_project",
+        default="",
+        help="Verify and dynamically install into a dedicated new isolated project DB (`projects/<slug>.db`)",
+    )
     p_pk_install.add_argument("--db-path", dest="cmd_db_path", default="", help="Explicit SQLite DB path override")
     p_pk_install.add_argument("--home", dest="cmd_home", default="", help="Mories Lite home directory override")
     p_pk_install.add_argument("--namespace", default="", help="Optional target namespace override")
     p_pk_install.add_argument("--pack-name", default="", help="Optional override for pack provenance tag")
     p_pk_install.add_argument("--sha256", dest="expected_sha256", default="", help="Optional (or required for raw remote .db) 64-hex SHA-256 pin")
+    p_pk_install.add_argument("--key-file", default="", help="Access keyfile for encrypted Knowledge Packs (`pack.db.enc`)")
+    p_pk_install.add_argument("--allow-raw-db", action="store_true", help="Permit installing a bare .db without manifest.json or pack_kind='knowledge_pack'")
+    p_pk_install.add_argument("--allow-merge", action="store_true", help="Permit merging a read_only pack into an existing writable DB")
     p_pk_install.add_argument("--no-working-states", action="store_true", help="Skip importing working_state checkpoints")
     p_pk_install.add_argument("--no-audit", action="store_true", help="Skip post-install 0-LLM conflict audit")
     p_pk_install.add_argument("--dry-run", action="store_true", help="Verify and preview install plan without writing")
@@ -379,12 +692,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pk_list.add_argument("--namespace", default="default", help="Target namespace (default: default)")
     p_pk_list.add_argument("--allow-plaintext-list", action="store_true", help="Permit listing decrypted pack names from crypto DB")
 
-    p_ui = sub.add_parser("ui", help="Launch loopback-only read-only local memory dashboard & search UI (zero external deps)")
+    p_ui = sub.add_parser("ui", help="Launch or manage loopback-only read-only local memory dashboard (`ui [run|start|status|stop]`)")
+    p_ui.add_argument("ui_action", nargs="?", choices=("run", "start", "status", "stop"), default="run", help="Lifecycle action (default: run foreground)")
     p_ui.add_argument("--project", dest="cmd_project", default="", help="Initial project slug (default: personal/bound)")
     p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host only (127.0.0.1, localhost, ::1)")
-    p_ui.add_argument("--port", type=int, default=18480, help="Local TCP port (default: 18480)")
+    p_ui.add_argument("--port", type=int, default=18480, help="Local TCP port (default: 18480; 0 = ephemeral)")
     p_ui.add_argument("--open", dest="open_browser", action="store_true", help="Open the local dashboard URL in default browser")
     p_ui.add_argument("--allow-plaintext-ui", action="store_true", help="Explicitly permit viewing an encrypted DB locally")
+    p_ui.add_argument("--idle-timeout", type=float, default=0.0, help="Optional auto-shutdown idle timeout in seconds (0 = disabled)")
+    p_ui.add_argument("--write-state", action="store_true", help=argparse.SUPPRESS)
 
     # 0-LLM Migration Pipeline & Offline Graph Interop (v0.7.0)
     p_iw = sub.add_parser("import-wiki", help="Idempotently migrate an Obsidian / LLM-Wiki / CLAUDE.md folder or file into Mories Lite (0-LLM)")
@@ -462,6 +778,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_srv = sub.add_parser("serve", help="Run the 7-tool stdio FastMCP server (requires `pip install mories-lite[mcp]`)")
     p_srv.add_argument("--project", dest="cmd_project", default="", help="Optional project slug to pin")
+    p_srv.add_argument("--with-ui", action="store_true", help="Also run embedded read-only loopback Web UI in a daemon thread (zero zombies)")
+    p_srv.add_argument("--ui-host", default="127.0.0.1", help="Embedded UI loopback host (default: 127.0.0.1)")
+    p_srv.add_argument("--ui-port", type=int, default=18480, help="Embedded UI starting TCP port (default: 18480, auto-fallback)")
+    p_srv.add_argument("--allow-plaintext-ui", action="store_true", help="Explicitly permit viewing encrypted DB over embedded local UI")
 
     args = ap.parse_args(argv)
     eff_home = (getattr(args, "cmd_home", "") or args.home or "").strip()
@@ -475,7 +795,181 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.cmd == "ui":
+        ui_act = str(args.ui_action or "run").strip().lower()
+        if ui_act == "status":
+            st_obj = _read_ui_state(home_arg)
+            if not st_obj:
+                _emit_json({"ok": True, "running": False})
+                return 0
+            h_val = str(st_obj.get("host") or "127.0.0.1")
+            p_val = int(st_obj.get("port") or 0)
+            pid_val = int(st_obj.get("pid") or -1)
+            tok_val = str(st_obj.get("server_token") or "")
+            health = _probe_ui_health(h_val, p_val, expected_token=tok_val, expected_pid=pid_val)
+            if health is None:
+                _remove_ui_state_if_token(home_arg, expected_token=tok_val)
+                _emit_json({"ok": True, "running": False, "stale_cleaned": True})
+                return 0
+            url_h = f"[{h_val}]" if ":" in h_val else h_val
+            _emit_json(
+                {
+                    "ok": True,
+                    "running": True,
+                    "pid": pid_val,
+                    "host": h_val,
+                    "port": p_val,
+                    "url": f"http://{url_h}:{p_val}/",
+                    "active_project": health.get("active_project"),
+                    "uptime_sec": health.get("uptime_sec"),
+                }
+            )
+            return 0
+        if ui_act == "stop":
+            st_obj = _read_ui_state(home_arg)
+            if not st_obj:
+                _emit_json({"ok": True, "stopped": False, "running": False})
+                return 0
+            h_val = str(st_obj.get("host") or "127.0.0.1")
+            p_val = int(st_obj.get("port") or 0)
+            pid_val = int(st_obj.get("pid") or -1)
+            tok_val = str(st_obj.get("server_token") or "")
+            health = _probe_ui_health(h_val, p_val, expected_token=tok_val, expected_pid=pid_val)
+            if health is None:
+                _remove_ui_state_if_token(home_arg, expected_token=tok_val)
+                _emit_json({"ok": True, "stopped": False, "running": False, "stale_cleaned": True})
+                return 0
+            try:
+                os.kill(pid_val, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError as exc:
+                _emit_json({"ok": False, "stopped": False, "error": "permission_denied", "detail": str(exc)}, file=sys.stderr, indent=None)
+                return 2
+            stopped = False
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if _probe_ui_health(h_val, p_val, expected_token=tok_val, expected_pid=pid_val) is None:
+                    stopped = True
+                    break
+                time.sleep(0.05)
+            if not stopped:
+                _emit_json(
+                    {"ok": False, "stopped": False, "error": "stop_timeout", "pid": pid_val, "port": p_val},
+                    file=sys.stderr,
+                    indent=None,
+                )
+                return 2
+            _remove_ui_state_if_token(home_arg, expected_token=tok_val)
+            _emit_json({"ok": True, "stopped": True, "pid": pid_val, "port": p_val})
+            return 0
+        if ui_act == "start":
+            # Check if an already-verified daemon is alive (avoid duplicate servers)
+            st_obj = _read_ui_state(home_arg)
+            if st_obj:
+                h_val = str(st_obj.get("host") or "127.0.0.1")
+                p_val = int(st_obj.get("port") or 0)
+                pid_val = int(st_obj.get("pid") or -1)
+                tok_val = str(st_obj.get("server_token") or "")
+                health = _probe_ui_health(h_val, p_val, expected_token=tok_val, expected_pid=pid_val)
+                if health is not None:
+                    url_h = f"[{h_val}]" if ":" in h_val else h_val
+                    url = f"http://{url_h}:{p_val}/"
+                    if args.open_browser:
+                        import webbrowser
+
+                        webbrowser.open(url)
+                    _emit_json({"ok": True, "running": True, "already_running": True, "pid": pid_val, "port": p_val, "url": url})
+                    return 0
+                _remove_ui_state_if_token(home_arg, expected_token=tok_val)
+            if str(args.host).strip().lower() not in ALLOWED_UI_HOSTS:
+                _emit_json({"ok": False, "error": "invalid_host", "detail": "Non-loopback host refused"}, file=sys.stderr, indent=None)
+                return 2
+            # Fail-closed pre-check before spawning background process
+            pinned_db = Path(args.db_path).expanduser() if args.db_path else None
+            tok = secrets.token_hex(16)
+            child_cmd = [sys.executable, "-m", "mories_lite.cli"]
+            if home_arg is not None:
+                child_cmd.extend(["--home", str(home_arg)])
+            if pinned_db is not None:
+                child_cmd.extend(["--db-path", str(pinned_db)])
+            child_cmd.extend(["ui", "run", "--write-state", "--host", str(args.host), "--port", str(int(args.port))])
+            if eff_project:
+                child_cmd.extend(["--project", eff_project])
+            if args.allow_plaintext_ui:
+                child_cmd.append("--allow-plaintext-ui")
+            if float(args.idle_timeout or 0.0) > 0.0:
+                child_cmd.extend(["--idle-timeout", str(float(args.idle_timeout))])
+            child_env = dict(os.environ)
+            child_env["MORIES_LITE_UI_SERVER_TOKEN"] = tok
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "close_fds": True,
+                "env": child_env,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(child_cmd, **popen_kwargs)
+            deadline = time.monotonic() + 5.0
+            started_state: Optional[dict[str, Any]] = None
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                cur = _read_ui_state(home_arg)
+                if cur and hmac.compare_digest(str(cur.get("server_token") or ""), tok) and int(cur.get("pid") or -1) == proc.pid:
+                    h_live = str(cur.get("host") or args.host)
+                    p_live = int(cur.get("port") or 0)
+                    if _probe_ui_health(h_live, p_live, expected_token=tok, expected_pid=proc.pid) is not None:
+                        started_state = cur
+                        break
+                time.sleep(0.05)
+            if started_state is None:
+                # Reap failed child cleanly (escalate to SIGKILL on timeout so zero zombies remain)
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                _remove_ui_state_if_token(home_arg, expected_token=tok)
+                _emit_json(
+                    {"ok": False, "error": "ui_start_failed", "detail": "Background UI failed to start (check DB exists, port available, or --allow-plaintext-ui)"},
+                    file=sys.stderr,
+                    indent=None,
+                )
+                return 2
+            h_live = str(started_state.get("host") or args.host)
+            p_live = int(started_state.get("port") or 0)
+            url_h = f"[{h_live}]" if ":" in h_live else h_live
+            url = f"http://{url_h}:{p_live}/"
+            if args.open_browser:
+                import webbrowser
+
+                webbrowser.open(url)
+            _emit_json({"ok": True, "running": True, "already_running": False, "pid": proc.pid, "host": h_live, "port": p_live, "url": url})
+            return 0
+
+        # Foreground (`ui` or `ui run`)
         pinned_db = Path(args.db_path).expanduser() if args.db_path else None
+        env_tok = os.environ.get("MORIES_LITE_UI_SERVER_TOKEN", "").strip() or None
+        idle_sec = max(0.0, float(args.idle_timeout or 0.0))
         srv = create_ui_server(
             host=args.host,
             port=int(args.port),
@@ -483,21 +977,67 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             project=eff_project,
             db_path=pinned_db,
             allow_plaintext_ui=bool(args.allow_plaintext_ui),
+            server_token=env_tok,
+            idle_timeout_seconds=idle_sec,
         )
         host_bound, port_bound = srv.server_address[:2]
         url_host = f"[{host_bound}]" if ":" in str(host_bound) else str(host_bound)
         url = f"http://{url_host}:{port_bound}/"
-        _safe_print_text(f"Mories Lite Local Dashboard (read-only) listening at {url} (Ctrl-C to stop)", flush=True)
-        if args.open_browser:
-            import webbrowser
-
-            webbrowser.open(url)
+        write_state = bool(args.write_state or env_tok)
+        stop_event = threading.Event()
+        prev_term = None
         try:
+            if write_state:
+                _write_ui_state(
+                    home_arg,
+                    {
+                        "schema_version": "mories.lite.ui_state.v1",
+                        "pid": os.getpid(),
+                        "host": str(host_bound),
+                        "port": int(port_bound),
+                        "server_token": srv._ui_token,
+                    },
+                )
+
+            def _handle_signal(_signum: int, _frame: Any) -> None:
+                if not stop_event.is_set():
+                    stop_event.set()
+                    threading.Thread(target=srv.shutdown, daemon=True).start()
+
+            if threading.current_thread() is threading.main_thread():
+                try:
+                    prev_term = signal.signal(signal.SIGTERM, _handle_signal)
+                except Exception:
+                    prev_term = None
+
+            if idle_sec > 0.0:
+                def _idle_watchdog() -> None:
+                    while not stop_event.wait(timeout=min(1.0, max(0.05, idle_sec / 4.0))):
+                        if (time.monotonic() - srv._ui_last_activity) >= idle_sec:
+                            stop_event.set()
+                            srv.shutdown()
+                            return
+
+                threading.Thread(target=_idle_watchdog, name="mories-lite-ui-idle", daemon=True).start()
+
+            _safe_print_text(f"Mories Lite Local Dashboard (read-only) listening at {url} (Ctrl-C to stop)", flush=True)
+            if args.open_browser:
+                import webbrowser
+
+                webbrowser.open(url)
             srv.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            stop_event.set()
             srv.server_close()
+            if write_state:
+                _remove_ui_state_if_token(home_arg, expected_token=srv._ui_token)
+            if prev_term is not None:
+                try:
+                    signal.signal(signal.SIGTERM, prev_term)
+                except Exception:
+                    pass
         return 0
 
     if args.cmd == "project":
@@ -519,11 +1059,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = unbind_directory(args.bind_dir, home=home_arg)
             _emit_json(res)
             return 0
+        if args.proj_cmd in ("lock", "unlock"):
+            try:
+                res = set_project_read_only(args.slug, args.proj_cmd == "lock", home=home_arg)
+                _emit_json(res)
+                return 0
+            except (PersonalLiteError, ValueError) as exc:
+                _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+                return 2
 
     if args.cmd == "setup":
         res = render_setup_snippet(args.client, project=eff_project)
         _emit_json(res)
         return 0
+
+    if args.cmd == "pack" and args.pack_cmd == "keygen":
+        try:
+            res = generate_pack_keyfile(args.out, overwrite=bool(args.overwrite))
+            _emit_json(res)
+            return 0
+        except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, OSError) as exc:
+            _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+            return 2
 
     if args.cmd == "pack" and args.pack_cmd == "verify":
         try:
@@ -531,10 +1088,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.source,
                 expected_sha256=args.expected_sha256,
                 ca_bundle=args.ca_bundle,
+                key_file=(args.key_file or None),
+                allow_raw_db=bool(args.allow_raw_db),
             )
             _emit_json(res)
             return 0
-        except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+        except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
             _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
             return 2
 
@@ -688,6 +1247,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _emit_json(res)
         return 0
 
+    # Handle `pack install --as-project <slug>` AND auto-isolated `--as-project` for `read_only` packs
+    as_project_slug: Optional[str] = None
+    as_project_pre_verified: Optional[dict[str, Any]] = None
+    as_project_pinned_sha256: Optional[str] = None
+    if args.cmd == "pack" and args.pack_cmd == "install" and str(getattr(args, "as_project", "") or "").strip():
+        if eff_db_path or eff_project:
+            _emit_json(
+                {"ok": False, "error": "Cannot combine --as-project with --project or --db-path"},
+                file=sys.stderr,
+                indent=None,
+            )
+            return 2
+        try:
+            as_project_slug = validate_project_slug(args.as_project, allow_personal=False)
+            eff_project = as_project_slug
+        except (PersonalLiteValidationError, ValueError) as exc:
+            _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+    elif (
+        args.cmd == "pack"
+        and args.pack_cmd == "install"
+        and not eff_db_path
+        and not eff_project
+        and not os.environ.get("MORIES_LITE_DB_PATH", "").strip()
+        and not os.environ.get("MORIES_LITE_PROJECT", "").strip()
+        and not bool(getattr(args, "allow_merge", False))
+    ):
+        # Auto-route `access_mode="read_only"` packs into an isolated read-only project DB when no explicit target was given
+        try:
+            v_peek = verify_knowledge_pack(
+                args.source,
+                expected_sha256=args.expected_sha256,
+                ca_bundle=args.ca_bundle,
+                key_file=(args.key_file or None),
+                allow_raw_db=bool(args.allow_raw_db),
+            )
+            # Always pin peeked artifact SHA-256 against TOCTOU swap (even for read_write packs!)
+            as_project_pinned_sha256 = args.expected_sha256 or str(v_peek["artifact_sha256"])
+            if v_peek.get("access_mode") == "read_only":
+                raw_slug = str(args.pack_name or v_peek["pack_name"] or "").strip().lower().replace(".", "-")
+                try:
+                    as_project_slug = validate_project_slug(raw_slug, allow_personal=False)
+                except PersonalLiteValidationError:
+                    prefixed = f"pack-{raw_slug}"[:64]
+                    try:
+                        as_project_slug = validate_project_slug(prefixed, allow_personal=False)
+                    except PersonalLiteValidationError as exc2:
+                        raise PersonalLiteValidationError(
+                            f"Cannot auto-derive project slug from pack name {raw_slug!r}; pass `--as-project <slug>` explicitly"
+                        ) from exc2
+                eff_project = as_project_slug
+                as_project_pre_verified = v_peek
+        except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+            _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+
     db_path, proj_label, res_source = resolve_db_path(
         db_path=(eff_db_path or None),
         project=eff_project,
@@ -696,16 +1311,77 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     crypto_enabled = _resolve_crypto_flag(db_path, bool(args.crypto))
 
     # Zero-Mutation pre-open guards for `pack` when DB does not exist yet
+    created_as_project_db = False
     if args.cmd == "pack":
         from .migration import _normalize_source_pack
         from .store import _validate_namespace
 
-        if args.pack_cmd == "install" and bool(args.dry_run) and not db_path.exists():
+        if args.pack_cmd == "install" and as_project_slug:
+            if db_path.exists():
+                _emit_json(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Project {as_project_slug!r} already exists; use `--project {as_project_slug}` "
+                            "to merge into an existing project DB, or choose a new slug for `--as-project`"
+                        ),
+                    },
+                    file=sys.stderr,
+                    indent=None,
+                )
+                return 2
+            proj_dir = resolve_lite_home(home_arg) / "projects"
+            if proj_dir.is_dir():
+                existing_cnt = sum(1 for p in proj_dir.glob("*.db") if not p.is_symlink())
+                if existing_cnt >= MAX_PROJECTS_LIMIT:
+                    _emit_json(
+                        {"ok": False, "error": f"Project limit reached ({MAX_PROJECTS_LIMIT}); refuse creating unbounded DB files"},
+                        file=sys.stderr,
+                        indent=None,
+                    )
+                    return 2
+
+        if args.pack_cmd == "install" and as_project_slug and not bool(args.dry_run):
+            # Verify pack integrity & validate args FIRST, pin artifact SHA-256 against TOCTOU swap
             try:
-                v = verify_knowledge_pack(
+                v_pre = as_project_pre_verified or verify_knowledge_pack(
                     args.source,
                     expected_sha256=args.expected_sha256,
                     ca_bundle=args.ca_bundle,
+                    key_file=(args.key_file or None),
+                    allow_raw_db=bool(args.allow_raw_db),
+                )
+                # Fail fast BEFORE creating projects/<slug>.db if encrypted pack has no key in non-TTY shell
+                if v_pre.get("encrypted") and not v_pre.get("decrypted_verified"):
+                    has_key_src = bool(
+                        str(args.key_file or "").strip()
+                        or os.environ.get("MORIES_LITE_PACK_KEY", "").strip()
+                        or (sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+                    )
+                    if not has_key_src:
+                        raise PackCryptoError(
+                            "pack_key_required: Encrypted knowledge pack requires --key-file <path>, "
+                            "MORIES_LITE_PACK_KEY env var, or an interactive terminal. "
+                            "Never paste passphrases into AI agent chat."
+                        )
+                _normalize_source_pack(args.pack_name or None, fallback=v_pre["pack_name"])
+                _validate_namespace(args.namespace or v_pre["source_namespace"])
+                as_project_pinned_sha256 = args.expected_sha256 or str(v_pre["artifact_sha256"])
+                init_project(as_project_slug, home=home_arg, crypto_enabled=bool(args.crypto))
+                created_as_project_db = True
+                crypto_enabled = _resolve_crypto_flag(db_path, bool(args.crypto))
+            except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+                _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+                return 2
+
+        if args.pack_cmd == "install" and bool(args.dry_run) and not db_path.exists():
+            try:
+                v = as_project_pre_verified or verify_knowledge_pack(
+                    args.source,
+                    expected_sha256=args.expected_sha256,
+                    ca_bundle=args.ca_bundle,
+                    key_file=(args.key_file or None),
+                    allow_raw_db=bool(args.allow_raw_db),
                 )
                 eff_pack = _normalize_source_pack(args.pack_name or None, fallback=v["pack_name"])
                 tgt_ns = _validate_namespace(args.namespace or v["source_namespace"])
@@ -713,6 +1389,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "ok": True,
                     "dry_run": True,
                     "target_db_exists": False,
+                    "as_project": as_project_slug,
+                    "will_create_project": bool(as_project_slug),
+                    "encrypted": bool(v.get("encrypted", False)),
+                    "decrypted_verified": bool(v.get("decrypted_verified", True)),
+                    "access_mode": v.get("access_mode", "read_write"),
                     "source_pack": eff_pack,
                     "source_namespace": v["source_namespace"],
                     "target_namespace": tgt_ns,
@@ -728,7 +1409,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 }
                 _emit_json(dry_out)
                 return 0
-            except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+            except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
                 _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
                 return 2
         if args.pack_cmd == "list" and not db_path.exists():
@@ -747,6 +1428,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 }
             )
             return 0
+
+    if args.cmd == "show":
+        if not db_path.is_file() or db_path.is_symlink():
+            _emit_json({"ok": False, "error": "db_not_found", "detail": f"Mories Lite DB not found: {db_path}"}, file=sys.stderr, indent=None)
+            return 2
+        if int(args.ui_port) < 1 or int(args.ui_port) > 65535:
+            _emit_json({"ok": False, "error": "invalid_ui_port", "detail": "ui_port must be in [1, 65535]"}, file=sys.stderr, indent=None)
+            return 2
+        try:
+            detected_crypto = _detect_db_crypto_fail_closed(db_path)
+        except PersonalLiteValidationError as exc:
+            _emit_json({"ok": False, "error": "invalid_db", "detail": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+        if detected_crypto:
+            crypto_enabled = True
+        wants_html = bool(args.html_out or args.open_html)
+        if crypto_enabled and wants_html and not bool(args.allow_plaintext_export):
+            _emit_json(
+                {
+                    "ok": False,
+                    "error": "plaintext_export_refused",
+                    "detail": "Refusing to write decrypted HTML from crypto_enabled=True DB without --allow-plaintext-export",
+                },
+                file=sys.stderr,
+                indent=None,
+            )
+            return 2
+        if crypto_enabled and not wants_html and not bool(args.allow_plaintext_stdout):
+            _emit_json(
+                {
+                    "ok": False,
+                    "error": "plaintext_stdout_refused",
+                    "detail": "Refusing to emit decrypted stdout from crypto_enabled=True DB without --allow-plaintext-stdout",
+                },
+                file=sys.stderr,
+                indent=None,
+            )
+            return 2
 
     if args.cmd == "doctor":
         deps = {}
@@ -777,6 +1496,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             os.environ["MORIES_LITE_PROJECT"] = eff_project
         if args.crypto:
             os.environ["MORIES_LITE_CRYPTO"] = "1"
+        if getattr(args, "with_ui", False):
+            os.environ["MORIES_LITE_AUTO_UI"] = "1"
+            os.environ["MORIES_LITE_UI_HOST"] = str(args.ui_host)
+            os.environ["MORIES_LITE_UI_PORT"] = str(int(args.ui_port))
+            if getattr(args, "allow_plaintext_ui", False):
+                os.environ["MORIES_LITE_ALLOW_PLAINTEXT_UI"] = "1"
         try:
             from . import mcp_server
         except ImportError as exc:
@@ -824,6 +1549,119 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     store = MoriesPersonalLiteEngine(db_path=db_path, crypto_enabled=crypto_enabled, local_ml_mode=local_ml_for_cmd)
     try:
+        if args.cmd == "show":
+            try:
+                iid = _validate_item_id_param(args.item_id)
+                det = _item_detail_with_links(store, iid, namespace=args.namespace, viewer_agent_id=None)
+            except (PersonalLiteError, ValueError) as exc:
+                _emit_json({"ok": False, "error": "show_failed", "detail": str(exc)}, file=sys.stderr, indent=None)
+                return 2
+            if not det.get("ok"):
+                _emit_json(det, file=sys.stderr, indent=None)
+                return 2
+            item_obj = det["item"]
+            meta = item_obj.get("metadata") if isinstance(item_obj.get("metadata"), dict) else {}
+            sf = str(meta.get("source_file") or "").strip()
+            ui_base = f"http://127.0.0.1:{int(args.ui_port)}"
+            ui_url = _build_viewer_href(
+                f"/item/{urllib.parse.quote(iid, safe='')}",
+                dashboard_base=ui_base,
+                project=proj_label,
+                namespace=args.namespace,
+            )
+            source_ui_url: Optional[str] = None
+            if sf:
+                source_ui_url = _build_viewer_href(
+                    "/source",
+                    dashboard_base=ui_base,
+                    project=proj_label,
+                    namespace=args.namespace,
+                    extra={"file": sf, "highlight": iid},
+                    fragment=_safe_anchor_id(iid),
+                )
+            source_doc: Optional[dict[str, Any]] = None
+            if bool(args.full_source) and sf:
+                try:
+                    source_doc = get_source_document_chunks(store, sf, namespace=args.namespace, viewer_agent_id=None)
+                except (PersonalLiteError, ValueError) as exc:
+                    _emit_json({"ok": False, "error": "show_failed", "detail": str(exc)}, file=sys.stderr, indent=None)
+                    return 2
+            wants_html = bool(args.html_out or args.open_html)
+            if wants_html:
+                try:
+                    html_doc = render_item_html(
+                        det,
+                        project=proj_label,
+                        namespace=args.namespace,
+                        source_chunks=source_doc,
+                        dashboard_base=ui_base,
+                        offline_csp_meta=True,
+                    )
+                    if args.html_out:
+                        out_target = Path(args.html_out)
+                    else:
+                        views_dir = resolve_lite_home(home_arg) / "views"
+                        if views_dir.is_symlink():
+                            raise PersonalLiteValidationError("Refusing to use symlinked views directory")
+                        if not views_dir.exists():
+                            views_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                        elif not views_dir.is_dir():
+                            raise PersonalLiteValidationError("views path is not a directory")
+                        try:
+                            os.chmod(views_dir, 0o700)
+                        except OSError:
+                            pass
+                        safe_stem = _safe_view_stem(iid)
+                        suffix = "_full.html" if bool(args.full_source) else ".html"
+                        out_target = views_dir / f"{safe_stem}{suffix}"
+                    written = _write_safe_view_html(out_target, html_doc)
+                except (PersonalLiteError, ValueError, OSError) as exc:
+                    _emit_json({"ok": False, "error": "html_export_failed", "detail": str(exc)}, file=sys.stderr, indent=None)
+                    return 2
+                opened = False
+                if bool(args.open_html):
+                    import webbrowser
+
+                    opened = bool(webbrowser.open(written.as_uri()))
+                _emit_json(
+                    {
+                        "ok": True,
+                        "item_id": iid,
+                        "project": proj_label,
+                        "namespace": args.namespace,
+                        "html_path": str(written),
+                        "opened": opened,
+                        "full_source_included": bool(source_doc and source_doc.get("ok")),
+                        "ui_url": ui_url,
+                        "source_ui_url": source_ui_url,
+                    }
+                )
+                return 0
+            if bool(args.text):
+                _safe_print_text(
+                    _format_show_text(
+                        det,
+                        project=proj_label,
+                        namespace=args.namespace,
+                        ui_url=ui_url,
+                        source_ui_url=source_ui_url,
+                        source_doc=source_doc,
+                    )
+                )
+                return 0
+            out_payload: dict[str, Any] = {
+                "ok": True,
+                "project": proj_label,
+                "namespace": args.namespace,
+                "item": item_obj,
+                "links": det.get("links") or [],
+                "ui_url": ui_url,
+                "source_ui_url": source_ui_url,
+            }
+            if source_doc is not None:
+                out_payload["source_document"] = source_doc
+            _emit_json(out_payload)
+            return 0
         if args.cmd == "init":
             st = store.status()
             _emit_json(
@@ -923,6 +1761,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     dt_list = [d.strip() for d in str(args.doc_types).split(",") if d.strip()]
                     inc_tags = [t.strip() for t in str(args.include_tags).split(",") if t.strip()]
                     inc_ids = [i.strip() for i in str(args.include_ids).split(",") if i.strip()]
+                    eff_access = "read_only" if bool(args.read_only) else str(args.access_mode or "read_write")
                     res = create_knowledge_pack(
                         store,
                         args.out,
@@ -936,6 +1775,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         tags=tag_list,
                         namespace=args.namespace,
                         artifact_format=args.pack_format,
+                        access_mode=eff_access,
+                        encrypt=bool(args.encrypt),
+                        key_file=(args.key_file or None),
+                        allow_prompt=True,
+                        force_reexport=bool(args.force),
                         allow_plaintext_export=bool(args.allow_plaintext_export),
                         with_readme=not bool(args.no_readme),
                         include_experience=bool(args.include_experience),
@@ -949,17 +1793,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     _emit_json(res)
                     return 0
                 if args.pack_cmd == "install":
+                    eff_sha = as_project_pinned_sha256 or args.expected_sha256
                     res = install_knowledge_pack(
                         store,
                         args.source,
                         pack_name=(args.pack_name or None),
                         target_namespace=(args.namespace or None),
-                        expected_sha256=args.expected_sha256,
+                        expected_sha256=eff_sha,
                         include_working_states=not bool(args.no_working_states),
                         run_audit=not bool(args.no_audit),
                         dry_run=bool(args.dry_run),
                         ca_bundle=args.ca_bundle,
+                        key_file=(args.key_file or None),
+                        allow_prompt=True,
+                        allow_raw_db=bool(args.allow_raw_db),
+                        allow_merge_read_only=bool(args.allow_merge),
+                        target_is_isolated_pack_project=bool(as_project_slug),
                     )
+                    if as_project_slug:
+                        res["installed_as_project"] = as_project_slug
                     _emit_json(res)
                     return 0
                 if args.pack_cmd == "list":
@@ -970,7 +1822,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     )
                     _emit_json(res)
                     return 0
-            except (PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+            except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
+                if created_as_project_db:
+                    # Clean up newly created project DB family so failed install leaves zero orphan DBs
+                    try:
+                        store.close()
+                    except Exception:
+                        pass
+                    for suffix in ("", "-wal", "-shm"):
+                        cand_p = Path(f"{db_path}{suffix}")
+                        try:
+                            if cand_p.exists() and not cand_p.is_symlink():
+                                cand_p.unlink()
+                        except OSError:
+                            pass
                 _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
                 return 2
         if args.cmd == "import-wiki":

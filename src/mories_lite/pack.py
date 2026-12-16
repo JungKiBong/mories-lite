@@ -50,6 +50,16 @@ from .migration import (
     merge_lite_db,
     verify_bundle_integrity,
 )
+from .pack_crypto import (
+    PackCryptoError,
+    assert_keyfile_outside_dir,
+    build_pack_aad,
+    decrypt_pack_bytes,
+    encrypt_pack_bytes,
+    generate_pack_keyfile,
+    load_pack_key_material,
+    require_pack_crypto_available,
+)
 from .store import (
     ALLOWED_DOC_TYPES,
     ALLOWED_MEMORY_KINDS,
@@ -63,6 +73,7 @@ from .store import (
 )
 
 PACK_SCHEMA_VERSION = "mories.knowledge_pack.v1"
+ALLOWED_ACCESS_MODES: frozenset[str] = frozenset({"read_only", "read_write"})
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_CA_BUNDLE_BYTES = 10 * 1024 * 1024
 MAX_REMOTE_PACK_BYTES = 128 * 1024 * 1024
@@ -114,7 +125,71 @@ def _validate_sha256_hex(raw: str, *, label: str = "sha256") -> str:
     return val
 
 
-def _validate_artifact_filename(raw: str, *, expected_format: Optional[str] = None) -> str:
+def _validate_access_mode(raw: Optional[str]) -> str:
+    val = str(raw or "read_write").strip().lower()
+    if val not in ALLOWED_ACCESS_MODES:
+        raise PackSecurityError(
+            f"Unsupported access_mode {raw!r}; expected one of {sorted(ALLOWED_ACCESS_MODES)}"
+        )
+    return val
+
+
+def _read_sqlite_pack_access_mode(db_path: Path) -> str:
+    """Read optional `lite_meta.pack_access_mode` from a bare SQLite pack DB (strictly read-only)."""
+    uri = f"file:{urllib.parse.quote(db_path.resolve().as_posix(), safe='/:')}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return "read_write"
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
+        row = conn.execute("SELECT v FROM lite_meta WHERE k = 'pack_access_mode'").fetchone()
+        if row is not None and str(row[0] or "").strip():
+            return _validate_access_mode(str(row[0]))
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return "read_write"
+
+
+def _assert_is_knowledge_pack_sqlite(db_path: Path) -> None:
+    """Verify a bare SQLite file (without manifest.json) is a genuine Mories Knowledge Pack DB."""
+    uri = f"file:{urllib.parse.quote(db_path.resolve().as_posix(), safe='/:')}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    except sqlite3.Error as exc:
+        raise PackSecurityError(f"Target file is not a readable SQLite database: {exc}") from None
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
+            if str(r[1] or "").lstrip().upper().startswith("CREATE TABLE")
+        }
+        required = {"lite_meta", "lite_items", "lite_relations", "lite_working_state"}
+        if not required.issubset(tables):
+            raise PackSecurityError(
+                "Target SQLite file is not a valid Mories Lite knowledge database (missing required tables)"
+            )
+        row = conn.execute("SELECT v FROM lite_meta WHERE k = 'pack_kind'").fetchone()
+        if row is None or str(row[0] or "").strip().lower() != "knowledge_pack":
+            raise PackSecurityError(
+                "Target SQLite file is not a curated Mories Knowledge Pack "
+                "(missing manifest.json and lite_meta.pack_kind='knowledge_pack'). "
+                "Build a shareable pack via `mories-lite pack create`, use `mories-lite merge-db`, or pass `--allow-raw-db`."
+            )
+    except PackSecurityError:
+        raise
+    except sqlite3.Error as exc:
+        raise PackSecurityError(f"SQLite knowledge DB validation failed: {exc}") from None
+    finally:
+        conn.close()
+
+
+def _validate_artifact_filename(raw: str, *, expected_format: Optional[str] = None, encrypted: bool = False) -> str:
     name = str(raw or "").strip()
     if (
         not name
@@ -126,6 +201,14 @@ def _validate_artifact_filename(raw: str, *, expected_format: Optional[str] = No
     ):
         raise PackSecurityError(f"Invalid pack artifact filename {raw!r}; expected safe single filename")
     low = name.lower()
+    if encrypted:
+        if expected_format == "sqlite" and not low.endswith((".db.enc", ".sqlite.enc", ".sqlite3.enc")):
+            raise PackSecurityError(f"Encrypted SQLite artifact filename must end with .db.enc/.sqlite.enc/.sqlite3.enc: {name!r}")
+        if expected_format == "json_bundle" and not low.endswith(".json.enc"):
+            raise PackSecurityError(f"Encrypted JSON bundle artifact filename must end with .json.enc: {name!r}")
+        if expected_format is None and not low.endswith((".db.enc", ".sqlite.enc", ".sqlite3.enc", ".json.enc")):
+            raise PackSecurityError(f"Unsupported encrypted pack artifact extension: {name!r}")
+        return name
     if expected_format == "sqlite" and not low.endswith((".db", ".sqlite", ".sqlite3")):
         raise PackSecurityError(f"SQLite artifact filename must end with .db/.sqlite/.sqlite3: {name!r}")
     if expected_format == "json_bundle" and not low.endswith(".json"):
@@ -299,11 +382,26 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> Dict[str, Any]:
     fmt = str(art.get("format") or "").strip().lower()
     if fmt not in ("sqlite", "json_bundle"):
         raise PackSecurityError(f"Unsupported artifact.format {fmt!r}; expected 'sqlite' or 'json_bundle'")
-    filename = _validate_artifact_filename(str(art.get("filename") or ""), expected_format=fmt)
+    art_enc = art.get("encrypted", False)
+    if not isinstance(art_enc, bool):
+        raise PackSecurityError("Pack manifest artifact.encrypted must be a boolean")
+    art_cipher = ""
+    art_kdf = ""
+    if art_enc:
+        art_cipher = str(art.get("cipher") or "").strip().lower()
+        art_kdf = str(art.get("kdf") or "").strip().lower()
+        if art_cipher != "aes-256-gcm":
+            raise PackSecurityError(f"Unsupported encrypted artifact.cipher {art_cipher!r}; expected 'aes-256-gcm'")
+        if art_kdf not in ("scrypt", "raw256"):
+            raise PackSecurityError(f"Unsupported encrypted artifact.kdf {art_kdf!r}; expected 'scrypt' or 'raw256'")
+    filename = _validate_artifact_filename(str(art.get("filename") or ""), expected_format=fmt, encrypted=art_enc)
     art_sha = _validate_sha256_hex(str(art.get("sha256") or ""), label="artifact.sha256")
     art_size = art.get("size_bytes")
     if not isinstance(art_size, int) or isinstance(art_size, bool) or art_size <= 0 or art_size > MAX_MERGE_DB_BYTES:
         raise PackSecurityError(f"Invalid artifact.size_bytes: {art_size!r}")
+
+    has_access_mode = "access_mode" in manifest and manifest["access_mode"] is not None
+    access_mode = _validate_access_mode(manifest.get("access_mode")) if has_access_mode else "read_write"
 
     title = _sanitize_pack_text(str(manifest.get("title") or pack_name), max_len=120, field_name="title")
     description = _sanitize_pack_text(str(manifest.get("description") or ""), max_len=500, field_name="description")
@@ -357,6 +455,16 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> Dict[str, Any]:
             "include_tags": es_tags,
         }
 
+    out_art: Dict[str, Any] = {
+        "format": fmt,
+        "filename": filename,
+        "sha256": art_sha,
+        "size_bytes": art_size,
+    }
+    if art_enc:
+        out_art["encrypted"] = True
+        out_art["cipher"] = art_cipher
+        out_art["kdf"] = art_kdf
     out_manifest: Dict[str, Any] = {
         "schema_version": schema,
         "pack_name": pack_name,
@@ -368,16 +476,13 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> Dict[str, Any]:
         "homepage": homepage,
         "tags": tags,
         "namespace": namespace,
-        "artifact": {
-            "format": fmt,
-            "filename": filename,
-            "sha256": art_sha,
-            "size_bytes": art_size,
-        },
+        "artifact": out_art,
         "stats": stats,
         "created_at": created_at,
         "manifest_sha256": computed_hash,
     }
+    if has_access_mode:
+        out_manifest["access_mode"] = access_mode
     if export_scope is not None:
         out_manifest["export_scope"] = export_scope
     return out_manifest
@@ -535,9 +640,9 @@ def normalize_pack_url(raw_url: str) -> Tuple[str, str]:
     return urllib.parse.urlunsplit(("https", netloc, manifest_path, query, "")), "manifest"
 
 
-def _derive_artifact_url_from_manifest(manifest_url: str, filename: str) -> str:
+def _derive_artifact_url_from_manifest(manifest_url: str, filename: str, *, encrypted: bool = False) -> str:
     """Resolve `artifact.filename` strictly inside the same directory as `manifest_url` (no cross-origin SSRF)."""
-    safe_name = _validate_artifact_filename(filename)
+    safe_name = _validate_artifact_filename(filename, encrypted=encrypted)
     parsed = validate_remote_https_url(manifest_url)
     base_dir = parsed.path.rsplit("/", 1)[0] if "/" in parsed.path else ""
     art_path = f"{base_dir}/{safe_name}"
@@ -625,7 +730,7 @@ def _fetch_https_bytes_pinned(
                 req_path,
                 headers={
                     "Host": parsed.netloc,
-                    "User-Agent": "mories-lite-pack/0.9.4",
+                    "User-Agent": "mories-lite-pack/0.9.5",
                     "Accept": "application/octet-stream, application/json;q=0.9",
                     "Accept-Encoding": "identity",
                     "Connection": "close",
@@ -928,6 +1033,7 @@ def _write_clean_sqlite_pack(
     *,
     namespace: str,
     pack_name: str,
+    access_mode: str = "read_write",
     allow_plaintext_export: bool = False,
     include_experience: bool = False,
     include_working_states: bool = False,
@@ -936,6 +1042,7 @@ def _write_clean_sqlite_pack(
     doc_types: Optional[Sequence[str]] = None,
     include_tags: Optional[Sequence[str]] = None,
     include_item_ids: Optional[Sequence[str]] = None,
+    encrypt_fn: Optional[Callable[[bytes], bytes]] = None,
 ) -> Dict[str, Any]:
     """Create a fresh, single-file VACUUMed SQLite DB containing ONLY active shared_local records (zero freelist residue)."""
     snap = _extract_sanitized_pack_snapshot(
@@ -952,6 +1059,10 @@ def _write_clean_sqlite_pack(
         include_item_ids=include_item_ids,
     )
     with tempfile.TemporaryDirectory(prefix="mories_pack_build_") as td:
+        try:
+            os.chmod(td, 0o700)
+        except OSError:
+            pass
         tmp_db = Path(td) / "pack.db"
         eng = MoriesPersonalLiteEngine(db_path=tmp_db, crypto_enabled=False, local_ml_mode="off")
         id_map: Dict[str, str] = {}
@@ -1008,6 +1119,16 @@ def _write_clean_sqlite_pack(
 
         conn = sqlite3.connect(str(tmp_db))
         try:
+            conn.execute(
+                "INSERT INTO lite_meta(k, v) VALUES ('pack_kind', 'knowledge_pack') "
+                "ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+            )
+            conn.execute(
+                "INSERT INTO lite_meta(k, v) VALUES ('pack_access_mode', ?) "
+                "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (access_mode,),
+            )
+            conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.execute("PRAGMA journal_mode = DELETE")
             conn.execute("VACUUM")
@@ -1017,8 +1138,11 @@ def _write_clean_sqlite_pack(
 
         data = tmp_db.read_bytes()
 
+    if encrypt_fn is not None:
+        data = encrypt_fn(data)
+
     if len(data) > MAX_MERGE_DB_BYTES:
-        raise PackSecurityError(f"Generated pack.db ({len(data)} B) exceeds MAX_MERGE_DB_BYTES ({MAX_MERGE_DB_BYTES} B)")
+        raise PackSecurityError(f"Generated pack artifact ({len(data)} B) exceeds MAX_MERGE_DB_BYTES ({MAX_MERGE_DB_BYTES} B)")
 
     out_db.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_out = tempfile.mkstemp(prefix=".mories_pack_db_", suffix=".tmp", dir=str(out_db.parent))
@@ -1059,6 +1183,7 @@ def _write_clean_json_bundle_pack(
     doc_types: Optional[Sequence[str]] = None,
     include_tags: Optional[Sequence[str]] = None,
     include_item_ids: Optional[Sequence[str]] = None,
+    encrypt_fn: Optional[Callable[[bytes], bytes]] = None,
 ) -> Dict[str, Any]:
     """Create a scrubbed, SHA-256-sealed `pack.bundle.json` with exact privacy/secret-scrubbing parity to `pack.db`."""
     snap = _extract_sanitized_pack_snapshot(
@@ -1084,6 +1209,8 @@ def _write_clean_json_bundle_pack(
     }
     bundle["bundle_sha256"] = _canonical_bundle_sha256(bundle)
     raw_bytes = (json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if encrypt_fn is not None:
+        raw_bytes = encrypt_fn(raw_bytes)
     if len(raw_bytes) > MAX_MERGE_DB_BYTES:
         raise PackSecurityError(
             f"Generated pack.bundle.json ({len(raw_bytes)} B) exceeds MAX_MERGE_DB_BYTES ({MAX_MERGE_DB_BYTES} B)"
@@ -1118,11 +1245,19 @@ def _render_pack_readme(manifest: Mapping[str, Any]) -> str:
     art = manifest["artifact"]
     stats = manifest.get("stats") or {}
     tags_s = ", ".join(f"`{t}`" for t in (manifest.get("tags") or [])) or "_none_"
+    acc_mode = str(manifest.get("access_mode") or "read_write")
+    enc_line = (
+        f"- **Encryption**: `aes-256-gcm` (`{art.get('kdf', 'scrypt')}` — access key required via `--key-file`, `MORIES_LITE_PACK_KEY`, or interactive prompt)\n"
+        if art.get("encrypted")
+        else ""
+    )
     return (
         f"# {manifest['title']}\n\n"
         f"{manifest.get('description') or 'Mories Lite portable knowledge pack.'}\n\n"
         f"- **Pack Name**: `{manifest['pack_name']}`\n"
         f"- **Version**: `{manifest['version']}`\n"
+        f"- **Access Mode**: `{acc_mode}`\n"
+        f"{enc_line}"
         f"- **Author**: {manifest.get('author') or '_unspecified_'}\n"
         f"- **License**: `{manifest.get('license') or 'Apache-2.0'}`\n"
         f"- **Artifact**: `{art['filename']}` (`{art['format']}`, `{art['size_bytes']}` bytes)\n"
@@ -1156,6 +1291,12 @@ def create_knowledge_pack(
     tags: Optional[List[str]] = None,
     namespace: str = "default",
     artifact_format: str = "sqlite",
+    access_mode: str = "read_write",
+    encrypt: bool = False,
+    key_file: Optional[str | os.PathLike[str]] = None,
+    key_material: Optional[str] = None,
+    allow_prompt: bool = False,
+    force_reexport: bool = False,
     allow_plaintext_export: bool = False,
     with_readme: bool = True,
     include_experience: bool = False,
@@ -1168,9 +1309,19 @@ def create_knowledge_pack(
 ) -> Dict[str, Any]:
     """Create a verifiable, shareable Mories Lite Knowledge Pack directory (`manifest.json` + artifact).
 
-    Safe-by-default: excludes private items, revoked/purged records, `experience` logs, and `working_state`
-    checkpoints unless explicitly opted in via `include_experience=True` / `include_working_states=True`.
+    Safe-by-default:
+      - Refuses accidental re-packaging from a `read_only` store unless `force_reexport=True`.
+      - Excludes private items, revoked/purged records, `experience` logs, and `working_state`
+        checkpoints unless explicitly opted in.
+      - Optional AEAD transit/hosting encryption (`encrypt=True`, `mories-lite[crypto]`) produces
+        `pack.db.enc` / `pack.bundle.json.enc` with AAD binding manifest fields (note: `manifest.json`
+        and `README.md` remain plaintext metadata).
     """
+    if getattr(store, "read_only", False) and not force_reexport:
+        raise PackSecurityError(
+            "Refusing to re-export from a read-only shared knowledge pack DB "
+            "(accidental re-sharing guardrail; pass --force / force_reexport=True if you are authorized to re-publish)"
+        )
     pack_norm = _normalize_source_pack(pack_name)
     assert pack_norm is not None
     ver = str(version or "1.0.0").strip()
@@ -1180,6 +1331,7 @@ def create_knowledge_pack(
     fmt = str(artifact_format or "sqlite").strip().lower()
     if fmt not in ("sqlite", "json_bundle"):
         raise PackSecurityError(f"Unsupported artifact format {artifact_format!r}; expected 'sqlite' or 'json_bundle'")
+    eff_access = _validate_access_mode(access_mode)
 
     clean_title = _sanitize_pack_text(title or pack_norm, max_len=120, field_name="title")
     clean_desc = _sanitize_pack_text(description, max_len=500, field_name="description")
@@ -1189,16 +1341,63 @@ def create_knowledge_pack(
     clean_tags = _validate_pack_tags(tags or [])
 
     target_dir = _validate_safe_file_path(out_dir, label="out_dir")
+    has_key_arg = bool((key_file is not None and str(key_file).strip()) or (key_material is not None and str(key_material).strip()))
+    if not encrypt and has_key_arg:
+        raise PackSecurityError(
+            "--key-file / key_material requires --encrypt (refusing to silently emit a plaintext pack)"
+        )
+    enc_kdf = ""
+    encrypt_fn: Optional[Callable[[bytes], bytes]] = None
+    if encrypt:
+        try:
+            require_pack_crypto_available()
+        except PackCryptoError as exc:
+            raise PackSecurityError(str(exc)) from None
+        if key_file is not None and str(key_file).strip():
+            try:
+                assert_keyfile_outside_dir(key_file, target_dir)
+            except PackCryptoError as exc:
+                raise PackSecurityError(str(exc)) from None
+        try:
+            key_kind, key_bytes = load_pack_key_material(
+                key_file=key_file,
+                key_material=key_material,
+                allow_prompt=allow_prompt,
+                confirm_prompt=allow_prompt,
+                for_encrypt=True,
+            )
+            aad = build_pack_aad(
+                schema_version=PACK_SCHEMA_VERSION,
+                pack_name=pack_norm,
+                version=ver,
+                namespace=ns,
+                access_mode=eff_access,
+                inner_format=fmt,
+            )
+            enc_kdf = key_kind
+
+            def _do_encrypt(plain: bytes) -> bytes:
+                try:
+                    ct, _ = encrypt_pack_bytes(plain, key_kind=key_kind, key_bytes=key_bytes, aad=aad)
+                    return ct
+                except PackCryptoError as exc:
+                    raise PackSecurityError(str(exc)) from None
+
+            encrypt_fn = _do_encrypt
+        except PackCryptoError as exc:
+            raise PackSecurityError(str(exc)) from None
+
     target_dir.mkdir(parents=True, exist_ok=True)
 
     if fmt == "sqlite":
-        filename = "pack.db"
+        filename = "pack.db.enc" if encrypt else "pack.db"
         art_path = _validate_safe_file_path(target_dir / filename, label="pack_artifact")
         art_stats = _write_clean_sqlite_pack(
             store,
             art_path,
             namespace=ns,
             pack_name=pack_norm,
+            access_mode=eff_access,
             allow_plaintext_export=allow_plaintext_export,
             include_experience=include_experience,
             include_working_states=include_working_states,
@@ -1207,9 +1406,10 @@ def create_knowledge_pack(
             doc_types=doc_types,
             include_tags=include_tags,
             include_item_ids=include_item_ids,
+            encrypt_fn=encrypt_fn,
         )
     else:
-        filename = "pack.bundle.json"
+        filename = "pack.bundle.json.enc" if encrypt else "pack.bundle.json"
         art_path = _validate_safe_file_path(target_dir / filename, label="pack_artifact")
         art_stats = _write_clean_json_bundle_pack(
             store,
@@ -1224,12 +1424,25 @@ def create_knowledge_pack(
             doc_types=doc_types,
             include_tags=include_tags,
             include_item_ids=include_item_ids,
+            encrypt_fn=encrypt_fn,
         )
+
+    art_block: Dict[str, Any] = {
+        "format": fmt,
+        "filename": filename,
+        "sha256": art_stats["sha256"],
+        "size_bytes": art_stats["size_bytes"],
+    }
+    if encrypt:
+        art_block["encrypted"] = True
+        art_block["cipher"] = "aes-256-gcm"
+        art_block["kdf"] = enc_kdf
 
     manifest: Dict[str, Any] = {
         "schema_version": PACK_SCHEMA_VERSION,
         "pack_name": pack_norm,
         "version": ver,
+        "access_mode": eff_access,
         "title": clean_title or pack_norm,
         "description": clean_desc,
         "author": clean_author,
@@ -1237,12 +1450,7 @@ def create_knowledge_pack(
         "homepage": clean_home,
         "tags": clean_tags,
         "namespace": ns,
-        "artifact": {
-            "format": fmt,
-            "filename": filename,
-            "sha256": art_stats["sha256"],
-            "size_bytes": art_stats["size_bytes"],
-        },
+        "artifact": art_block,
         "stats": {
             "items_count": art_stats["items_count"],
             "relations_count": art_stats["relations_count"],
@@ -1311,12 +1519,86 @@ def _write_isolated_temp_bytes(temp_dir: Path, filename: str, data: bytes) -> Pa
     return dst
 
 
+def _decrypt_resolved_artifact_if_needed(
+    resolved: Dict[str, Any],
+    temp_dir: Path,
+    *,
+    key_file: Optional[str | os.PathLike[str]] = None,
+    key_material: Optional[str] = None,
+    allow_prompt: bool = False,
+    require_decrypt: bool = True,
+) -> Dict[str, Any]:
+    manifest = resolved.get("manifest")
+    art = manifest.get("artifact") if isinstance(manifest, Mapping) else {}
+    is_enc = bool(art.get("encrypted", False))
+    resolved["encrypted"] = is_enc
+    resolved["access_mode"] = (
+        str(manifest.get("access_mode") or "read_write")
+        if isinstance(manifest, Mapping)
+        else str(resolved.get("access_mode") or "read_write")
+    )
+    if not is_enc:
+        resolved["decrypted_verified"] = True
+        return resolved
+
+    # Optional decrypt on verify when no key is provided
+    has_key_hint = bool(
+        (key_material is not None and str(key_material).strip())
+        or (key_file is not None and str(key_file).strip())
+        or os.environ.get("MORIES_LITE_PACK_KEY", "").strip()
+    )
+    if not require_decrypt and not has_key_hint:
+        resolved["decrypted_verified"] = False
+        return resolved
+
+    try:
+        key_kind, key_bytes = load_pack_key_material(
+            key_file=key_file,
+            key_material=key_material,
+            allow_prompt=allow_prompt,
+            confirm_prompt=False,
+            for_encrypt=False,
+        )
+        declared_kdf = str(art.get("kdf") or "").strip().lower()
+        if declared_kdf and declared_kdf != key_kind:
+            raise PackCryptoError(
+                f"Access key type mismatch: manifest declares kdf={declared_kdf!r}, supplied key is {key_kind!r}"
+            )
+        aad = build_pack_aad(
+            schema_version=str(manifest["schema_version"]),
+            pack_name=str(manifest["pack_name"]),
+            version=str(manifest["version"]),
+            namespace=str(manifest["namespace"]),
+            access_mode=resolved["access_mode"],
+            inner_format=str(art["format"]),
+        )
+        enc_bytes = Path(resolved["artifact_path"]).read_bytes()
+        plain_bytes = decrypt_pack_bytes(enc_bytes, key_kind=key_kind, key_bytes=key_bytes, aad=aad)
+    except PackCryptoError as exc:
+        raise PackSecurityError(str(exc)) from None
+
+    if len(plain_bytes) > MAX_MERGE_DB_BYTES:
+        raise PackSecurityError(f"Decrypted pack artifact exceeds {MAX_MERGE_DB_BYTES} bytes")
+
+    inner_name = "pack_decrypted.db" if resolved["artifact_format"] == "sqlite" else "pack_decrypted.bundle.json"
+    plain_path = _write_isolated_temp_bytes(temp_dir, inner_name, plain_bytes)
+    if resolved["artifact_format"] == "json_bundle":
+        try:
+            verify_bundle_integrity(json.loads(plain_bytes.decode("utf-8")))
+        except Exception as exc:
+            raise PackSecurityError(f"Decrypted JSON bundle integrity failed: {exc}") from None
+    resolved["artifact_path"] = plain_path
+    resolved["decrypted_verified"] = True
+    return resolved
+
+
 def _resolve_pack_artifact_to_temp(
     source: str,
     temp_dir: Path,
     *,
     expected_sha256: str = "",
     ca_bundle: str = "",
+    allow_raw_db: bool = False,
     fetch_bytes_fn: Optional[Callable[[str, int], Tuple[bytes, str]]] = None,
 ) -> Dict[str, Any]:
     """Resolve and cryptographically verify a local or remote pack into an isolated temp artifact file (zero TOCTOU/sidecars)."""
@@ -1341,11 +1623,12 @@ def _resolve_pack_artifact_to_temp(
                 raise PackSecurityError(f"Invalid JSON in remote manifest.json: {type(exc).__name__}") from None
             manifest = validate_pack_manifest(manifest_obj)
             art = manifest["artifact"]
+            art_enc = bool(art.get("encrypted", False))
             if pinned_sha and art["sha256"] != pinned_sha:
                 raise PackSecurityError(
                     f"Manifest artifact.sha256 ({art['sha256'][:16]}...) does not match pinned --sha256 ({pinned_sha[:16]}...)"
                 )
-            art_url = _derive_artifact_url_from_manifest(final_m_url, art["filename"])
+            art_url = _derive_artifact_url_from_manifest(final_m_url, art["filename"], encrypted=art_enc)
             art_bytes, _final_art_url = _fetch(art_url, min(MAX_REMOTE_PACK_BYTES, MAX_MERGE_DB_BYTES))
             actual_sha = hashlib.sha256(art_bytes).hexdigest()
             if actual_sha != art["sha256"]:
@@ -1357,7 +1640,7 @@ def _resolve_pack_artifact_to_temp(
                     f"Downloaded artifact size mismatch (expected {art['size_bytes']} B, got {len(art_bytes)} B)"
                 )
             local_art = _write_isolated_temp_bytes(temp_dir, art["filename"], art_bytes)
-            if art["format"] == "json_bundle":
+            if art["format"] == "json_bundle" and not art_enc:
                 verify_bundle_integrity(json.loads(art_bytes.decode("utf-8")))
             return {
                 "source_mode": "remote_manifest",
@@ -1386,11 +1669,15 @@ def _resolve_pack_artifact_to_temp(
                 )
             stem = Path(urllib.parse.urlsplit(final_url).path).stem or "remote-pack"
             local_art = _write_isolated_temp_bytes(temp_dir, "pack.db", art_bytes)
+            if not allow_raw_db:
+                _assert_is_knowledge_pack_sqlite(local_art)
+            bare_access = _read_sqlite_pack_access_mode(local_art)
             return {
                 "source_mode": "remote_db_pinned",
                 "source_url": final_url,
                 "artifact_url": final_url,
                 "manifest": None,
+                "access_mode": bare_access,
                 "artifact_format": "sqlite",
                 "artifact_path": local_art,
                 "artifact_sha256": actual_sha,
@@ -1445,6 +1732,7 @@ def _resolve_pack_artifact_to_temp(
             raise PackSecurityError(f"Invalid JSON in manifest.json: {type(exc).__name__}") from None
         manifest = validate_pack_manifest(manifest_obj)
         art = manifest["artifact"]
+        art_enc = bool(art.get("encrypted", False))
         if pinned_sha and art["sha256"] != pinned_sha:
             raise PackSecurityError(
                 f"Manifest artifact.sha256 ({art['sha256'][:16]}...) does not match pinned --sha256 ({pinned_sha[:16]}...)"
@@ -1464,7 +1752,7 @@ def _resolve_pack_artifact_to_temp(
             raise PackSecurityError(
                 f"Local artifact SHA-256 mismatch (expected {art['sha256'][:16]}..., got {actual_sha[:16]}...)"
             )
-        if art["format"] == "json_bundle":
+        if art["format"] == "json_bundle" and not art_enc:
             verify_bundle_integrity(json.loads(isolated_art.read_text(encoding="utf-8")))
         return {
             "source_mode": "local_manifest",
@@ -1487,10 +1775,14 @@ def _resolve_pack_artifact_to_temp(
             raise PackSecurityError(
                 f"Local .db SHA-256 mismatch (expected {pinned_sha[:16]}..., got {actual_sha[:16]}...)"
             )
+        if not allow_raw_db:
+            _assert_is_knowledge_pack_sqlite(isolated_art)
+        bare_access = _read_sqlite_pack_access_mode(isolated_art)
         return {
             "source_mode": "local_db",
             "source_path": str(local_p.resolve()),
             "manifest": None,
+            "access_mode": bare_access,
             "artifact_format": "sqlite",
             "artifact_path": isolated_art,
             "artifact_sha256": actual_sha,
@@ -1529,18 +1821,55 @@ def verify_knowledge_pack(
     *,
     expected_sha256: str = "",
     ca_bundle: str = "",
+    key_file: Optional[str | os.PathLike[str]] = None,
+    key_material: Optional[str] = None,
+    allow_raw_db: bool = False,
     fetch_bytes_fn: Optional[Callable[[str, int], Tuple[bytes, str]]] = None,
 ) -> Dict[str, Any]:
     """Cryptographically verify a local or remote knowledge pack and preview its contents without writing."""
     with tempfile.TemporaryDirectory(prefix="mories_pack_verify_") as td:
+        try:
+            os.chmod(td, 0o700)
+        except OSError:
+            pass
         tmp_dir = Path(td)
         resolved = _resolve_pack_artifact_to_temp(
             source,
             tmp_dir,
             expected_sha256=expected_sha256,
             ca_bundle=ca_bundle,
+            allow_raw_db=allow_raw_db,
             fetch_bytes_fn=fetch_bytes_fn,
         )
+        resolved = _decrypt_resolved_artifact_if_needed(
+            resolved,
+            tmp_dir,
+            key_file=key_file,
+            key_material=key_material,
+            allow_prompt=False,
+            require_decrypt=False,
+        )
+        if resolved.get("encrypted") and not resolved.get("decrypted_verified"):
+            m_stats = (resolved.get("manifest") or {}).get("stats") or {}
+            return {
+                "ok": True,
+                "verified": True,
+                "encrypted": True,
+                "decrypted_verified": False,
+                "access_mode": resolved.get("access_mode", "read_write"),
+                "source_mode": resolved["source_mode"],
+                "source_url": resolved.get("source_url"),
+                "artifact_format": resolved["artifact_format"],
+                "artifact_sha256": resolved["artifact_sha256"],
+                "artifact_size_bytes": resolved["artifact_size_bytes"],
+                "pack_name": resolved["default_pack_name"],
+                "source_namespace": resolved["source_namespace"],
+                "manifest": resolved["manifest"],
+                "planned_items": int(m_stats.get("items_count") or 0),
+                "planned_relations": int(m_stats.get("relations_count") or 0),
+                "planned_working_states": int(m_stats.get("working_states_count") or 0),
+            }
+
         probe_db = tmp_dir / "_probe_target.db"
         probe_store = MoriesPersonalLiteEngine(db_path=probe_db, crypto_enabled=False, local_ml_mode="off")
         try:
@@ -1565,6 +1894,9 @@ def verify_knowledge_pack(
         return {
             "ok": True,
             "verified": True,
+            "encrypted": bool(resolved.get("encrypted", False)),
+            "decrypted_verified": bool(resolved.get("decrypted_verified", True)),
+            "access_mode": resolved.get("access_mode", "read_write"),
             "source_mode": resolved["source_mode"],
             "source_url": resolved.get("source_url"),
             "artifact_format": resolved["artifact_format"],
@@ -1590,17 +1922,53 @@ def install_knowledge_pack(
     run_audit: bool = True,
     dry_run: bool = False,
     ca_bundle: str = "",
+    key_file: Optional[str | os.PathLike[str]] = None,
+    key_material: Optional[str] = None,
+    allow_prompt: bool = False,
+    allow_raw_db: bool = False,
+    allow_merge_read_only: bool = False,
+    target_is_isolated_pack_project: bool = False,
     fetch_bytes_fn: Optional[Callable[[str, int], Tuple[bytes, str]]] = None,
 ) -> Dict[str, Any]:
     """Verify and idempotently install a local or remote HTTPS/GitHub knowledge pack into `target_store`."""
+    if not dry_run and getattr(target_store, "read_only", False):
+        raise PackSecurityError(
+            "Target store is read-only; refuse installing into a read-only DB "
+            "(install into a new isolated project via `--as-project <slug>` or unlock the target project first)"
+        )
     with tempfile.TemporaryDirectory(prefix="mories_pack_install_") as td:
+        try:
+            os.chmod(td, 0o700)
+        except OSError:
+            pass
         tmp_dir = Path(td)
         resolved = _resolve_pack_artifact_to_temp(
             source,
             tmp_dir,
             expected_sha256=expected_sha256,
             ca_bundle=ca_bundle,
+            allow_raw_db=allow_raw_db,
             fetch_bytes_fn=fetch_bytes_fn,
+        )
+        access_mode = str(
+            (resolved.get("manifest") or {}).get("access_mode")
+            or resolved.get("access_mode")
+            or "read_write"
+        )
+        if access_mode == "read_only" and not target_is_isolated_pack_project and not allow_merge_read_only:
+            pname_hint = resolved["default_pack_name"]
+            raise PackSecurityError(
+                f"Pack {pname_hint!r} has access_mode='read_only'. "
+                "Omit --project to auto-install as an isolated read-only project DB, "
+                "use `--as-project <slug>`, or pass `--allow-merge` to copy its records into a writable DB."
+            )
+        resolved = _decrypt_resolved_artifact_if_needed(
+            resolved,
+            tmp_dir,
+            key_file=key_file,
+            key_material=key_material,
+            allow_prompt=allow_prompt,
+            require_decrypt=True,
         )
         eff_pack = _normalize_source_pack(pack_name, fallback=resolved["default_pack_name"])
         assert eff_pack is not None
@@ -1629,12 +1997,37 @@ def install_knowledge_pack(
                 dry_run=dry_run,
             )
 
+        locked_read_only = False
+        if target_is_isolated_pack_project and not dry_run:
+            # Mark isolated installed pack DB metadata & enforce read_only if requested by pack
+            try:
+                conn = target_store._require_conn()
+                with target_store._lock:
+                    with target_store._write_tx(conn, allow_read_only=True):
+                        conn.execute(
+                            "INSERT INTO lite_meta(k, v) VALUES ('pack_kind', 'knowledge_pack') "
+                            "ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+                        )
+                        conn.execute(
+                            "INSERT INTO lite_meta(k, v) VALUES ('pack_access_mode', ?) "
+                            "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                            (access_mode,),
+                        )
+                if access_mode == "read_only":
+                    target_store.set_read_only(True)
+                    locked_read_only = True
+            except Exception as exc:
+                raise PackSecurityError(f"Failed applying pack access_mode to isolated project DB: {exc}") from None
+
         out = dict(result)
         out["pack_source_mode"] = resolved["source_mode"]
         out["pack_source_url"] = resolved.get("source_url")
         out["artifact_format"] = resolved["artifact_format"]
         out["artifact_sha256"] = resolved["artifact_sha256"]
         out["artifact_size_bytes"] = resolved["artifact_size_bytes"]
+        out["encrypted"] = bool(resolved.get("encrypted", False))
+        out["access_mode"] = access_mode
+        out["read_only_applied"] = locked_read_only
         out["manifest"] = resolved["manifest"]
         return out
 
@@ -1738,11 +2131,14 @@ def list_installed_packs(
 
 
 __all__ = [
+    "ALLOWED_ACCESS_MODES",
     "MAX_MANIFEST_BYTES",
     "MAX_REMOTE_PACK_BYTES",
     "PACK_SCHEMA_VERSION",
+    "PackCryptoError",
     "PackSecurityError",
     "create_knowledge_pack",
+    "generate_pack_keyfile",
     "install_knowledge_pack",
     "list_installed_packs",
     "normalize_pack_url",

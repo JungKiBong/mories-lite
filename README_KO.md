@@ -43,7 +43,7 @@ mories-lite ui --project my-app --open
 ```bash
 pip install mories-lite              # 순수 Python 3.10+ 표준 라이브러리 코어 (외부 의존성 0개)
 pip install "mories-lite[mcp]"       # 7-툴 stdio FastMCP 서버
-pip install "mories-lite[crypto]"    # 항목별 AES-256-GCM DEK 포렌식 소각 + 외부 KEK 래핑
+pip install "mories-lite[crypto]"    # AES-256-GCM DEK 포렌식 소각 + MLPK1 지식팩 전송 암호화
 pip install "mories-lite[local-ml]"  # 선택적 로컬 오프라인 bge-m3 + DeBERTa-v3 / bge-reranker
 pip install "mories-lite[dev]"       # Pytest 테스트 스위트
 
@@ -79,17 +79,18 @@ mories-lite pipeline --from-wiki='./my-rd-md-notes' --profile='rd' --project='my
 ```
 *(안내: `importers`는 `.md`/`.txt` 전용입니다. PDF/DOCX 논문·특허는 `markitdown` 등으로 Markdown 변환 후 수집하세요.)*
 
-### 3. GitHub 기반 공유 지식팩 (`mories-lite pack`)
-팀·연구실의 `shared_local` 정본 지식만 깨끗하게 추출해(`personal.db`, 비공개 항목, `working_state`, `experience` 일지, `subject_id`, 시크릿은 **기본 자동 제외**) GitHub에 올리면, 다른 로컬 에이전트가 URL 한 줄로 검증·병합합니다.
+### 3. GitHub 기반 공유 · 암호화 지식팩 (`mories-lite pack`)
+팀·연구실의 `shared_local` 정본 지식만 깨끗하게 추출해(`personal.db`, 비공개 항목, `working_state`, `experience` 일지, `subject_id`, 시크릿은 **기본 자동 제외**) `--read-only` 가드레일과 `MLPK1` AES-256-GCM 전송 암호화까지 1줄로 배포·설치할 수 있습니다.
 
 ```bash
-# 배포자: VACUUM 단일 파일 pack.db + SHA-256 봉인 manifest.json + README.md 생성
-mories-lite pack create --project='my-rd' --name='company-rd' --out='./company-rd-pack'
+# 배포자: VACUUM 단일 pack.db + SHA-256 manifest.json + README.md 생성 (선택적 --read-only / --encrypt)
+mories-lite pack keygen --out ../company-rd.key
+mories-lite pack create --project='my-rd' --name='company-rd' --out='./company-rd-pack' --read-only --encrypt --key-file='../company-rd.key'
 
-# 수신자 / 에이전트: HTTPS 전용 · 공인 IP SSRF 차단 · SHA-256 검증 · 0-LLM 모순 감사
+# 수신자 / 에이전트: 지식 DB 게이트 · 공인 IP SSRF 차단 · SHA-256 검증 · 읽기전용 자동 격리 설치
 mories-lite pack verify 'https://github.com/your-org/company-rd-pack'
-mories-lite pack install 'https://github.com/your-org/company-rd-pack' --project='my-rd' --dry-run
-mories-lite pack install 'https://github.com/your-org/company-rd-pack' --project='my-rd'
+mories-lite pack install 'https://github.com/your-org/company-rd-pack' --key-file='../company-rd.key' --dry-run
+mories-lite pack install 'https://github.com/your-org/company-rd-pack' --key-file='../company-rd.key'
 ```
 
 ---
@@ -115,10 +116,10 @@ mories-lite pack install 'https://github.com/your-org/company-rd-pack' --project
    - `working_state` JSON(`<= 2 KiB`)을 검색 공간과 물리 분리해 Pink-Elephant 검색 붕괴를 방지하며, 기본 내장 한·영 BM25가 한국어 조사·기술 ID(`ISO-26262`, `v2.84`)·정본(`decision`/`fact`) 우선순위를 처리합니다.
 2. **0-LLM 볼트 마이그레이션 · 자동 구조화 & 읽기 전용 로컬 UI (`importers.py`, `pipeline.py`, `web_ui.py`)**
    - 프론트매터 없는 `.md`/`.txt`에서도 `doc_type`, `#태그`, 속성, 다열 표, LaTeX 수식, 물리 수치/단위, 그림 경로, DOI/arXiv/특허 ID, `source_file:line_start-line_end` 출처를 결정론적으로 추출(표·수식 블록 보호 청킹 + `RELATED_TO` 1~2홉 그래프 검색).
-   - `mories-lite ui`는 쓰기 API 0개(`GET`/`HEAD` 전용 · `POST` `405` · 루프백 전용 · 외부 CDN 0개 · 엄격 CSP)의 **완전 읽기 전용** 대시보드로, **Export Pack · Import Pack · Migrate Docs/Vault**(브라우저 `webkitdirectory` 클라이언트 폴더 미리보기, 업로드 0바이트) CLI·에이전트 프롬프트를 1클릭 생성합니다.
-3. **공유 지식팩 표준 & 오프라인 그래프 연동 (`pack.py`, `migration.py`, `graph_interop.py`)**
-   - `pack create`는 기본값에서 비공개·작업기억(`working_state`)·일지(`experience`)·`subject_id`·시크릿을 자동 제외하며, 프로젝트 인수인계나 선택 공유 시 `--include-experience`, `--include-working-states`, `--exclude-superseded`, `--doc-types`, `--include-tags`, `--include-ids` 옵션을 제공합니다.
-   - `pack verify`/`install`은 HTTPS/TLS `>= 1.2`, 공인 IP 고정 SSRF/DNS 리바인딩 방어, 단일 fd 로컬 복사(미검증 `-wal` 차단), 설치 후 0-LLM 모순 감사를 강제합니다. Neo4j APOC JSONL · Cypher · GraphML(XXE 차단) · JSON-LD 오프라인 입출력을 드라이버 0개로 지원합니다.
+   - `mories-lite ui` (`ui start|status|stop`, `serve --with-ui`)는 쓰기 API 0개(`GET`/`HEAD` 전용 · `POST` `405` · 루프백 전용 · 외부 CDN 0개 · 엄격 CSP)의 **완전 읽기 전용** 대시보드로, 인터랙티브 SVG 지식 그래프, DB 원본 뷰어(`/item/<id>`, `/source`, 서버리스 `mories-lite show`), 한·영 전환, 라이트/다크 테마, 그리고 **Export Pack · Import Pack · Migrate Docs/Vault**(`webkitdirectory` 미리보기, 업로드 0바이트) 1클릭 빌더를 제공합니다.
+3. **암호화·읽기전용 지식팩, 온라인 DB 전환 & 오프라인 그래프 (`pack.py`, `pack_crypto.py`, `mcp_server.py`)**
+   - `pack create`는 기본값에서 비공개·작업기억·일지·`subject_id`·시크릿을 자동 제외하며, `--read-only` 엔진 가드레일(수신 시 `projects/<slug>.db` 자동 격리 설치 + `[RO]` 배지 + `project lock|unlock`)과 선택형 `MLPK1` `AES-256-GCM` 전송 암호화(`--encrypt`, `raw256` 키파일 또는 `scrypt` 패스프레이즈, `[crypto]` 필요)를 지원합니다.
+   - `pack verify`/`install`은 큐레이션 지식 DB 게이트(`pack_kind='knowledge_pack'`), HTTPS/TLS `>= 1.2`, 공인 IP SSRF/DNS 리바인딩 방어, 단일 fd 복사, 설치 후 0-LLM 모순 감사를 강제합니다. 에이전트는 고정 7-도구 MCP 안에서 `mories_lite_index(action="list_projects" | "switch_project")`로 활성 기억 DB를 실시간 전환할 수 있으며, Neo4j APOC JSONL · Cypher · GraphML · JSON-LD 오프라인 입출력을 지원합니다.
 4. **Fail-Closed 로컬 보안 · 포렌식 소각 & 0-토큰 Pull 훅 (`hooks.py`, `hook_waiter.py`, `conformal.py`)**
    - 선택적 항목별 AES-256-GCM DEK Crypto-Shredding(`forget_subject(..., confirmed=True)` 후 원시 디스크 `0 bytes`, 외부 `MORIES_LITE_KEK_B64` 지원), HMAC-SHA256 검증 0-토큰 Pull 훅(`flock` + `manual-ack`), 선택적 Split-Conformal NLI 검증(`certify`, `[local-ml]`).
 
@@ -198,18 +199,22 @@ store.close()
 <summary>전체 CLI 치트시트 (프로젝트 · 지식팩 · 볼트/그래프 · 훅 · 보정 · Full 승급)</summary>
 
 ```bash
-# 프로젝트 & 라이프사이클
+# 프로젝트, DB 원본 뷰어 & 라이프사이클
 mories-lite project init my-app --bind-cwd
 mories-lite projects
+mories-lite project lock team-rd                     # 로컬 프로젝트 DB 읽기전용 잠금/해제 (personal 잠금 금지)
+mories-lite show <item_id> --project my-app          # 서버리스 DB 원본 출처 뷰어 (--source path.md)
+mories-lite ui start --project my-app --open         # 좀비 방지 관리형 웹 UI (ui status | ui stop | serve --with-ui)
 mories-lite prime --project my-app
 mories-lite pre-compact --project my-app
 mories-lite promote <item_id> --from-project my-app
 mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# 공유 지식팩 & 직접 .db 병합
-mories-lite pack create --project my-rd --name team-rd --out ./team-rd-pack [--include-experience] [--include-working-states]
+# 공유 지식팩 (읽기전용 / MLPK1 암호화) & 직접 .db 병합
+mories-lite pack keygen --out ../team-rd.key
+mories-lite pack create --project my-rd --name team-rd --out ./team-rd-pack [--read-only] [--encrypt --key-file ../team-rd.key]
 mories-lite pack verify 'https://github.com/org/team-rd-pack'
-mories-lite pack install 'https://github.com/org/team-rd-pack' --project my-rd --dry-run
+mories-lite pack install 'https://github.com/org/team-rd-pack' [--as-project team-rd] [--key-file ../team-rd.key] --dry-run
 mories-lite pack list --project my-rd
 mories-lite merge-db --from ./colleague.db --project my-rd --source-pack colleague --dry-run
 

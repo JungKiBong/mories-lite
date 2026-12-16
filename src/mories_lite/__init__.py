@@ -47,9 +47,12 @@ from .migration import (
     verify_bundle_integrity,
 )
 from .pack import (
+    ALLOWED_ACCESS_MODES,
     PACK_SCHEMA_VERSION,
+    PackCryptoError,
     PackSecurityError,
     create_knowledge_pack,
+    generate_pack_keyfile,
     install_knowledge_pack,
     list_installed_packs,
     normalize_pack_url,
@@ -57,7 +60,14 @@ from .pack import (
     verify_knowledge_pack,
 )
 from .pipeline import ingest_parsed_bundle, run_migration_pipeline
-from .web_ui import ALLOWED_UI_HOSTS, MoriesLiteUIServer, create_ui_server
+from .web_ui import (
+    ALLOWED_UI_HOSTS,
+    MoriesLiteUIServer,
+    create_ui_server,
+    get_source_document_chunks,
+    render_item_html,
+    render_source_html,
+)
 from .projects import (
     bind_directory,
     init_project,
@@ -68,6 +78,7 @@ from .projects import (
     promote_item_to_personal,
     resolve_db_path,
     resolve_lite_home,
+    set_project_read_only,
     unbind_directory,
     validate_project_slug,
 )
@@ -81,9 +92,10 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.9.4"
+__version__ = "0.9.5"
 
 __all__ = [
+    "ALLOWED_ACCESS_MODES",
     "ALLOWED_UI_HOSTS",
     "BUNDLE_SCHEMA_VERSION",
     "CALIBRATION_SCHEMA_VERSION",
@@ -95,6 +107,7 @@ __all__ = [
     "MoriesLiteUIServer",
     "MoriesPersonalLiteEngine",
     "PACK_SCHEMA_VERSION",
+    "PackCryptoError",
     "PackSecurityError",
     "ParsedRecord",
     "ParsedWikiBundle",
@@ -118,6 +131,8 @@ __all__ = [
     "export_graph_to_file",
     "export_markdown_wiki",
     "extract_structured_specs",
+    "generate_pack_keyfile",
+    "get_source_document_chunks",
     "import_bundle_into_lite",
     "ingest_parsed_bundle",
     "init_project",
@@ -139,15 +154,18 @@ __all__ = [
     "render_graph_cypher",
     "render_graph_graphml",
     "render_graph_jsonld",
+    "render_item_html",
     "render_pre_compact",
     "render_session_prime",
     "render_setup_snippet",
+    "render_source_html",
     "resolve_db_path",
     "resolve_lite_home",
     "resolve_multi_agent_conflicts",
     "run_migration_pipeline",
     "sanitize_untrusted_text",
     "save_calibration_file",
+    "set_project_read_only",
     "split_conformal_quantile",
     "unbind_directory",
     "validate_pack_manifest",

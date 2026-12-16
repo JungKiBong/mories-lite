@@ -332,6 +332,7 @@ def compact_store(
     Executes optional pruning of acked inbox rows and closed sessions, optimizes FTS5 (when enabled),
     runs `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, and `PRAGMA optimize`, and preserves `0600` permissions.
     """
+    engine._require_writable("compact")
     ns = _validate_namespace(namespace)
     bytes_before = engine.db_path.stat().st_size if engine.db_path.exists() else 0
     acked_pruned = 0

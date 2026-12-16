@@ -6,6 +6,7 @@ config files or splitting bi-temporal lineage across databases.
 """
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
 import json
 import os
@@ -347,32 +348,130 @@ def init_project(
     }
 
 
+_CTRL_BIDI_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+def _clean_summary_token(raw: Any, *, max_len: int = 64) -> str:
+    return _CTRL_BIDI_RE.sub("", str(raw or "")).strip()[:max_len]
+
+
 def _inspect_db_summary(db_file: Path) -> Dict[str, Any]:
     """Read-only lightweight SQLite summary without decrypting or loading ML models."""
     size_bytes = db_file.stat().st_size if db_file.exists() else 0
     active_items = 0
     conflicts = 0
     crypto = False
+    read_only = False
+    pack_kind = ""
     updated_at = ""
+    topics: List[str] = []
+    source_packs: List[str] = []
+    top_tags: List[str] = []
+    doc_types: List[str] = []
     try:
         quoted = urllib.parse.quote(str(db_file.resolve()), safe="/:")
         conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=1.0)
         try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA trusted_schema = OFF")
             row = conn.execute(
                 "SELECT v FROM lite_meta WHERE k = 'crypto_enabled'"
             ).fetchone()
             if row is not None:
                 crypto = str(row[0]).strip().lower() in ("1", "true", "yes")
+            ro_row = conn.execute("SELECT v FROM lite_meta WHERE k = 'read_only'").fetchone()
+            if ro_row is not None:
+                read_only = str(ro_row[0]).strip().lower() in ("1", "true", "yes")
+            pk_row = conn.execute("SELECT v FROM lite_meta WHERE k = 'pack_kind'").fetchone()
+            if pk_row is not None:
+                pack_kind = _clean_summary_token(pk_row[0], max_len=32)
+            if not crypto:
+                try:
+                    if conn.execute("SELECT 1 FROM lite_deks LIMIT 1").fetchone() is not None:
+                        crypto = True
+                except sqlite3.Error:
+                    pass
+            if not crypto:
+                try:
+                    enc_hit = conn.execute(
+                        "SELECT 1 FROM lite_items WHERE content LIKE 'ENC_V1:%' OR metadata_json LIKE 'ENC_V1:%' LIMIT 1"
+                    ).fetchone()
+                    if enc_hit is not None:
+                        crypto = True
+                except sqlite3.Error:
+                    pass
             row_cnt = conn.execute(
-                "SELECT COUNT(*) FROM lite_items WHERE state = 'active'"
+                "SELECT COUNT(*) FROM lite_items WHERE state = 'active' AND (visibility IS NULL OR visibility = 'shared_local')"
             ).fetchone()
             active_items = int(row_cnt[0]) if row_cnt else 0
             row_con = conn.execute(
-                "SELECT COUNT(*) FROM lite_relations WHERE state = 'active' AND rel_type = 'CONTRADICTS'"
+                """
+                SELECT COUNT(*) FROM lite_relations r
+                JOIN lite_items s ON s.item_id = r.source_id AND s.namespace = r.namespace
+                JOIN lite_items t ON t.item_id = r.target_id AND t.namespace = r.namespace
+                WHERE r.state = 'active' AND r.rel_type = 'CONTRADICTS'
+                  AND s.state = 'active' AND (s.visibility IS NULL OR s.visibility = 'shared_local')
+                  AND t.state = 'active' AND (t.visibility IS NULL OR t.visibility = 'shared_local')
+                """
             ).fetchone()
             conflicts = int(row_con[0]) if row_con else 0
-            row_ts = conn.execute("SELECT MAX(updated_at) FROM lite_items").fetchone()
+            row_ts = conn.execute(
+                "SELECT MAX(updated_at) FROM lite_items "
+                "WHERE state = 'active' AND (visibility IS NULL OR visibility = 'shared_local')"
+            ).fetchone()
             updated_at = str(row_ts[0] or "") if row_ts else ""
+            if not crypto:
+                try:
+                    ws_rows = conn.execute(
+                        "SELECT topic FROM lite_working_state WHERE namespace = 'default' ORDER BY updated_at DESC LIMIT 8"
+                    ).fetchall()
+                    for wr in ws_rows:
+                        raw_tp = str(wr[0] or "").strip()
+                        if raw_tp.startswith("ENC_V1:"):
+                            continue
+                        tp = _clean_summary_token(raw_tp, max_len=64)
+                        if tp and tp not in topics:
+                            topics.append(tp)
+                        if len(topics) >= 5:
+                            break
+                except sqlite3.Error:
+                    pass
+                tag_counts: Counter[str] = Counter()
+                pack_counts: Counter[str] = Counter()
+                dt_counts: Counter[str] = Counter()
+                try:
+                    mrows = conn.execute(
+                        "SELECT metadata_json FROM lite_items "
+                        "WHERE state = 'active' AND (visibility IS NULL OR visibility = 'shared_local') "
+                        "ORDER BY valid_time DESC, created_at DESC LIMIT 200"
+                    ).fetchall()
+                    for mr in mrows:
+                        raw_m = str(mr[0] or "").strip()
+                        if not raw_m or raw_m.startswith("ENC_V1:"):
+                            continue
+                        try:
+                            meta = json.loads(raw_m)
+                        except Exception:
+                            continue
+                        if not isinstance(meta, Mapping):
+                            continue
+                        dt = _clean_summary_token(meta.get("doc_type"), max_len=32).lower()
+                        if dt:
+                            dt_counts[dt] += 1
+                        sp = _clean_summary_token(meta.get("source_pack"), max_len=64)
+                        if sp:
+                            pack_counts[sp] += 1
+                        rtags = meta.get("tags")
+                        if isinstance(rtags, list):
+                            for tg in rtags[:12]:
+                                ts = _clean_summary_token(tg, max_len=64).lstrip("#")
+                                if ts and not ts.startswith("pack:"):
+                                    tag_counts[ts] += 1
+                except sqlite3.Error:
+                    pass
+                source_packs = [p for p, _ in pack_counts.most_common(8)]
+                top_tags = [t for t, _ in tag_counts.most_common(8)]
+                doc_types = [d for d, _ in dt_counts.most_common(6)]
         finally:
             conn.close()
     except sqlite3.Error:
@@ -381,9 +480,41 @@ def _inspect_db_summary(db_file: Path) -> Dict[str, Any]:
         "db_size_bytes": size_bytes,
         "active_items": active_items,
         "active_contradictions": conflicts,
+        "read_only": read_only,
+        "pack_kind": pack_kind or None,
         "crypto_enabled": crypto,
+        "summary_redacted": crypto,
         "last_updated_at": updated_at,
+        "topics": topics,
+        "source_packs": source_packs,
+        "top_tags": top_tags,
+        "doc_types": doc_types,
     }
+
+
+def set_project_read_only(
+    slug: str,
+    read_only: bool,
+    *,
+    home: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Lock or unlock an initialized named project DB (`read_only` guardrail; refuses locking 'personal')."""
+    clean = validate_project_slug(slug, allow_personal=False)
+    target = project_db_path(clean, home=home)
+    if not target.is_file():
+        raise PersonalLiteValidationError(f"Project DB not found: {clean!r}")
+    summary = _inspect_db_summary(target)
+    eng = MoriesPersonalLiteEngine(
+        db_path=target,
+        crypto_enabled=bool(summary.get("crypto_enabled")),
+        local_ml_mode="off",
+    )
+    try:
+        res = eng.set_read_only(bool(read_only))
+    finally:
+        eng.close()
+    res["project"] = clean
+    return res
 
 
 def list_projects(*, home: Optional[str | Path] = None) -> Dict[str, Any]:

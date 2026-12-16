@@ -2316,6 +2316,7 @@ def test_v080_merge_db_and_knowledge_pack_sharing(tmp_path: Path, capsys: pytest
 
 def test_v080_local_web_dashboard_ui_security_and_search(tmp_path: Path) -> None:
     """Verify loopback-only read-only local web UI (`mories-lite ui`): overview, search+graph, item detail, CSP, 405, DNS-rebinding 403, and crypto fail-closed."""
+    import hashlib
     import http.client
     import threading
     from mories_lite import PersonalLiteValidationError, create_ui_server, init_project
@@ -2842,8 +2843,8 @@ def test_v090_redteam_pack_regressions_parity_ssrf_http_cli_and_caps(
     from mories_lite.pack import _fetch_https_bytes_pinned, _is_public_global_ip, _resolve_and_pin_public_ip
 
     # Version consistency across package surfaces
-    assert mories_lite.__version__ == "0.9.4"
-    assert store_mod.LITE_ENGINE_VERSION == "0.9.4"
+    assert mories_lite.__version__ == "0.9.5"
+    assert store_mod.LITE_ENGINE_VERSION == "0.9.5"
 
     # 1) BLOCKER-1: json_bundle pack creation scrubs secrets, private evidence_ids, session_id/conversation_id identically to sqlite
     src_db = tmp_path / "dirty_src.db"
@@ -3061,6 +3062,7 @@ def test_v090_pack_safe_defaults_scoped_filters_and_ui_composer(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Verify safe-by-default pack exclusion (working_state & experience excluded by default), opt-in handover & cherry-pick filters, and read-only UI Pack Composer."""
+    import hashlib
     import http.client
     import json
     import shutil
@@ -3785,6 +3787,939 @@ def test_v094_user_bug_reports_cp949_dedup_supersedes_and_4000_audit(
         assert ares_unlim["items_scanned"] == 4000 and ares_unlim["audit_truncated"] is False
     finally:
         st_aud.close()
+
+
+def test_v095_db_original_content_viewer_http_and_serverless_show(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify DB original-content viewer: HTTP /item/<id>, /source, /api/source, XSS/CSP/privacy guards, and serverless `mories-lite show` CLI."""
+    import hashlib
+    import http.client
+    import io
+    import os
+    import stat
+    import threading
+    import urllib.parse
+    from mories_lite import cli, create_ui_server, init_project
+
+    home = tmp_path / "viewer_home"
+    proj = init_project("rd-view", home=home)
+    src_file = "reports/2026/solid_state_electrolyte.md"
+
+    st = MoriesLiteStore(db_path=proj["db_path"], local_ml_mode="off")
+    try:
+        # Insert chunk #2 BEFORE chunk #1 to prove deterministic (line_start, chunk_index) sorting
+        c2 = st.remember(
+            "## Conductivity Benchmark ✅\n\n"
+            "| Sample | Conductivity (mS/cm) |\n"
+            "| --- | ---: |\n"
+            "| Li6PS5Cl | 8.4 |\n\n"
+            "$$\\sigma = \\sigma_0 \\exp(-E_a / k_B T)$$\n\n"
+            "XSS probe: <script>alert('xss')</script><img src=x onerror=alert(1)> [bad](javascript:alert(1))",
+            memory_kind="fact",
+            metadata={
+                "doc_type": "report",
+                "source_file": src_file,
+                "line_start": 40,
+                "line_end": 65,
+                "chunk_index": 2,
+                "page": 3,
+                "tags": ["solid-state", "benchmark"],
+                "measurements": ["8.4 mS/cm"],
+                "formulas": ["\\sigma = \\sigma_0 \\exp(-E_a / k_B T)"],
+                "figures": [{"caption": 1, "path": "figs/cond_curve.png"}],
+            },
+        )
+        c1_old = st.remember(
+            "# Executive Summary (Old Draft)\n\nInitial conductivity estimate was 5.1 mS/cm.",
+            memory_kind="fact",
+            metadata={
+                "doc_type": "report",
+                "source_file": src_file,
+                "line_start": 1,
+                "line_end": 18,
+                "chunk_index": 1,
+            },
+        )
+        c1_new = st.remember(
+            "# Executive Summary (Updated)\n\nConfirmed conductivity reached **8.4 mS/cm** in dry room.",
+            memory_kind="decision",
+            supersedes_item_id=c1_old["item_id"],
+            metadata={
+                "doc_type": "decision",
+                "source_file": src_file,
+                "line_start": 19,
+                "line_end": 39,
+                "chunk_index": 1,
+            },
+        )
+        st.link_relation(source_id=c2["item_id"], target_id=c1_new["item_id"], rel_type="RELATED_TO", reason="supports summary")
+        priv = st.remember(
+            "PRIVATE_SOURCE_CHUNK_SECRET_NEVER_LEAK",
+            agent_id="secret-agent",
+            visibility="agent_private",
+            metadata={"source_file": src_file, "line_start": 70, "line_end": 80, "chunk_index": 3},
+        )
+        conv_priv = st.remember(
+            "CONV_PRIVATE_SECRET_NEVER_LEAK",
+            conversation_id="conv-secret-1",
+            visibility="conversation_private",
+            metadata={"source_file": src_file, "line_start": 81, "line_end": 90, "chunk_index": 4},
+        )
+        # Special-character + Korean source_file round-trip + Billion-Laughs NUL-code & table amplification probes
+        special_sf = "연구 노트/2026 #1?a=1&b=2+3%20final.md"
+        nul_bomb = " ".join(f"`\\x00CODE{i+1}\\x00" + ("\x00CODE" + str(i + 1) + "\x00") * 4 + "`" for i in range(12))
+        wide_tbl = (
+            "| " + " | ".join(f"C{i}" for i in range(80)) + " |\n"
+            + "| " + " | ".join("---" for _ in range(80)) + " |\n"
+            + "\n".join("| x |" for _ in range(200))
+        )
+        c_special = st.remember(
+            f"Special path chunk\n\n{nul_bomb}\n\n{wide_tbl}",
+            memory_kind="fact",
+            metadata={"source_file": special_sf, "line_start": 1, "line_end": 205},
+        )
+    finally:
+        st.close()
+
+    # Encrypted project for fail-closed checks
+    pytest.importorskip("cryptography")
+    enc_proj = init_project("enc-view", home=home, crypto_enabled=True)
+    st_enc = MoriesLiteStore(db_path=enc_proj["db_path"], crypto_enabled=True, local_ml_mode="off")
+    try:
+        enc_item = st_enc.remember("Top secret battery cathode recipe 92% Ni.", memory_kind="decision")
+    finally:
+        st_enc.close()
+
+    # ── 1. Live HTTP Read-Only Web UI Deep-Links (/item/<id>, /source, /api/source) ──
+    srv = create_ui_server(host="127.0.0.1", port=0, home=home, project="rd-view")
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        def _req(method: str, path: str, headers: Optional[Dict[str, str]] = None) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                conn.request(method, path, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+            finally:
+                conn.close()
+
+        # Dashboard JS must link to /item/ and /source?file= (never file:// hrefs)
+        code, _, js_bytes = _req("GET", "/app.js")
+        js_txt = js_bytes.decode("utf-8")
+        assert code == 200 and '"/item/"' in js_txt and '"/source?file="' in js_txt
+        assert 'href = "file://' not in js_txt and "srcLink.href = srcHref" in js_txt
+
+        # GET /item/<c2> renders Markdown table + math + escapes XSS + zero script-src CSP
+        code, hdrs, body = _req("GET", f"/item/{c2['item_id']}?project=rd-view")
+        html_item = body.decode("utf-8")
+        assert code == 200
+        assert "<table>" in html_item and "<th>Conductivity (mS/cm)</th>" in html_item and "<td>8.4</td>" in html_item
+        assert "math-block" in html_item
+        assert "<script>" not in html_item and "<img " not in html_item and 'href="javascript:' not in html_item
+        assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;" in html_item
+        assert "RELATED_TO" in html_item and c1_new["item_id"] in html_item
+        csp = hdrs.get("content-security-policy", "")
+        assert "default-src 'none'" in csp and "script-src" not in csp
+        assert hdrs.get("x-frame-options") == "DENY"
+
+        # HEAD works, POST returns 405
+        hcode, _, hbody = _req("HEAD", f"/item/{c2['item_id']}?project=rd-view")
+        assert hcode == 200 and hbody == b""
+        pcode, _, _ = _req("POST", f"/item/{c2['item_id']}?project=rd-view")
+        assert pcode == 405
+
+        # agent_private & conversation_private items return 404 on /item/<id> and never leak
+        code, _, body = _req("GET", f"/item/{priv['item_id']}?project=rd-view")
+        assert code == 404 and "PRIVATE_SOURCE_CHUNK_SECRET_NEVER_LEAK" not in body.decode("utf-8")
+        code, _, body = _req("GET", f"/item/{conv_priv['item_id']}?project=rd-view")
+        assert code == 404 and "CONV_PRIVATE_SECRET_NEVER_LEAK" not in body.decode("utf-8")
+
+        # Non-string figure caption rendered cleanly (M1)
+        assert "1 -&gt; figs/cond_curve.png" in html_item
+
+        # Billion-Laughs NUL-code + wide-table amplification fallback + special chars/Korean source_file (H1, H2, Track 4)
+        q_special = urllib.parse.quote(special_sf, safe="")
+        code, _, body = _req("GET", f"/source?file={q_special}&project=rd-view&highlight={c_special['item_id']}")
+        special_html = body.decode("utf-8")
+        assert code == 200 and len(special_html) < 50_000
+        assert "<table>" not in special_html and '<pre class="code-block">' in special_html
+        assert special_sf.split("/")[0] in special_html
+
+        # Host header 403 on new viewer routes & invalid item_id returns 400 HTML
+        assert _req("GET", f"/item/{c2['item_id']}?project=rd-view", headers={"Host": "evil.attacker.com:18480"})[0] == 403
+        assert _req("GET", f"/source?file={q_special}&project=rd-view", headers={"Host": "evil.attacker.com:18480"})[0] == 403
+        bad_code, bad_hdrs, _ = _req("GET", "/item/..%2Fetc%2Fpasswd?project=rd-view")
+        assert bad_code == 400 and "text/html" in bad_hdrs.get("content-type", "")
+
+        # GET /api/source returns chunks sorted by line_start (1 -> 19 -> 40) and excludes private chunks
+        q_sf = urllib.parse.quote(src_file, safe="")
+        code, _, body = _req("GET", f"/api/source?file={q_sf}&project=rd-view")
+        assert code == 200
+        sdoc = json.loads(body.decode("utf-8"))
+        assert sdoc["ok"] is True and sdoc["total_chunks"] == 3
+        assert [c["item_id"] for c in sdoc["chunks"]] == [c1_old["item_id"], c1_new["item_id"], c2["item_id"]]
+        assert sdoc["chunks"][0]["superseded_by_edge"] is True
+        assert sdoc["chunks"][1]["superseded_by_edge"] is False
+        assert "PRIVATE_SOURCE_CHUNK_SECRET_NEVER_LEAK" not in body.decode("utf-8")
+        assert "CONV_PRIVATE_SECRET_NEVER_LEAK" not in body.decode("utf-8")
+
+        # GET /source HTML highlights c2, marks c1_old SUPERSEDED, escapes XSS, strict zero-script CSP
+        code, hdrs, body = _req("GET", f"/source?file={q_sf}&project=rd-view&highlight={c2['item_id']}")
+        html_src = body.decode("utf-8")
+        assert code == 200
+        assert "chunk-card cited" in html_src and "CITED CHUNK" in html_src and "SUPERSEDED" in html_src
+        assert html_src.index(f'id="chunk-{c1_old["item_id"]}"') < html_src.index(f'id="chunk-{c1_new["item_id"]}"') < html_src.index(f'id="chunk-{c2["item_id"]}"')
+        assert "<script>" not in html_src and "PRIVATE_SOURCE_CHUNK_SECRET_NEVER_LEAK" not in html_src
+        assert "script-src" not in hdrs.get("content-security-policy", "")
+
+        # Missing file / unknown file / encrypted project fail closed (400 text/html on /item)
+        assert _req("GET", "/source?project=rd-view")[0] == 400
+        assert _req("GET", "/source?file=nonexistent.md&project=rd-view")[0] == 404
+        enc_code, enc_hdrs, _ = _req("GET", f"/item/{enc_item['item_id']}?project=enc-view")
+        assert enc_code == 400 and "text/html" in enc_hdrs.get("content-type", "")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+    # ── 2. Serverless CLI `mories-lite show <item_id>` ──
+    # Default JSON with --full-source
+    rc = cli.main(["--home", str(home), "show", c2["item_id"], "--project", "rd-view", "--full-source"])
+    assert rc == 0
+    show_json = json.loads(capsys.readouterr().out)
+    assert show_json["ok"] is True and show_json["item"]["item_id"] == c2["item_id"]
+    assert show_json["ui_url"].startswith("http://127.0.0.1:18480/item/")
+    assert show_json["source_ui_url"].startswith("http://127.0.0.1:18480/source?")
+    assert [c["item_id"] for c in show_json["source_document"]["chunks"]] == [
+        c1_old["item_id"],
+        c1_new["item_id"],
+        c2["item_id"],
+    ]
+
+    # CP949-safe --text output (contains ✅ emoji) — test non-reconfigurable strict CP949 stream
+    class _StrictCP949Stream:
+        encoding = "cp949"
+        def __init__(self) -> None:
+            self.chunks: list[str] = []
+        def write(self, s: str) -> int:
+            s.encode("cp949", errors="strict")
+            self.chunks.append(s)
+            return len(s)
+        def flush(self) -> None:
+            pass
+
+    cp949_stream = _StrictCP949Stream()
+    monkeypatch.setattr(sys, "stdout", cp949_stream)
+    try:
+        rc = cli.main(["--home", str(home), "show", c2["item_id"], "--project", "rd-view", "--text", "--full-source"])
+        assert rc == 0
+    finally:
+        monkeypatch.undo()
+    txt_decoded = "".join(cp949_stream.chunks)
+    assert "<<< CITED" in txt_decoded and "Li6PS5Cl" in txt_decoded
+
+    # --html-out offline file: 0o600, CSP meta, zero <script>, escaped XSS, reassembled chunks
+    out_html = tmp_path / "offline_view.html"
+    rc = cli.main(
+        [
+            "--home",
+            str(home),
+            "show",
+            c2["item_id"],
+            "--project",
+            "rd-view",
+            "--full-source",
+            "--html-out",
+            str(out_html),
+        ]
+    )
+    assert rc == 0
+    exp_res = json.loads(capsys.readouterr().out)
+    assert exp_res["ok"] is True and exp_res["full_source_included"] is True and out_html.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(out_html.stat().st_mode) == 0o600
+    raw_html = out_html.read_text(encoding="utf-8")
+    assert 'http-equiv="Content-Security-Policy"' in raw_html
+    assert "frame-ancestors" not in raw_html  # omitted in <meta> CSP (L2)
+    assert 'href="#full-source-doc"' in raw_html  # embedded provenance anchor (L3)
+    assert "<script>" not in raw_html and "<table>" in raw_html and "CITED CHUNK" in raw_html
+
+    # --open-html default <home>/views/ (0o700 dir + 0o600 file, mocked webbrowser.open)
+    import webbrowser
+    opened_uris: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda u: (opened_uris.append(u), True)[1])
+    rc = cli.main(["--home", str(home), "show", c2["item_id"], "--project", "rd-view", "--open-html"])
+    assert rc == 0
+    open_res = json.loads(capsys.readouterr().out)
+    assert open_res["ok"] is True and open_res["opened"] is True and len(opened_uris) == 1
+    views_file = Path(open_res["html_path"])
+    assert views_file.parent == home / "views" and views_file.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(views_file.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(views_file.stat().st_mode) == 0o600
+    monkeypatch.undo()
+
+    # Symlink / traversal / non-HTML suffix / UNC / symlinked-CWD rejection on --html-out (H4)
+    sym_html = tmp_path / "sym_out.html"
+    sym_html.symlink_to(out_html)
+    rc = cli.main(["--home", str(home), "show", c2["item_id"], "--project", "rd-view", "--html-out", str(sym_html)])
+    assert rc == 2 and "symlink" in capsys.readouterr().err.lower()
+
+    rc = cli.main(["--home", str(home), "show", c2["item_id"], "--project", "rd-view", "--html-out", str(tmp_path / "a/../evil.html")])
+    assert rc == 2 and "traversal" in capsys.readouterr().err.lower()
+
+    rc = cli.main(["--home", str(home), "show", c2["item_id"], "--project", "rd-view", "--html-out", str(tmp_path / "evil.command")])
+    assert rc == 2 and ".html" in capsys.readouterr().err.lower()
+
+    rc = cli.main(["--home", str(home), "show", c2["item_id"], "--project", "rd-view", "--html-out", "//evil-smb/share/leak.html"])
+    assert rc == 2 and "unc" in capsys.readouterr().err.lower()
+
+    real_sub = tmp_path / "real_sub"
+    real_sub.mkdir()
+    sym_cwd = tmp_path / "sym_cwd"
+    sym_cwd.symlink_to(real_sub)
+    monkeypatch.setattr(Path, "cwd", staticmethod(lambda: sym_cwd))
+    try:
+        rc = cli.main(["--home", str(home), "show", c2["item_id"], "--project", "rd-view", "--html-out", "rel.html"])
+        assert rc == 2 and "symlink" in capsys.readouterr().err.lower()
+    finally:
+        monkeypatch.undo()
+
+    # agent_private rejected cleanly
+    rc = cli.main(["--home", str(home), "show", priv["item_id"], "--project", "rd-view"])
+    assert rc == 2 and "not_found" in capsys.readouterr().err
+
+    # Non-existent DB fails closed WITHOUT creating an empty DB file
+    missing_db = tmp_path / "never_created.db"
+    rc = cli.main(["--db-path", str(missing_db), "show", c2["item_id"]])
+    assert rc == 2 and not missing_db.exists()
+    capsys.readouterr()
+
+    # Encrypted DB fails closed on BOTH stdout (H3) and --html-out without explicit opt-in
+    rc = cli.main(["--home", str(home), "show", enc_item["item_id"], "--project", "enc-view"])
+    assert rc == 2 and "plaintext_stdout_refused" in capsys.readouterr().err
+
+    rc = cli.main(["--home", str(home), "show", enc_item["item_id"], "--project", "enc-view", "--allow-plaintext-stdout"])
+    assert rc == 0 and "92% Ni" in capsys.readouterr().out
+
+    enc_html = tmp_path / "enc_view.html"
+    rc = cli.main(["--home", str(home), "show", enc_item["item_id"], "--project", "enc-view", "--html-out", str(enc_html)])
+    assert rc == 2 and not enc_html.exists()
+    assert "plaintext_export_refused" in capsys.readouterr().err
+
+    rc = cli.main(
+        [
+            "--home",
+            str(home),
+            "show",
+            enc_item["item_id"],
+            "--project",
+            "enc-view",
+            "--html-out",
+            str(enc_html),
+            "--allow-plaintext-export",
+        ]
+    )
+    assert rc == 0 and enc_html.is_file() and "92% Ni" in enc_html.read_text(encoding="utf-8")
+    capsys.readouterr()
+
+
+def test_v095_online_db_switch_pack_as_project_graph_i18n_theme_and_ui_lifecycle(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify: pack --as-project, MCP list_projects/switch_project + embedded UI sync, SVG graph edges (incl. hit-to-hit), KO/Light UI, and zombie-free ui start/status/stop."""
+    import asyncio
+    import hashlib
+    import http.client
+    import os
+    import stat
+    import threading
+    import urllib.parse
+    from mories_lite import cli, create_knowledge_pack, create_ui_server, init_project, list_projects
+
+    home = tmp_path / "home_v095"
+    init_project("personal", home=home)
+    p_alpha = init_project("alpha-rd", home=home)
+
+    st_a = MoriesLiteStore(db_path=p_alpha["db_path"], local_ml_mode="off")
+    try:
+        a1 = st_a.remember(
+            "Solid electrolyte Li6PS5Cl conductivity is 8.4 mS/cm in dry room.",
+            memory_kind="decision",
+            metadata={"doc_type": "decision", "tags": ["battery", "electrolyte"], "source_file": "docs/elec.md", "line_start": 1, "line_end": 8},
+        )
+        a2 = st_a.remember(
+            "Solid electrolyte Li6PS5Cl synthesis uses dry milling at 350 rpm.",
+            memory_kind="fact",
+            metadata={"doc_type": "paper", "tags": ["battery", "synthesis"], "source_file": "docs/elec.md", "line_start": 9, "line_end": 18},
+        )
+        st_a.link_relation(source_id=a2["item_id"], target_id=a1["item_id"], rel_type="RELATED_TO", reason="synthesis supports spec")
+        ap1 = st_a.remember("ALPHA_PRIVATE_NEVER_COUNT", agent_id="other", visibility="agent_private", metadata={"tags": ["secret-tag"]})
+        ap2 = st_a.remember("ALPHA_PRIVATE_CONFLICT", agent_id="other", visibility="agent_private")
+        st_a.link_relation(source_id=ap2["item_id"], target_id=ap1["item_id"], rel_type="CONTRADICTS", viewer_agent_id="other", reason="private conflict")
+        st_a.memory_index(
+            action="upsert_synthesis",
+            topic="solid_electrolyte_roadmap",
+            summary_markdown="Evaluating Li6PS5Cl",
+            working_state={"current_state": "Dry room testing"},
+            evidence_ids=[a1["item_id"]],
+        )
+        pack_dir = tmp_path / "shared_pack_src"
+        create_knowledge_pack(st_a, pack_dir, pack_name="shared-battery", title="Shared Battery Pack")
+    finally:
+        st_a.close()
+
+    # Encrypted project for summary redaction check
+    pytest.importorskip("cryptography")
+    p_enc = init_project("enc-vault", home=home, crypto_enabled=True)
+    st_e = MoriesLiteStore(db_path=p_enc["db_path"], crypto_enabled=True, local_ml_mode="off")
+    try:
+        st_e.remember("SECRET_ENC_CONTENT", memory_kind="decision", metadata={"tags": ["secret-enc-tag"]})
+    finally:
+        st_e.close()
+
+    # ── 1. Project lightweight summaries (plaintext topics/tags vs encrypted fail-closed redaction, zero private contradictions) ──
+    cat = list_projects(home=home)
+    by_slug = {p["project"]: p for p in cat["projects"]}
+    assert by_slug["alpha-rd"]["active_items"] == 2  # excludes agent_private
+    assert by_slug["alpha-rd"]["active_contradictions"] == 0  # excludes private CONTRADICTS (M1)
+    assert "solid_electrolyte_roadmap" in by_slug["alpha-rd"]["topics"]
+    assert "battery" in by_slug["alpha-rd"]["top_tags"] and "secret-tag" not in by_slug["alpha-rd"]["top_tags"]
+    assert by_slug["enc-vault"]["crypto_enabled"] is True and by_slug["enc-vault"]["summary_redacted"] is True
+    assert by_slug["enc-vault"]["topics"] == [] and by_slug["enc-vault"]["top_tags"] == []
+
+    # ── 2. Dynamic pack install --as-project <slug> (dry-run zero mutation, bad source zero orphan, live isolated DB) ──
+    rc = cli.main(["--home", str(home), "pack", "install", str(pack_dir), "--as-project", "team-battery", "--dry-run"])
+    assert rc == 0
+    dry_res = json.loads(capsys.readouterr().out)
+    assert dry_res["ok"] is True and dry_res["as_project"] == "team-battery" and dry_res["will_create_project"] is True
+    assert not (home / "projects" / "team-battery.db").exists()
+
+    # Bad source with --as-project MUST NOT create orphan DB
+    rc = cli.main(["--home", str(home), "pack", "install", str(tmp_path / "does_not_exist"), "--as-project", "orphan-db"])
+    assert rc == 2 and not (home / "projects" / "orphan-db.db").exists()
+    capsys.readouterr()
+
+    # Combining --as-project and --project rejected
+    rc = cli.main(["--home", str(home), "pack", "install", str(pack_dir), "--as-project", "team-battery", "--project", "alpha-rd"])
+    assert rc == 2
+    capsys.readouterr()
+
+    # Live --as-project install creates isolated projects/team-battery.db
+    rc = cli.main(["--home", str(home), "pack", "install", str(pack_dir), "--as-project", "team-battery"])
+    assert rc == 0
+    inst_res = json.loads(capsys.readouterr().out)
+    assert inst_res["ok"] is True and inst_res["installed_as_project"] == "team-battery"
+    assert (home / "projects" / "team-battery.db").is_file()
+
+    # Re-running --as-project on an EXISTING project slug fails closed (M2: never silently merge)
+    rc = cli.main(["--home", str(home), "pack", "install", str(pack_dir), "--as-project", "team-battery"])
+    assert rc == 2 and "already exists" in capsys.readouterr().err
+
+    # Simulated install failure mid-way cleans up newly created --as-project DB (H2: zero orphan DB)
+    orig_inst = cli.install_knowledge_pack
+    monkeypatch.setattr(cli, "install_knowledge_pack", lambda *a, **kw: (_ for _ in ()).throw(ValueError("simulated hash swap")))
+    try:
+        rc = cli.main(["--home", str(home), "pack", "install", str(pack_dir), "--as-project", "cleanup-test"])
+        assert rc == 2 and not (home / "projects" / "cleanup-test.db").exists()
+        capsys.readouterr()
+    finally:
+        monkeypatch.setattr(cli, "install_knowledge_pack", orig_inst)
+
+    # ── 3. Web UI Search Graph (hit-to-hit internal edges!), Korean, Light Theme, /api/health ──
+    srv = create_ui_server(host="127.0.0.1", port=0, home=home, project="alpha-rd")
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        def _req(method: str, path: str, headers: Optional[Dict[str, str]] = None) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                conn.request(method, path, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+            finally:
+                conn.close()
+
+        # /api/health returns pid & token_match (NEVER broadcasts raw server_token; rejects bad Host with 403)
+        code, _, body = _req("GET", "/api/health")
+        assert code == 200
+        hlth = json.loads(body.decode("utf-8"))
+        assert hlth["ok"] is True and hlth["pid"] == os.getpid() and "server_token" not in hlth
+        code_ok, _, body_ok = _req("GET", "/api/health", headers={"X-Mories-UI-Token": srv._ui_token})
+        assert code_ok == 200 and json.loads(body_ok.decode("utf-8")).get("token_match") is True
+        code_no, _, body_no = _req("GET", "/api/health", headers={"X-Mories-UI-Token": "wrong_tok"})
+        assert code_no == 200 and json.loads(body_no.decode("utf-8")).get("token_match") is False
+        assert _req("GET", "/api/health", headers={"Host": "evil.attacker.com"})[0] == 403
+
+        # /api/overview includes graph AND dynamically sees newly installed team-battery DB!
+        code, _, body = _req("GET", "/api/overview?project=alpha-rd")
+        ov = json.loads(body.decode("utf-8"))
+        assert code == 200 and ov["graph"]["node_count"] >= 2 and ov["graph"]["edge_count"] == 1
+        assert any(p["slug"] == "team-battery" for p in ov["projects"])
+
+        # /api/search matching BOTH a1 & a2 (so related_items may be empty!) MUST STILL return graph edge!
+        code, _, body = _req("GET", "/api/search?project=alpha-rd&q=Li6PS5Cl&expand_hops=1")
+        sr = json.loads(body.decode("utf-8"))
+        assert code == 200 and len(sr["items"]) == 2
+        assert sr["graph"]["node_count"] == 2 and sr["graph"]["edge_count"] == 1
+        assert sr["graph"]["edges"][0]["rel_type"] == "RELATED_TO"
+
+        # Dashboard HTML/JS contain Korean i18n, Light theme, SVG graph renderer, and --as-project support
+        code_h, _, html_dash = _req("GET", "/")
+        code_j, _, js_dash = _req("GET", "/app.js")
+        assert code_h == 200 and 'data-theme="dark"' in html_dash.decode("utf-8") and 'id="graphSection"' in html_dash.decode("utf-8")
+        js_txt = js_dash.decode("utf-8")
+        assert code_j == 200 and "로컬 기억 대시보드" in js_txt and "renderKnowledgeGraph" in js_txt and "--as-project=" in js_txt
+
+        # /item/<id> and /source support ?lang=ko&theme=light with zero JS
+        code, _, body = _req("GET", f"/item/{a1['item_id']}?project=alpha-rd&lang=ko&theme=light")
+        item_ko = body.decode("utf-8")
+        assert code == 200 and 'lang="ko" data-theme="light"' in item_ko and "DB 저장 원문 레코드" in item_ko and "<script>" not in item_ko
+        q_sf = urllib.parse.quote("docs/elec.md", safe="")
+        code, _, body = _req("GET", f"/source?file={q_sf}&project=alpha-rd&highlight={a1['item_id']}&lang=ko&theme=light")
+        src_ko = body.decode("utf-8")
+        assert code == 200 and 'lang="ko" data-theme="light"' in src_ko and "DB 저장 원본 문서" in src_ko and "인용 청크" in src_ko
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+    # ── 4. MCP 7-tool invariant + list_projects + online switch_project + embedded UI daemon thread ──
+    try:
+        from mories_lite import mcp_server
+    except ImportError:
+        mcp_server = None
+    if mcp_server is not None:
+        assert len(mcp_server.LITE_MCP_TOOL_NAMES) == 7
+        monkeypatch.setenv("MORIES_LITE_HOME", str(home))
+        monkeypatch.delenv("MORIES_LITE_DB_PATH", raising=False)
+        monkeypatch.delenv("MORIES_LITE_PROJECT", raising=False)
+        monkeypatch.delenv("MORIES_LITE_LOCK_PROJECT", raising=False)
+        mcp_server.reset_engine_for_tests()
+        try:
+            lp = asyncio.run(mcp_server.mories_lite_index(action="list_projects"))
+            assert lp["ok"] is True and lp["active_project"] == "personal"
+            lp_map = {p["project"]: p for p in lp["projects"]}
+            assert "team-battery" in lp_map and "alpha-rd" in lp_map
+            assert all("db_path" not in p for p in lp["projects"])
+            assert lp_map["enc-vault"]["summary_redacted"] is True and lp_map["enc-vault"]["topics"] == []
+
+            # Start embedded loopback UI inside MCP process (zero child processes)
+            emb_url = mcp_server.start_embedded_ui(host="127.0.0.1", port=0)
+            assert emb_url and emb_url.startswith("http://127.0.0.1:")
+
+            # Switch active main DB online to team-battery
+            sw = asyncio.run(mcp_server.mories_lite_index(action="switch_project", project="team-battery"))
+            assert sw["ok"] is True and sw["previous_project"] == "personal" and sw["active_project"] == "team-battery"
+            assert "project=team-battery" in sw.get("ui_url", "")
+
+            # Subsequent status & remember (project=None) automatically target team-battery!
+            st_now = asyncio.run(mcp_server.mories_lite_status())
+            assert st_now["active_project"] == "team-battery" and st_now["session_switched"] is True and st_now.get("ui_url") == emb_url
+            rem = asyncio.run(mcp_server.mories_lite_remember(content="Online switched DB memory entry 42."))
+            assert rem["ok"] is True
+            srch = asyncio.run(mcp_server.mories_lite_search(query="Online switched DB memory entry 42"))
+            assert srch["ok"] and len(srch["items"]) == 1
+
+            # Verify embedded UI dynamically serves team-battery as active project!
+            parsed_emb = urllib.parse.urlparse(emb_url)
+            conn = http.client.HTTPConnection("127.0.0.1", parsed_emb.port, timeout=5.0)
+            try:
+                conn.request("GET", "/api/overview")
+                resp = conn.getresponse()
+                ov_emb = json.loads(resp.read().decode("utf-8"))
+                assert resp.status == 200 and ov_emb["active_project"] == "team-battery" and ov_emb["mcp_active_project"] == "team-battery"
+            finally:
+                conn.close()
+
+            # Uninitialized slug rejected (never auto-creates DB)
+            bad_sw = asyncio.run(mcp_server.mories_lite_index(action="switch_project", project="nonexistent-db"))
+            assert bad_sw["ok"] is False and not (home / "projects" / "nonexistent-db.db").exists()
+
+            # Locked switching fails closed on BOTH switch_project AND per-call project= override (H1)
+            monkeypatch.setenv("MORIES_LITE_LOCK_PROJECT", "1")
+            locked_sw = asyncio.run(mcp_server.mories_lite_index(action="switch_project", project="alpha-rd"))
+            assert locked_sw["ok"] is False
+            locked_ov = asyncio.run(mcp_server.mories_lite_search(query="Li6PS5Cl", project="alpha-rd"))
+            assert locked_ov["ok"] is False and "forbidden" in locked_ov.get("detail", "").lower()
+            monkeypatch.delenv("MORIES_LITE_LOCK_PROJECT", raising=False)
+
+            # MORIES_LITE_DB_PATH pinning blocks per-call project= AND scopes list_projects to pinned DB only (H1)
+            monkeypatch.setenv("MORIES_LITE_DB_PATH", str(p_alpha["db_path"]))
+            pin_ov = asyncio.run(mcp_server.mories_lite_search(query="test", project="team-battery"))
+            assert pin_ov["ok"] is False and "forbidden" in pin_ov.get("detail", "").lower()
+            pin_lp = asyncio.run(mcp_server.mories_lite_index(action="list_projects"))
+            assert pin_lp["ok"] is True and pin_lp["project_count"] == 1 and pin_lp["projects"][0]["project"] == "custom"
+            monkeypatch.delenv("MORIES_LITE_DB_PATH", raising=False)
+        finally:
+            mcp_server.reset_engine_for_tests()
+
+    # ── 5. Zombie-free `mories-lite ui start | status | stop` lifecycle ──
+    env_py = str(Path(__file__).resolve().parents[1] / "src")
+    old_pp = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv("PYTHONPATH", f"{env_py}:{old_pp}" if old_pp else env_py)
+    try:
+        rc = cli.main(["--home", str(home), "ui", "start", "--project", "alpha-rd", "--port", "0"])
+        assert rc == 0
+        st_start = json.loads(capsys.readouterr().out)
+        assert st_start["ok"] is True and st_start["running"] is True and st_start["already_running"] is False
+        state_file = home / "ui.state.json"
+        assert state_file.is_file()
+        if os.name == "posix":
+            assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+
+        # Idempotent second `ui start` reuses existing daemon (no duplicate process)
+        rc = cli.main(["--home", str(home), "ui", "start", "--project", "alpha-rd", "--port", "0"])
+        assert rc == 0
+        st_dup = json.loads(capsys.readouterr().out)
+        assert st_dup["already_running"] is True and st_dup["pid"] == st_start["pid"]
+
+        # `ui status` verifies server_token + pid
+        rc = cli.main(["--home", str(home), "ui", "status"])
+        assert rc == 0
+        st_chk = json.loads(capsys.readouterr().out)
+        assert st_chk["running"] is True and st_chk["pid"] == st_start["pid"]
+
+        # `ui stop` verifies token, terminates cleanly, removes ui.state.json
+        rc = cli.main(["--home", str(home), "ui", "stop"])
+        assert rc == 0
+        st_stop = json.loads(capsys.readouterr().out)
+        assert st_stop["stopped"] is True and not state_file.exists()
+
+        # Subsequent `ui status` reports running=False
+        rc = cli.main(["--home", str(home), "ui", "status"])
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["running"] is False
+
+        # Spoofed/stale ui.state.json with wrong token cleans stale file WITHOUT killing current process!
+        state_file.write_text(
+            json.dumps({"pid": os.getpid(), "host": "127.0.0.1", "port": st_start["port"], "server_token": "wrong_token"}),
+            encoding="utf-8",
+        )
+        rc = cli.main(["--home", str(home), "ui", "stop"])
+        assert rc == 0
+        spoof_res = json.loads(capsys.readouterr().out)
+        assert spoof_res["stopped"] is False and spoof_res.get("stale_cleaned") is True and not state_file.exists()
+
+        # --idle-timeout auto-exits cleanly EVEN when `ui status` (/api/health) polls it (M3)
+        rc = cli.main(["--home", str(home), "ui", "start", "--project", "alpha-rd", "--port", "0", "--idle-timeout", "0.5"])
+        assert rc == 0
+        capsys.readouterr()
+        import time as _t
+        _t.sleep(0.25)
+        assert cli.main(["--home", str(home), "ui", "status"]) == 0
+        capsys.readouterr()
+        _t.sleep(0.6)
+        assert cli.main(["--home", str(home), "ui", "status"]) == 0
+        assert json.loads(capsys.readouterr().out)["running"] is False
+    finally:
+        # Defensive cleanup if anything failed mid-test
+        try:
+            cli.main(["--home", str(home), "ui", "stop"])
+            capsys.readouterr()
+        except Exception:
+            pass
+
+
+def test_v095_encrypted_knowledge_pack_read_only_and_db_gate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 80/20 Security Knowledge Pack: raw256/scrypt AEAD encryption, AAD tamper defense, read_only engine lock, auto-isolated install, and Knowledge DB gate."""
+    import hashlib
+    import http.client
+    import os
+    import sqlite3
+    import stat
+    import threading
+    from mories_lite import (
+        PackSecurityError,
+        PersonalLiteValidationError,
+        cli,
+        compact_store,
+        create_knowledge_pack,
+        create_ui_server,
+        init_project,
+        list_projects,
+        promote_item_to_personal,
+        verify_knowledge_pack,
+    )
+    from mories_lite.pack import _canonical_manifest_sha256
+
+    pytest.importorskip("cryptography")
+    home = tmp_path / "sec_pack_home"
+    init_project("personal", home=home)
+    src_proj = init_project("corp-src", home=home)
+
+    st_src = MoriesLiteStore(db_path=src_proj["db_path"], local_ml_mode="off")
+    try:
+        sop = st_src.remember(
+            "ACME SOP-402: Dry-room dew point must stay below -45 C during cathode mixing.",
+            memory_kind="decision",
+            metadata={"doc_type": "decision", "tags": ["sop", "dry-room"], "source_file": "sops/sop402.md", "line_start": 1, "line_end": 5},
+        )
+        ref = st_src.remember(
+            "ACME SOP-402 reference: LiPF6 moisture sensitivity threshold 20 ppm.",
+            memory_kind="fact",
+            metadata={"doc_type": "report", "tags": ["sop", "moisture"]},
+        )
+        st_src.link_relation(source_id=ref["item_id"], target_id=sop["item_id"], rel_type="RELATED_TO", reason="justifies limit")
+    finally:
+        st_src.close()
+
+    # ── 1. `pack keygen`: 0o600 raw256 keyfile, never echoes secret key, refuses keyfile inside --out ──
+    key_path = tmp_path / "acme-sop.key"
+    rc = cli.main(["pack", "keygen", "--out", str(key_path)])
+    assert rc == 0
+    kg_out = capsys.readouterr().out
+    kg = json.loads(kg_out)
+    assert kg["ok"] is True and kg["key_format"] == "raw256" and kg["key_bits"] == 256
+    assert "mories-pack-key-v1:" not in kg_out  # secret never printed to stdout
+    assert key_path.is_file() and key_path.read_text(encoding="utf-8").startswith("mories-pack-key-v1:")
+    if os.name == "posix":
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    # Refuses overwrite without --overwrite
+    assert cli.main(["pack", "keygen", "--out", str(key_path)]) == 2
+    capsys.readouterr()
+
+    # Placing --key-file without --encrypt MUST fail closed (H1: never silently emit plaintext)
+    rc = cli.main([
+        "--home", str(home), "pack", "create", "--project", "corp-src",
+        "--out", str(tmp_path / "no_enc_flag"), "--name", "acme-no-enc", "--key-file", str(key_path),
+    ])
+    assert rc == 2 and "requires --encrypt" in capsys.readouterr().err.lower()
+
+    # Placing --key-file inside --out MUST fail closed
+    bad_out = tmp_path / "bad_pack_out"
+    bad_out.mkdir()
+    inside_key = bad_out / "leak.key"
+    assert cli.main(["pack", "keygen", "--out", str(inside_key)]) == 0
+    capsys.readouterr()
+    rc = cli.main([
+        "--home", str(home), "pack", "create", "--project", "corp-src",
+        "--out", str(bad_out), "--name", "acme-leak", "--encrypt", "--key-file", str(inside_key),
+    ])
+    assert rc == 2 and "inside" in capsys.readouterr().err.lower()
+
+    # ── 2. Create encrypted + read_only Knowledge Pack (`pack.db.enc`) ──
+    enc_pack_dir = tmp_path / "acme_sop_enc_pack"
+    rc = cli.main([
+        "--home", str(home), "pack", "create", "--project", "corp-src",
+        "--out", str(enc_pack_dir), "--name", "acme-sop", "--title", "ACME Battery SOP",
+        "--read-only", "--encrypt", "--key-file", str(key_path),
+    ])
+    assert rc == 0
+    cr = json.loads(capsys.readouterr().out)
+    assert cr["ok"] is True and cr["manifest"]["access_mode"] == "read_only"
+    assert cr["manifest"]["artifact"]["encrypted"] is True and cr["manifest"]["artifact"]["kdf"] == "raw256"
+    enc_file = enc_pack_dir / "pack.db.enc"
+    assert enc_file.is_file() and b"SOP-402" not in enc_file.read_bytes()
+
+    # Verify works WITHOUT key (ciphertext SHA-256 + manifest) and WITH key (decrypted inner probe)
+    v_nokey = verify_knowledge_pack(str(enc_pack_dir))
+    assert v_nokey["ok"] is True and v_nokey["encrypted"] is True and v_nokey["decrypted_verified"] is False
+    assert v_nokey["access_mode"] == "read_only"
+    v_withkey = verify_knowledge_pack(str(enc_pack_dir), key_file=key_path)
+    assert v_withkey["ok"] is True and v_withkey["decrypted_verified"] is True and v_withkey["planned_items"] == 2
+
+    # ── 3. AAD tamper defense: flipping manifest access_mode OR namespace breaks GCM decrypt! (M1) ──
+    tamper_dir = tmp_path / "tampered_pack"
+    tamper_dir.mkdir()
+    (tamper_dir / "pack.db.enc").write_bytes(enc_file.read_bytes())
+    m_tamp = json.loads((enc_pack_dir / "manifest.json").read_text(encoding="utf-8"))
+    m_tamp["access_mode"] = "read_write"
+    m_tamp["manifest_sha256"] = _canonical_manifest_sha256(m_tamp)
+    (tamper_dir / "manifest.json").write_text(json.dumps(m_tamp), encoding="utf-8")
+    with pytest.raises(PackSecurityError, match="decryption failed"):
+        verify_knowledge_pack(str(tamper_dir), key_file=key_path)
+
+    m_tamp_ns = json.loads((enc_pack_dir / "manifest.json").read_text(encoding="utf-8"))
+    m_tamp_ns["namespace"] = "exp/hijacked"
+    m_tamp_ns["manifest_sha256"] = _canonical_manifest_sha256(m_tamp_ns)
+    (tamper_dir / "manifest.json").write_text(json.dumps(m_tamp_ns), encoding="utf-8")
+    with pytest.raises(PackSecurityError, match="decryption failed"):
+        verify_knowledge_pack(str(tamper_dir), key_file=key_path)
+
+    # ── 4. Missing key / wrong key fail closed BEFORE creating DB (H2), MORIES_LITE_DB_PATH respected ──
+    monkeypatch.delenv("MORIES_LITE_PACK_KEY", raising=False)
+    rc = cli.main(["--home", str(home), "pack", "install", str(enc_pack_dir)])
+    assert rc == 2 and "pack_key_required" in capsys.readouterr().err
+    assert not (home / "projects" / "acme-sop.db").exists()
+
+    # When MORIES_LITE_DB_PATH pins a single DB, auto-routing MUST NOT escape to ~/.mories/lite/projects/ (H2)
+    pinned_only = tmp_path / "pinned_only.db"
+    st_pin = MoriesLiteStore(db_path=pinned_only, local_ml_mode="off")
+    st_pin.close()
+    monkeypatch.setenv("MORIES_LITE_DB_PATH", str(pinned_only))
+    try:
+        rc = cli.main(["--home", str(home), "pack", "install", str(enc_pack_dir), "--key-file", str(key_path)])
+        assert rc == 2 and "read_only" in capsys.readouterr().err
+        assert not (home / "projects" / "acme-sop.db").exists()
+    finally:
+        monkeypatch.delenv("MORIES_LITE_DB_PATH", raising=False)
+
+    wrong_key = tmp_path / "wrong.key"
+    assert cli.main(["pack", "keygen", "--out", str(wrong_key)]) == 0
+    capsys.readouterr()
+    rc = cli.main(["--home", str(home), "pack", "install", str(enc_pack_dir), "--key-file", str(wrong_key)])
+    assert rc == 2 and not (home / "projects" / "acme-sop.db").exists()
+    capsys.readouterr()
+
+    # Merging read_only pack into personal.db without --allow-merge fails closed
+    rc = cli.main(["--home", str(home), "pack", "install", str(enc_pack_dir), "--project", "personal", "--key-file", str(key_path)])
+    assert rc == 2 and "read_only" in capsys.readouterr().err
+
+    # ── 5. Auto-isolated install of read_only encrypted pack (1 command, lands as usable 0o600 SQLite [RO]) ──
+    rc = cli.main(["--home", str(home), "pack", "install", str(enc_pack_dir), "--key-file", str(key_path)])
+    assert rc == 0
+    inst = json.loads(capsys.readouterr().out)
+    assert inst["ok"] is True and inst["installed_as_project"] == "acme-sop"
+    assert inst["encrypted"] is True and inst["read_only_applied"] is True
+    ro_db = home / "projects" / "acme-sop.db"
+    assert ro_db.is_file()
+
+    # Check list_projects & Web UI immediately work (NO HTTP 400!), with read_only=True & topics/tags visible
+    cat = {p["project"]: p for p in list_projects(home=home)["projects"]}
+    assert cat["acme-sop"]["read_only"] is True and cat["acme-sop"]["crypto_enabled"] is False
+    assert cat["acme-sop"]["active_items"] == 2 and "sop" in cat["acme-sop"]["top_tags"]
+
+    srv = create_ui_server(host="127.0.0.1", port=0, home=home, project="acme-sop")
+    ui_port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", ui_port, timeout=5.0)
+        try:
+            conn.request("GET", "/api/overview?project=acme-sop")
+            resp = conn.getresponse()
+            ov = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200 and ov["read_only"] is True and ov["total_active"] == 2
+        finally:
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)
+
+    # ── 6. Engine-level read_only blocks ALL writes, allows recall + promote_to_personal, blocks re-export unless --force ──
+    st_ro = MoriesLiteStore(db_path=ro_db, local_ml_mode="off")
+    st_pers = MoriesLiteStore(db_path=home / "personal.db", local_ml_mode="off")
+    try:
+        assert st_ro.read_only is True and st_ro.status()["read_only"] is True
+        hits = st_ro.recall("dew point -45 C", limit=4)
+        assert hits["ok"] and len(hits["items"]) >= 1
+        rec_id = hits["items"][0]["item_id"]
+
+        with pytest.raises(PersonalLiteValidationError, match="read-only"):
+            st_ro.remember("Agent trying to mutate read-only SOP DB")
+        with pytest.raises(PersonalLiteValidationError, match="read-only"):
+            st_ro.revoke_item(rec_id)
+        with pytest.raises(PersonalLiteValidationError, match="read-only"):
+            st_ro.shred_item(rec_id, confirmed=True)
+        with pytest.raises(PersonalLiteValidationError, match="read-only"):
+            st_ro.memory_index(action="upsert_synthesis", topic="t", summary_markdown="x", working_state={"current_state": "mutating"})
+        with pytest.raises(PersonalLiteValidationError, match="read-only"):
+            compact_store(st_ro)
+
+        # promote_to_personal FROM read_only pack INTO personal.db works!
+        prom = promote_item_to_personal(st_ro, st_pers, item_id=rec_id, from_project="acme-sop")
+        assert prom["ok"] is True
+
+        # Re-export from read_only pack fails closed unless force_reexport=True
+        with pytest.raises(PackSecurityError, match="read-only"):
+            create_knowledge_pack(st_ro, tmp_path / "reexport_blocked", pack_name="reexp")
+        reexp_ok = create_knowledge_pack(st_ro, tmp_path / "reexport_forced", pack_name="reexp", force_reexport=True)
+        assert reexp_ok["ok"] is True
+    finally:
+        st_ro.close()
+        st_pers.close()
+
+    # Local owner lock/unlock CLI (cannot lock 'personal')
+    assert cli.main(["--home", str(home), "project", "lock", "personal"]) == 2
+    capsys.readouterr()
+    assert cli.main(["--home", str(home), "project", "unlock", "acme-sop"]) == 0
+    assert json.loads(capsys.readouterr().out)["read_only"] is False
+    assert cli.main(["--home", str(home), "project", "lock", "acme-sop"]) == 0
+    assert json.loads(capsys.readouterr().out)["read_only"] is True
+
+    # ── 7. scrypt passphrase encryption (short passphrase rejected, valid passphrase works for json_bundle) ──
+    monkeypatch.setenv("MORIES_LITE_PACK_KEY", "short")
+    rc = cli.main([
+        "--home", str(home), "pack", "create", "--project", "corp-src",
+        "--out", str(tmp_path / "pw_short"), "--name", "pw-short", "--encrypt",
+    ])
+    assert rc == 2 and "too short" in capsys.readouterr().err.lower()
+
+    monkeypatch.setenv("MORIES_LITE_PACK_KEY", "strong-team-passphrase-2026!")
+    pw_pack = tmp_path / "pw_json_pack"
+    rc = cli.main([
+        "--home", str(home), "pack", "create", "--project", "corp-src",
+        "--out", str(pw_pack), "--name", "acme-json", "--format", "json_bundle", "--read-only", "--encrypt",
+    ])
+    assert rc == 0
+    pw_cr = json.loads(capsys.readouterr().out)
+    assert pw_cr["manifest"]["artifact"]["kdf"] == "scrypt" and (pw_pack / "pack.bundle.json.enc").is_file()
+    rc = cli.main(["--home", str(home), "pack", "install", str(pw_pack)])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["installed_as_project"] == "acme-json"
+    monkeypatch.delenv("MORIES_LITE_PACK_KEY", raising=False)
+
+    # ── 8. Strict Knowledge DB gate: rejects non-pack DBs (personal.db / arbitrary sqlite), accepts pack_kind & legacy v0.9.4 manifest ──
+    random_db = tmp_path / "not_a_knowledge_db.db"
+    rcon = sqlite3.connect(str(random_db))
+    rcon.execute("CREATE TABLE notes(id INT, body TEXT)")
+    rcon.commit()
+    rcon.close()
+    assert cli.main(["pack", "verify", str(random_db)]) == 2
+    capsys.readouterr()
+
+    # Uncurated working project DB (`corp-src.db`) lacks pack_kind='knowledge_pack' -> rejected by default, allowed with --allow-raw-db
+    assert cli.main(["pack", "verify", str(src_proj["db_path"])]) == 2
+    assert "not a curated mories knowledge pack" in capsys.readouterr().err.lower()
+    assert cli.main(["pack", "verify", str(src_proj["db_path"]), "--allow-raw-db"]) == 0
+    capsys.readouterr()
+
+    # Legacy v0.9.4 manifested pack (no pack_kind in lite_meta) stays 100% backward compatible
+    legacy_dir = tmp_path / "legacy_v094_pack"
+    st_s2 = MoriesLiteStore(db_path=src_proj["db_path"], local_ml_mode="off")
+    try:
+        create_knowledge_pack(st_s2, legacy_dir, pack_name="legacy-pack")
+    finally:
+        st_s2.close()
+    lcon = sqlite3.connect(str(legacy_dir / "pack.db"))
+    lcon.execute("DELETE FROM lite_meta WHERE k = 'pack_kind'")
+    lcon.commit()
+    lcon.close()
+    lm = json.loads((legacy_dir / "manifest.json").read_text(encoding="utf-8"))
+    new_bytes = (legacy_dir / "pack.db").read_bytes()
+    lm.pop("access_mode", None)
+    lm["artifact"]["sha256"] = hashlib.sha256(new_bytes).hexdigest()
+    lm["artifact"]["size_bytes"] = len(new_bytes)
+    lm["manifest_sha256"] = _canonical_manifest_sha256(lm)
+    (legacy_dir / "manifest.json").write_text(json.dumps(lm), encoding="utf-8")
+    v_leg = verify_knowledge_pack(str(legacy_dir))
+    assert v_leg["ok"] is True and v_leg["access_mode"] == "read_write" and v_leg["planned_items"] == 2
+
+    # Bare curated read_only `pack.db` (no manifest.json) preserves `read_only` mode (H3) + reserved pack_name auto-prefixes `pack-` (M2)
+    ro_plain_dir = tmp_path / "ro_plain_pack"
+    st_s3 = MoriesLiteStore(db_path=src_proj["db_path"], local_ml_mode="off")
+    try:
+        create_knowledge_pack(st_s3, ro_plain_dir, pack_name="archive", access_mode="read_only")
+    finally:
+        st_s3.close()
+    v_bare_ro = verify_knowledge_pack(str(ro_plain_dir / "pack.db"))
+    assert v_bare_ro["ok"] is True and v_bare_ro["access_mode"] == "read_only"
+    # Reserved pack_name='archive' auto-routes cleanly to 'pack-archive' [RO]
+    rc = cli.main(["--home", str(home), "pack", "install", str(ro_plain_dir)])
+    assert rc == 0
+    res_arch = json.loads(capsys.readouterr().out)
+    assert res_arch["installed_as_project"] == "pack-archive" and res_arch["read_only_applied"] is True
+
+
+
 
 
 

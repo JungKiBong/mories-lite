@@ -43,7 +43,7 @@ mories-lite ui --project my-app --open
 ```bash
 pip install mories-lite              # Pure Python 3.10+ stdlib core (zero third-party deps)
 pip install "mories-lite[mcp]"       # 7-tool stdio FastMCP server
-pip install "mories-lite[crypto]"    # Per-item AES-256-GCM DEK crypto-shredding + KEK wrap
+pip install "mories-lite[crypto]"    # AES-256-GCM DEK crypto-shredding + MLPK1 encrypted Knowledge Packs
 pip install "mories-lite[local-ml]"  # Optional offline bge-m3 + DeBERTa-v3 / bge-reranker-v2-m3
 pip install "mories-lite[dev]"       # Pytest suite
 
@@ -79,17 +79,18 @@ mories-lite pipeline --from-wiki='./my-rd-md-notes' --profile='rd' --project='my
 ```
 *(Note: `importers` parses `.md` and `.txt` files — for PDF/DOCX papers or patents, convert to Markdown first with tools like `markitdown`.)*
 
-### 3. Shareable Knowledge Packs via GitHub (`mories-lite pack`)
-Publish canonical `shared_local` team knowledge (`working_state`, `experience` logs, private items, and secrets are **excluded by default**) and let any local agent verify and install it from a GitHub URL:
+### 3. Shareable & Encrypted Knowledge Packs via GitHub (`mories-lite pack`)
+Publish canonical `shared_local` team knowledge (`working_state`, `experience` logs, private items, and secrets are **excluded by default**) with optional `--read-only` protection and `MLPK1` AES-256-GCM transit encryption:
 
 ```bash
-# Author: build clean VACUUMed pack.db + SHA-256 manifest.json + README.md
-mories-lite pack create --project='my-rd' --name='company-rd' --out='./company-rd-pack'
+# Author: build clean VACUUMed pack.db + SHA-256 manifest.json + README.md (optional --read-only / --encrypt)
+mories-lite pack keygen --out ../company-rd.key
+mories-lite pack create --project='my-rd' --name='company-rd' --out='./company-rd-pack' --read-only --encrypt --key-file='../company-rd.key'
 
-# Consumer / Agent: HTTPS-only + pinned public-IP SSRF guard + SHA-256 verify + 0-LLM conflict check
+# Consumer / Agent: curated DB gate + pinned public-IP SSRF guard + SHA-256 verify + auto-isolated read-only install
 mories-lite pack verify 'https://github.com/your-org/company-rd-pack'
-mories-lite pack install 'https://github.com/your-org/company-rd-pack' --project='my-rd' --dry-run
-mories-lite pack install 'https://github.com/your-org/company-rd-pack' --project='my-rd'
+mories-lite pack install 'https://github.com/your-org/company-rd-pack' --key-file='../company-rd.key' --dry-run
+mories-lite pack install 'https://github.com/your-org/company-rd-pack' --key-file='../company-rd.key'
 ```
 
 ---
@@ -115,10 +116,10 @@ mories-lite pack install 'https://github.com/your-org/company-rd-pack' --project
    - Out-of-band `working_state` JSON (`<= 2 KiB`) keeps `blocked_paths` and mutable checklists out of search queries; default bilingual EN/KO BM25 handles Korean Josa particles, technical IDs (`ISO-26262`, `v2.84`), and canonical `decision`/`fact` priority over daily `experience` logs.
 2. **0-LLM Vault Migration, Auto-Extraction & Read-Only Local UI (`importers.py`, `pipeline.py`, `web_ui.py`)**
    - Deterministically extracts `doc_type`, `#tags`, key-value attributes, multi-column Markdown tables, LaTeX equations, physical units, figure refs, DOI/arXiv/patent IDs, and `source_file:line_start-line_end` provenance from `.md`/`.txt` with block-safe chunking and `RELATED_TO` 1–2 hop graph recall (`expand_hops`).
-   - `mories-lite ui` runs a **strictly read-only** (`GET`/`HEAD` only, `405` on writes, loopback-only, zero external CDNs, strict CSP) local inspector & visual command composer for **Export Pack**, **Import Pack**, and **Migrate Docs / Vault** (`webkitdirectory` client-side folder preview, 0 bytes uploaded).
-3. **Portable Knowledge Packs & Offline Graph Interop (`pack.py`, `migration.py`, `graph_interop.py`)**
-   - Safe-by-default `pack create` exports only `active` + `shared_local` canonical knowledge (excluding private items, `working_state`, `experience`, `subject_id`, and secrets; opt-in via `--include-experience`, `--include-working-states`, `--doc-types`, `--include-tags`, `--include-ids`).
-   - `pack verify`/`install` enforces HTTPS/TLS `>= 1.2`, pinned public-IP SSRF/DNS-rebinding defense, bounded streaming, single-fd local copy (zero unverified `-wal` sidecars), and post-install 0-LLM conflict audit. Includes offline Neo4j APOC JSONL / Cypher / GraphML / JSON-LD import-export with zero runtime graph drivers.
+   - `mories-lite ui` (`ui start|status|stop` or `serve --with-ui`) runs a **strictly read-only** (`GET`/`HEAD` only, `405` on writes, loopback-only, zero external CDNs, strict CSP) local dashboard with an interactive SVG Knowledge Graph, DB original-content viewer (`/item/<id>`, `/source`, serverless `mories-lite show`), KO/EN i18n, Light/Dark theme, and visual command builders for **Export Pack**, **Import Pack**, and **Migrate Docs / Vault** (`webkitdirectory` preview, 0 bytes uploaded).
+3. **Portable Encrypted Knowledge Packs, Read-Only Guardrail & Online DB Switching (`pack.py`, `pack_crypto.py`, `mcp_server.py`)**
+   - Safe-by-default `pack create` exports only `active` + `shared_local` canonical knowledge (excluding private items, `working_state`, `experience`, `subject_id`, and secrets), with optional `--read-only` engine guardrail (auto-installs as isolated `projects/<slug>.db` with `[RO]` badge and `project lock|unlock`) and opt-in `MLPK1` `AES-256-GCM` transit encryption (`--encrypt`, `raw256` keyfile or bounded `scrypt` passphrase; requires `[crypto]`).
+   - `pack verify`/`install` enforces a curated Knowledge DB gate (`pack_kind='knowledge_pack'`), HTTPS/TLS `>= 1.2`, pinned public-IP SSRF/DNS-rebinding defense, bounded streaming, single-fd local copy, and post-install 0-LLM conflict audit. Agents can discover and switch active memory DBs live via `mories_lite_index(action="list_projects" | "switch_project")` within the fixed 7-tool MCP surface. Includes offline Neo4j APOC JSONL / Cypher / GraphML / JSON-LD interop.
 4. **Fail-Closed Local Security, Crypto-Shredding & 0-Token Pull Hooks (`hooks.py`, `hook_waiter.py`, `conformal.py`)**
    - Optional per-item AES-256-GCM DEK crypto-shredding (`forget_subject(..., confirmed=True)` leaves `0` raw disk bytes, optional external `MORIES_LITE_KEK_B64`), HMAC-SHA256 verified 0-token Pull hooks (`flock` + `manual-ack`), and optional Split-Conformal NLI claim certification (`[local-ml]`).
 
@@ -201,18 +202,22 @@ store.close()
 <summary>Full CLI Cheat Sheet (Projects, Hooks, Graph Interop, Calibration, Migration)</summary>
 
 ```bash
-# Projects & lifecycle
+# Projects, DB viewer & lifecycle
 mories-lite project init my-app --bind-cwd
 mories-lite projects
+mories-lite project lock team-rd                     # lock/unlock local project DB (personal cannot be locked)
+mories-lite show <item_id> --project my-app          # serverless DB original-content viewer (--source path.md)
+mories-lite ui start --project my-app --open         # zombie-free managed UI (ui status | ui stop | serve --with-ui)
 mories-lite prime --project my-app
 mories-lite pre-compact --project my-app
 mories-lite promote <item_id> --from-project my-app
 mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 
-# Knowledge Packs & direct .db merge
-mories-lite pack create --project my-rd --name team-rd --out ./team-rd-pack [--include-experience] [--include-working-states]
+# Knowledge Packs (read-only / MLPK1 AEAD encryption) & direct .db merge
+mories-lite pack keygen --out ../team-rd.key
+mories-lite pack create --project my-rd --name team-rd --out ./team-rd-pack [--read-only] [--encrypt --key-file ../team-rd.key]
 mories-lite pack verify 'https://github.com/org/team-rd-pack'
-mories-lite pack install 'https://github.com/org/team-rd-pack' --project my-rd --dry-run
+mories-lite pack install 'https://github.com/org/team-rd-pack' [--as-project team-rd] [--key-file ../team-rd.key] --dry-run
 mories-lite pack list --project my-rd
 mories-lite merge-db --from ./colleague.db --project my-rd --source-pack colleague --dry-run
 

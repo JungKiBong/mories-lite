@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.9.4"
+LITE_ENGINE_VERSION = "0.9.5"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -950,6 +950,7 @@ class MoriesPersonalLiteEngine:
                 pair_order=eff_pair_order,
             )
         self._fts5_enabled = False
+        self._read_only = False
         self._embed_fn = embed_fn
         self._certify_fn = certify_fn
         self._score_pairs_fn = score_pairs_fn
@@ -1002,10 +1003,58 @@ class MoriesPersonalLiteEngine:
         conn.execute("PRAGMA busy_timeout=15000")
         return conn
 
+    def _read_only_flag_locked(self, conn: sqlite3.Connection) -> bool:
+        try:
+            row = conn.execute("SELECT v FROM lite_meta WHERE k = 'read_only'").fetchone()
+            val = row is not None and str(row["v"]).strip().lower() in ("1", "true", "yes")
+        except sqlite3.Error:
+            val = False
+        self._read_only = val
+        return val
+
+    @property
+    def read_only(self) -> bool:
+        conn = self._conn
+        if conn is None:
+            return self._read_only
+        with self._lock:
+            return self._read_only_flag_locked(conn)
+
+    def _require_writable(self, action: str = "write") -> None:
+        if self.read_only:
+            raise PersonalLiteValidationError(
+                f"Store is read-only (shared knowledge pack); cannot perform '{action}'. "
+                "Switch to 'personal' or a writable project, or run `mories-lite project unlock <slug>`."
+            )
+
+    def set_read_only(self, enabled: bool) -> Dict[str, Any]:
+        """Toggle DB-level read-only guardrail in `lite_meta` (local owner control)."""
+        conn = self._require_conn()
+        flag_val = "1" if enabled else "0"
+        with self._lock:
+            with self._write_tx(conn, allow_read_only=True):
+                conn.execute(
+                    "INSERT INTO lite_meta(k, v) VALUES ('read_only', ?) "
+                    "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    (flag_val,),
+                )
+            self._read_only = bool(enabled)
+        return {"ok": True, "db_path": str(self.db_path), "read_only": bool(enabled)}
+
     @contextmanager
-    def _write_tx(self, conn: sqlite3.Connection) -> Iterator[None]:
+    def _write_tx(self, conn: sqlite3.Connection, *, allow_read_only: bool = False) -> Iterator[None]:
+        if not allow_read_only and self._read_only_flag_locked(conn):
+            raise PersonalLiteValidationError(
+                "Store is read-only (shared knowledge pack); mutations are forbidden. "
+                "Switch to 'personal' or a writable project, or run `mories-lite project unlock <slug>`."
+            )
         conn.execute("BEGIN IMMEDIATE")
         try:
+            if not allow_read_only and self._read_only_flag_locked(conn):
+                raise PersonalLiteValidationError(
+                    "Store is read-only (shared knowledge pack); mutations are forbidden. "
+                    "Switch to 'personal' or a writable project, or run `mories-lite project unlock <slug>`."
+                )
             yield
             conn.execute("COMMIT")
         except BaseException:
@@ -1038,7 +1087,7 @@ class MoriesPersonalLiteEngine:
     def _init_schema(self) -> None:
         conn = self._require_conn()
         with self._lock:
-            with self._write_tx(conn):
+            with self._write_tx(conn, allow_read_only=True):
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS lite_meta (
@@ -1249,6 +1298,7 @@ class MoriesPersonalLiteEngine:
                         f"DB crypto_enabled mode mismatch (db={mode_row['v']!r}, requested={desired!r}); "
                         "refusing silent mode switch fail-closed"
                     )
+                self._read_only_flag_locked(conn)
 
                 # Built-in SQLite FTS5 index (strictly disabled in crypto_enabled=True mode to prevent plaintext leaks)
                 self._fts5_enabled = False
@@ -1520,6 +1570,7 @@ class MoriesPersonalLiteEngine:
         item_id: Optional[str] = None,
         detect_lineage_hints: bool = True,
     ) -> Dict[str, Any]:
+        self._require_writable("remember")
         ns = _validate_namespace(namespace)
         kind = _validate_memory_kind(memory_kind)
         if not isinstance(content, str) or not content.strip():
@@ -4874,6 +4925,7 @@ class MoriesPersonalLiteEngine:
             "storage_engine": "sqlite_wal_secure_delete",
             "db_path": str(self.db_path),
             "db_size_bytes": db_bytes,
+            "read_only": self.read_only,
             "crypto_enabled": self.crypto_enabled,
             "kek_wrapping_enabled": self._kek_bytes is not None,
             "fts5_enabled": self._fts5_enabled,

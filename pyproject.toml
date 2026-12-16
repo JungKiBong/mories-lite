@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mories-lite"
-version = "0.9.4"
+version = "0.9.5"
 description = "Zero-Docker Certified Bi-Temporal Memory System of Record for Long-Horizon AI Agents (SQLite WAL + Anti-Pink-Elephant + Conformal Grounding + 0-Token Pull Hooks)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
