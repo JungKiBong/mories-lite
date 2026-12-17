@@ -1,7 +1,7 @@
 # Mories Lite Complete User Guide (English)
 
 > **Audience**: AI coding agent users (Claude Code, Codex, Cursor), Obsidian / LLM-Wiki second-brain operators, and R&D / engineering knowledge maintainers  
-> **Version**: `v0.9.6` · **License**: Apache-2.0 · **Philosophy**: Zero Docker · Pure Python 3.10+ Stdlib (`dependencies = []`) · 0-LLM Maintenance · Local-First System of Record
+> **Version**: `v0.9.7` · **License**: Apache-2.0 · **Philosophy**: Zero Docker · Pure Python 3.10+ Stdlib (`dependencies = []`) · 0-LLM Maintenance · Local-First System of Record
 
 **[한국어 가이드 (Korean)](USER_GUIDE_KO.md)** · **[README (EN)](../README.md)** · **[Architecture](ARCHITECTURE.md)** · **[Agent Skill](../skills/mories-lite/SKILL.md)**
 
@@ -18,6 +18,7 @@
 8. [Online Memory DB Switching, Maintenance & Mories Full Upgrade](#8-online-memory-db-switching-maintenance--mories-full-upgrade)
 9. [Sharing Knowledge Packs (Export, Read-Only & MLPK1 Encryption)](#9-sharing-knowledge-packs-export-read-only--mlpk1-encryption)
 10. [Local Read-Only Web UI Dashboard Guide](#10-local-read-only-web-ui-dashboard-guide)
+11. [Personal Use vs Building a Multi-Agent Service with Mories Lite (and When You Need Mories Full)](#11-personal-use-vs-building-a-multi-agent-service-with-mories-lite-and-when-you-need-mories-full)
 
 ---
 
@@ -402,3 +403,93 @@ mories-lite serve --project my-app --with-ui
    - **Import Pack (`pack verify / install`)**: Paste a GitHub or local pack URL and optional `--as-project` slug.
    - **Migrate Docs / Vault**: Client-side folder picker (`webkitdirectory`, **0 bytes uploaded**) to preview Obsidian/LLM-Wiki/R&D folders and generate safe CLI commands.
    - **Sync Multi-Wiki (Local · GitHub · S3)**: Compose safe `source add`, `sync`, and `watch start` commands using env var names or `0600` credential paths (warns immediately if a raw token is pasted).
+
+---
+
+## 11. Personal Use vs Building a Multi-Agent Service with Mories Lite (and When You Need Mories Full)
+
+### 11.1 Personal / Solo-Developer Setup (Default)
+For individual developers, researchers, and second-brain operators, run Mories Lite directly on your workstation with one isolated SQLite DB per project:
+
+```bash
+mories-lite project init my-app --bind-cwd
+mories-lite setup claude-code --project my-app
+mories-lite source add my-vault ~/Obsidian/Vault --profile obsidian --project my-app
+mories-lite watch start --interval 30
+```
+
+Every session stays local (`0` external cloud DBs), and you can still consume shared team knowledge by installing read-only Knowledge Packs (`mories-lite pack install <url>`).
+
+### 11.2 Building a Read-Mostly Multi-Agent / Web Service with Mories Lite
+When your service is **read-mostly** (many concurrent end users querying policies, product manuals, SOPs, or technical KBs while maintainers publish revisions periodically), you can serve high read traffic with **Mories Lite** without standing up PostgreSQL or a vector cluster by following the **Domain-Sharded Read-Only Pack** pattern:
+
+```text
+                    +-------------------------------------------+
+                    |      Web / Chat Gateway (Auth & Role)     |
+                    +---------------------+---------------------+
+                                          |
+                                          v
+                    +-------------------------------------------+
+                    |    DomainAgentRouter (Role -> DB ACL)     |
+                    +------+--------------+--------------+------+
+                           |              |              |
+         [employee, mgr]   v              v [mgr, sec]   v [employee, mgr]
+                +----------------+ +-----------------+ +------------------+
+                | hr-policy.db   | | security-pol.db | | approval-flow.db |
+                |   [read_only]  | |   [read_only]   | |   [read_only]    |
+                +----------------+ +-----------------+ +------------------+
+                 Local NVMe/SSD replica per app server (zero network DB hop)
+                 Updated per domain via: mories-lite pack install <url> --upgrade
+```
+
+**Why this scales cleanly on Mories Lite:**
+1. **Zero writer-lock contention on the hot path**: All domain DBs are opened `read_only=True` during serving, so SQLite WAL supports parallel reads across workers/processes at sub-millisecond BM25 latency (`~0.5–3 ms` per domain).
+2. **Horizontal read scaling**: Replicate the immutable `pack.db` files to each application container/host's local SSD (or bake them into deployment artifacts / pull via `pack install --upgrade`). Never share a live writable SQLite file over NFS/EFS.
+3. **DB-level role isolation**: Because HR, Security, and Approval rules live in physically separate `.db` files, your gateway enforces coarse-grained access control simply by restricting which domain stores a given role can query (`employee` never touches `security-policy.db`).
+4. **Independent zero-downtime domain updates**: When HR updates a lodging cap from `150,000 KRW` to `200,000 KRW`, publish a new `hr-policy` pack and run `pack install --upgrade` (or atomically swap the staged replica). Unchanged clauses stay intact, changed clauses auto-link `SUPERSEDES` (pruning the stale `150,000 KRW` clause), and an automatic SQLite rollback backup is saved under `~/.mories/lite/backups/`.
+5. **Keep per-user chat logs out of the read-only packs**: Store user chat sessions or feedback in your app's own session store (or a separate append-only log DB) so policy packs remain clean and deterministic.
+
+### 11.3 Runnable Sample Service & 3 Sample Knowledge Packs (`examples/domain_service/`)
+The repository includes a complete, zero-dependency sample implementation and 3 SHA-256-sealed read-only domain packs (`hr-policy`, `security-policy`, `approval-flow`) under [`examples/domain_service/`](../examples/domain_service/):
+
+```bash
+# 1) Run the offline CLI walkthrough (routing, SUPERSEDES pruning, cross-domain fan-out, role 403)
+python examples/domain_service/server.py --demo
+
+# 2) Start the local HTTP server (http://127.0.0.1:8088)
+python examples/domain_service/server.py --port 8088
+
+# 3) Query as an employee (allowed: hr-policy, approval-flow)
+curl -sG 'http://127.0.0.1:8088/api/ask' \
+  --data-urlencode 'role=employee' \
+  --data-urlencode 'q=출장 숙박비 한도'
+
+# 4) Employee requesting security-policy -> HTTP 403 (DB-level isolation)
+curl -iG 'http://127.0.0.1:8088/api/ask' \
+  --data-urlencode 'role=employee' \
+  --data-urlencode 'domain=security-policy' \
+  --data-urlencode 'q=API key rotation'
+
+# 5) Or verify & install a sample pack straight from GitHub into your local Mories Lite
+mories-lite pack verify 'https://github.com/JungKiBong/mories-lite/tree/main/examples/domain_service/packs/hr-policy'
+mories-lite pack install 'https://github.com/JungKiBong/mories-lite/tree/main/examples/domain_service/packs/hr-policy'
+```
+
+> **Production Note**: `examples/domain_service/server.py` uses Python's stdlib `ThreadingHTTPServer` so it runs with zero dependencies. For production web traffic, wrap the same `DomainAgentRouter` behind FastAPI/Uvicorn (`uvicorn app:app --workers 4`) or Gunicorn with real JWT/OIDC authentication (never trust a client-supplied `role` field in production) and set `local_ml_mode="off"` for predictable sub-millisecond latency (or share a single inference service if dense embeddings are needed).
+
+### 11.4 When You Need Mories Full (Enterprise Scale Boundary)
+Mories Lite is **not** meant to replace an enterprise database cluster. Upgrade to **Mories Full** when any of the following requirements apply:
+
+| Requirement | Mories Lite (Domain-Sharded) | **Mories Full (Enterprise)** |
+|---|---|---|
+| **Shared Multi-User Live Writes** | Single writer per SQLite DB (not suited for heavy concurrent mutations on one DB) | **PostgreSQL MVCC** concurrent multi-user writes + transactional UPSERT |
+| **Fine-Grained Multi-Tenant RBAC** | Coarse **DB-file level** isolation by domain | **Document / row / tenant / attribute RBAC** + centralized enterprise audit logs |
+| **Knowledge Scale & Dense ANN** | Tuned for `<= ~20k–50k` items **per domain DB** (in-memory numpy/BM25) | **`100k–10M+` items** with `pgvector` quantized ANN + cross-encoder reranking |
+| **Cross-Domain Multi-Hop Graph** | 1–2 hop `RELATED_TO` / `SUPERSEDES` inside each SQLite DB | **Cross-domain 3+ hop Neo4j graph** + org-wide consistency & conflict audits |
+| **Key Management & Compliance** | Local `0600` keyfile or env var (`MORIES_LITE_KEK_B64`) | Centralized **KMS / Vault**, SLA monitoring, HA failover |
+
+To migrate any Mories Lite project DB into Mories Full with zero data loss:
+```bash
+mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal --dry-run
+mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal
+```

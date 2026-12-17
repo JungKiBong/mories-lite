@@ -7,6 +7,7 @@ build/
 venv/
 .pytest_cache/
 *.db
+!examples/domain_service/packs/*/pack.db
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm

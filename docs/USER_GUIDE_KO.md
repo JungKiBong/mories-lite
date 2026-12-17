@@ -1,7 +1,7 @@
 # Mories Lite 종합 사용 가이드 (한국어)
 
 > **대상 독자**: Claude Code, Codex, Cursor 등 AI 코딩 에이전트 사용자, Obsidian / LLM-Wiki 세컨드 브레인 운영자, R&D·팀 지식 관리자  
-> **기준 버전**: `v0.9.6` · **라이선스**: Apache-2.0 · **핵심 철학**: Zero Docker · 순수 Python 표준 라이브러리(`dependencies = []`) · 0-LLM 유지비 · 로컬 우선 진실 원장
+> **기준 버전**: `v0.9.7` · **라이선스**: Apache-2.0 · **핵심 철학**: Zero Docker · 순수 Python 표준 라이브러리(`dependencies = []`) · 0-LLM 유지비 · 로컬 우선 진실 원장
 
 **[English User Guide](USER_GUIDE.md)** · **[README (KR)](../README_KO.md)** · **[Architecture](ARCHITECTURE.md)** · **[Agent Skill](../skills/mories-lite/SKILL.md)**
 
@@ -18,6 +18,7 @@
 8. [메모리 DB 온라인 전환 · 유지보수 · Full 승급](#8-메모리-db-온라인-전환--유지보수--full-승급)
 9. [지식 공유 · Export · Import · 암호화 지식 팩](#9-지식-공유--export--import--암호화-지식-팩)
 10. [로컬 웹 UI 대시보드 기능 소개 및 사용법](#10-로컬-웹-ui-대시보드-기능-소개-및-사용법)
+11. [개인 사용 vs 멀티 에이전트 서비스 구축 (그리고 Mories Full이 필요한 경계)](#11-개인-사용-vs-멀티-에이전트-서비스-구축-그리고-mories-full이-필요한-경계)
 
 ---
 
@@ -415,3 +416,93 @@ mories-lite serve --project my-app --with-ui
    - **Import Pack (`pack verify / install`)**: GitHub/로컬 팩 URL과 `--as-project` 옵션을 넣어 안전한 검증→설치 명령 생성
    - **Migrate Docs / Vault**: 브라우저 폴더 선택(`webkitdirectory`, **업로드 0바이트** 클라이언트 미리보기)으로 Obsidian/LLM-Wiki/R&D 마이그레이션 명령 생성
    - **Sync Multi-Wiki (Local · GitHub · S3)**: 로컬·GitHub·S3 위키 URI와 환경변수/0600 키파일 경로를 입력해 `source add` + `sync` + `watch start` 명령을 안전하게 생성
+
+---
+
+## 11. 개인 사용 vs 멀티 에이전트 서비스 구축 (그리고 Mories Full이 필요한 경계)
+
+### 11.1 개인 / 1인 개발자 사용 (기본 구성)
+개인 개발자, 연구자, 세컨드 브레인 운영자는 로컬 머신에 프로젝트별 SQLite DB를 하나씩 두고 바로 사용할 수 있습니다:
+
+```bash
+mories-lite project init my-app --bind-cwd
+mories-lite setup claude-code --project my-app
+mories-lite source add my-vault ~/Obsidian/Vault --profile obsidian --project my-app
+mories-lite watch start --interval 30
+```
+
+모든 작업 기억과 위키는 외부 클라우드 DB 없이 로컬에 유지되며, 팀이나 회사에서 배포한 지식팩이 필요할 때만 `mories-lite pack install <url>`로 읽기전용 DB를 추가해 참조할 수 있습니다.
+
+### 11.2 Mories Lite로 읽기 중심 멀티 에이전트 · 웹 서비스 구축하기
+사내 규정 안내 봇, 고객 지원 포털, 기술 매뉴얼 Q&A처럼 **다수의 사용자가 동시에 질문(읽기)**하고 **문서·정책 개정은 주기적(분/시간/일 단위)으로 반영**되는 서비스라면, 무거운 PostgreSQL/벡터 클러스터 없이도 **도메인 샤딩 + 읽기전용 지식팩 패턴**으로 Mories Lite를 서비스 백엔드로 활용할 수 있습니다:
+
+```text
+                    +-------------------------------------------+
+                    |      웹 / 챗 게이트웨이 (인증 · 역할 판별)   |
+                    +---------------------+---------------------+
+                                          |
+                                          v
+                    +-------------------------------------------+
+                    |    DomainAgentRouter (역할 -> 허용 DB)    |
+                    +------+--------------+--------------+------+
+                           |              |              |
+         [employee, mgr]   v              v [mgr, sec]   v [employee, mgr]
+                +----------------+ +-----------------+ +------------------+
+                | hr-policy.db   | | security-pol.db | | approval-flow.db |
+                |   [read_only]  | |   [read_only]   | |   [read_only]    |
+                +----------------+ +-----------------+ +------------------+
+                 각 앱 서버 로컬 NVMe/SSD에 복제 (네트워크 DB 홉 0회)
+                 도메인별 독립 갱신: mories-lite pack install <url> --upgrade
+```
+
+**이 아키텍처가 Mories Lite에서 잘 확장되는 이유:**
+1. **조회 경로에 쓰기 락 경합 0건**: 서빙 시 모든 도메인 DB를 `read_only=True`로 열어 SQLite WAL 동시 읽기를 수행하므로 워커 프로세스를 여러 개 띄워도 도메인당 밀리초(`~0.5–3 ms`) 수준 BM25 응답이 가능합니다.
+2. **단순한 수평 확장**: 불변 `pack.db` 파일을 각 앱 서버/컨테이너의 로컬 SSD에 복제하면 DB 서버 병목 없이 웹 서버 대수만 늘려 동시 조회량을 확장할 수 있습니다. *(주의: 쓰기 가능한 SQLite DB를 NFS/EFS 네트워크 드라이브에 공유해 동시 쓰기하지 마세요.)*
+3. **DB 파일 단위의 깔끔한 권한 격리**: 인사(`hr-policy`), 보안(`security-policy`), 결재(`approval-flow`)가 물리적으로 분리되어 있어, 일반 직원(`employee`) 세션은 애초에 `security-policy.db`에 접근 경로 자체가 차단됩니다.
+4. **도메인별 독립 무중단 업데이트**: 인사 규정에서 숙박비 상한이 `15만원 -> 20만원`으로 개정되면 `hr-policy` 팩만 새 버전으로 배포하고 `pack install --upgrade`(또는 스테이징 후 원자적 교체)를 실행하면 됩니다. 구버전 `15만원` 조항은 `SUPERSEDES`로 자동 프루닝되고 `~/.mories/lite/backups/`에 롤백 백업이 자동 보관됩니다.
+5. **사용자 대화 로그 분리**: 사용자별 대화 세션·피드백 저장은 읽기전용 지식팩에 쓰지 말고 별도 세션 DB나 앱 백엔드 DB에 분리해 두어야 읽기 경로의 무락(lock-free) 성능과 결정론이 유지됩니다.
+
+### 11.3 바로 실행 가능한 샘플 서비스 코드 & 샘플 DB 3종 (`examples/domain_service/`)
+저장소의 [`examples/domain_service/`](../examples/domain_service/) 폴더에 외부 의존성 없이 바로 실행할 수 있는 샘플 HTTP 서비스와 SHA-256 검증 완료 샘플 지식팩 3종(`hr-policy`, `security-policy`, `approval-flow`)이 포함되어 있습니다:
+
+```bash
+# 1) 오프라인 데모 실행 (도메인 라우팅 · 구버전 SUPERSEDES 프루닝 · 다중 도메인 팬아웃 · 역할별 403 차단)
+python examples/domain_service/server.py --demo
+
+# 2) 로컬 샘플 HTTP 서버 실행 (http://127.0.0.1:8088)
+python examples/domain_service/server.py --port 8088
+
+# 3) 일반 직원(employee)으로 출장 숙박비 조회 (구버전 15만원 자동 제외 -> 최신 20만원 반환)
+curl -sG 'http://127.0.0.1:8088/api/ask' \
+  --data-urlencode 'role=employee' \
+  --data-urlencode 'q=출장 숙박비 한도'
+
+# 4) 일반 직원이 보안 규정 DB(security-policy) 요청 -> HTTP 403 차단
+curl -iG 'http://127.0.0.1:8088/api/ask' \
+  --data-urlencode 'role=employee' \
+  --data-urlencode 'domain=security-policy' \
+  --data-urlencode 'q=API key rotation'
+
+# 5) GitHub에 공개된 샘플 지식팩을 내 로컬 Mories Lite로 바로 검증·설치해 보기
+mories-lite pack verify 'https://github.com/JungKiBong/mories-lite/tree/main/examples/domain_service/packs/hr-policy'
+mories-lite pack install 'https://github.com/JungKiBong/mories-lite/tree/main/examples/domain_service/packs/hr-policy'
+```
+
+> **실운영 시 권장사항**: `examples/domain_service/server.py`는 추가 패키지 설치 없이 바로 실행해 볼 수 있도록 표준 라이브러리 `ThreadingHTTPServer`로 작성되었습니다. 실제 사내/웹 서비스에서는 동일한 `DomainAgentRouter`를 FastAPI + Uvicorn(`--workers 4`)이나 Gunicorn 뒤에 배치하고, 클라이언트가 보낸 `role` 값을 신뢰하지 말고 서버 측 OIDC/JWT 인증 세션에서 역할을 주입하세요.
+
+### 11.4 대규모 엔터프라이즈 환경이라면 Mories Full이 필요합니다
+Mories Lite는 엔터프라이즈 DB 클러스터를 대체하려는 제품이 아닙니다. 아래 요구사항 중 하나라도 해당하면 **Mories Full** 도입이 필요합니다:
+
+| 요구사항 | Mories Lite (도메인 샤딩) | **Mories Full (엔터프라이즈)** |
+|---|---|---|
+| **다중 사용자 실시간 동시 쓰기** | SQLite DB당 단일 Writer (공유 DB 고동시 쓰기 부적합) | **PostgreSQL MVCC** 기반 고동시 읽기·쓰기 및 트랜잭션 UPSERT |
+| **세밀한 멀티테넌트 RBAC** | 도메인 **DB 파일 단위** 거친 격리 | **문서 · 행(Row) · 부서 · 테넌트 단위 RBAC** + 중앙 감사 로그 |
+| **지식 규모 & 고속 시맨틱 ANN** | **도메인 DB당** `~2만~5만` 건 최적화 (메모리 BM25/numpy) | **`10만~1,000만+` 건** `pgvector` 양자화 ANN + Cross-Encoder 재정렬 |
+| **도메인 횡단 다중 홉 그래프** | 개별 SQLite DB 내부 1~2홉 탐색 | **전사 도메인 횡단 3홉 이상 Neo4j 그래프** + 통합 모순 감사 |
+| **키 관리 · 보안 거버넌스 · HA** | 로컬 `0600` 키파일 또는 환경변수(`MORIES_LITE_KEK_B64`) | 중앙 **KMS / Vault**, 이중화(HA) 페일오버, 엔터프라이즈 SLA |
+
+Lite에서 시작해 규모가 커졌을 때도 데이터 손실 없이 Full로 승급할 수 있습니다:
+```bash
+mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal --dry-run
+mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal
+```

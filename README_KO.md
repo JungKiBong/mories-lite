@@ -101,6 +101,42 @@ mories-lite pack install 'https://github.com/your-org/company-rd-pack' --key-fil
 
 ---
 
+## 개인 사용 vs 멀티 에이전트 서비스 구축 (Lite vs Full 경계)
+
+Mories Lite는 **두 가지 활용 방식**에 매우 강하며, 반대로 **Mories Full이 반드시 필요한 엔터프라이즈 경계**도 명확히 구분합니다:
+
+1. **개인 / 1인 개발자 사용 (기본 모드)**:
+   - 프로젝트별 SQLite DB를 하나씩 두고(`mories-lite project init my-app --bind-cwd`), Claude Code · Cursor · Codex에 MCP로 연결한 뒤 필요 시 Obsidian · GitHub · S3 위키를 자동 동기화(`mories-lite watch start`)합니다.
+2. **읽기 중심 멀티 에이전트 / 웹 서비스 구축 (도메인 샤딩 + 읽기전용 팩 패턴)**:
+   - 사내 규정 Q&A, 고객 안내, 헬프데스크처럼 **다수의 사용자가 동시에 조회**하고 **정책·문서 갱신은 주기적(분/시간/일 단위)**으로 일어나는 서비스라면, 지식을 **도메인별 `read_only` 지식팩 DB**(`hr-policy`, `security-policy`, `approval-flow`)로 나누어 각 앱 서버 로컬 SSD에 복제하고, 역할(Role)별로 허용된 도메인 DB에만 에이전트가 접속하도록 라우팅할 수 있습니다.
+   - 읽기 트래픽은 SQLite 단일 쓰기 락 경합이 없으므로 앱 서버 수평 확장만으로 높은 동시 조회를 처리할 수 있으며, 도메인별 정책 개정은 `mories-lite pack install <url> --upgrade` 한 줄로 무중단 반영(`SUPERSEDES` 자동 연결 + 롤백 백업)됩니다.
+   - **바로 실행 가능한 샘플 서비스 코드 + 실제 샘플 DB 3종**이 [`examples/domain_service/`](examples/domain_service/)에 포함되어 있습니다:
+     ```bash
+     # 도메인 라우팅 · 역할별 DB 격리 · 구버전 SUPERSEDES 자동 프루닝 즉시 데모 (외부 패키지 0개)
+     python examples/domain_service/server.py --demo
+
+     # 로컬 HTTP 샘플 서비스 기동 (http://127.0.0.1:8088)
+     python examples/domain_service/server.py
+
+     # GitHub에 올라간 샘플 지식팩을 CLI로 바로 검증·설치해 보기
+     mories-lite pack verify 'https://github.com/JungKiBong/mories-lite/tree/main/examples/domain_service/packs/hr-policy'
+     ```
+3. **대규모 엔터프라이즈 환경에서는 Mories Full이 필요합니다**:
+   - **동시 다중 쓰기(High-Concurrency Shared Writes)**: 수십~수천 명의 사용자·에이전트가 같은 공유 메모리에 실시간으로 계속 기록·수정해야 하는 환경 → SQLite 단일 쓰기 락 대신 PostgreSQL MVCC 기반 **Mories Full** 필요.
+   - **문서·행(Row) 단위 멀티테넌트 RBAC & 보안 거버넌스**: 단일 공유 DB 안에서 사용자/부서/등급별 세밀한 접근 통제, 중앙 KMS/Vault 키 관리, 통합 감사 로그가 필요한 경우.
+   - **도메인 횡단 다중 홉 그래프 & 전사 모순 감사**: 여러 도메인을 넘나드는 3홉 이상 Neo4j 그래프 탐색 및 전사 정책 간 일괄 모순 검증이 필요한 경우.
+   - **10만~1,000만 건 이상 초대규모 + 고속 시맨틱 ANN**: Lite는 도메인 DB당 `~2만~5만` 건 규모에 최적화되어 있으며, 그 이상은 `pgvector` 양자화 ANN + Cross-Encoder 재정렬을 지원하는 **Mories Full** 영역입니다.
+   - 필요해지면 `mories-lite migrate --from-project <slug> --to-full <url> --dry-run`으로 승급할 수 있습니다([종합 사용 가이드 §11](docs/USER_GUIDE_KO.md#11-개인-사용-vs-멀티-에이전트-서비스-구축-그리고-mories-full이-필요한-경계) 참조).
+
+| 구분 | **Mories Lite (개인 사용)** | **Mories Lite (도메인 샤딩 서비스)** | **Mories Full (엔터프라이즈)** |
+|---|---|---|---|
+| **적합한 워크로드** | 1인 개발자 · 로컬 코딩 에이전트 · 세컨드 브레인 | 사내 규정·매뉴얼 Q&A 등 **읽기 중심** 멀티 에이전트 서비스 | 다중 사용자 **동시 쓰기** · 전사 멀티테넌트 운영 |
+| **동시성 & 확장** | 로컬 단일 사용자 SQLite WAL | 도메인별 `read_only` 팩을 앱 서버 로컬 SSD에 수평 복제 | PostgreSQL MVCC 기반 고동시 읽기 **및 쓰기** |
+| **권한 격리** | 로컬 파일 `0600` + `[RO]` 팩 잠금 | **DB 파일 단위** 격리 (라우터가 역할별 허용 DB만 매핑) | **행(Row)·테넌트·속성 단위 RBAC** + 중앙 감사/KMS |
+| **규모 & 그래프** | DB당 `~2만~5만` 건 · 1~2홉 | **도메인 DB당** `~2만~5만` 건 · DB 내 1~2홉 | `10만~1,000만+` 건 (`pgvector` ANN) · Neo4j 전사 다중 홉 |
+
+---
+
 ## 경쟁 도구 대비 한눈에 보기
 
 | 항목 | 일반 Vector RAG | Mem0 / Zep (Graphiti) | Raw Obsidian / LLM-Wiki | **Mories Lite (Apache-2.0)** |

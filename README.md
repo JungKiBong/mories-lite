@@ -101,6 +101,42 @@ mories-lite pack install 'https://github.com/your-org/company-rd-pack' --key-fil
 
 ---
 
+## Personal Use vs Building a Service (Lite vs Full)
+
+Mories Lite fits **two distinct modes** well — and has an explicit boundary where **Mories Full** is required:
+
+1. **Personal / Solo-Developer Use (Default)**:
+   - Bind one SQLite DB per project (`mories-lite project init my-app --bind-cwd`), attach Claude Code / Cursor / Codex via MCP, and optionally sync Obsidian / GitHub / S3 wikis (`mories-lite watch start`).
+2. **Read-Mostly Multi-Agent / Web Service with Mories Lite (Domain-Sharded Packs)**:
+   - For Q&A portals, policy assistants, or internal helpdesks where **hundreds of users ask questions concurrently** while **policy updates happen periodically (minutes/hours/days)**, split knowledge into **separate `read_only` domain DBs** (`hr-policy`, `security-policy`, `approval-flow`), replicate those `.db` packs to local SSDs on each app server, and route each agent/role only to the DBs it is allowed to read.
+   - Because reads do not contend on SQLite's single writer lock, horizontal scaling across multi-worker servers is straightforward, and each domain updates independently via `mories-lite pack install <url> --upgrade` (with automatic `SUPERSEDES` lineage + rollback backups).
+   - **Runnable Sample Service + 3 Real Sample Knowledge Packs** are included in [`examples/domain_service/`](https://github.com/JungKiBong/mories-lite/tree/main/examples/domain_service):
+     ```bash
+     # Try the domain-sharded router + role isolation + SUPERSEDES pruning immediately (zero extra deps)
+     python examples/domain_service/server.py --demo
+
+     # Start the local HTTP service on http://127.0.0.1:8088
+     python examples/domain_service/server.py
+
+     # Or verify & install a bundled sample Knowledge Pack directly from GitHub
+     mories-lite pack verify 'https://github.com/JungKiBong/mories-lite/tree/main/examples/domain_service/packs/hr-policy'
+     ```
+3. **When You Need Mories Full (Large-Scale Enterprise Boundary)**:
+   - **High-concurrency shared writes** (many users/agents mutating the same shared memory DB simultaneously → requires PostgreSQL MVCC instead of SQLite single-writer locks).
+   - **Document/row-level multi-tenant RBAC & enterprise governance** (per-user/department ACLs inside one shared DB, centralized KMS/Vault key management, centralized audit logs).
+   - **Cross-domain multi-hop graph & global conflict audits** (3+ hop Neo4j graph traversal and cross-domain consistency checks across all domains at once).
+   - **100k–10M+ items with fast semantic ANN** (`pgvector` quantized ANN + cross-encoder reranking; Lite is tuned for `~20k–50k` items per domain DB).
+   - Ready to graduate? Run `mories-lite migrate --from-project <slug> --to-full <url> --dry-run` (see [User Guide §11](https://github.com/JungKiBong/mories-lite/blob/main/docs/USER_GUIDE.md#11-personal-use-vs-building-a-multi-agent-service-with-mories-lite-and-when-you-need-mories-full)).
+
+| Dimension | **Mories Lite (Personal)** | **Mories Lite (Domain-Sharded Service)** | **Mories Full (Enterprise)** |
+|---|---|---|---|
+| **Best For** | 1 developer + local coding agents + Obsidian/wiki | Read-mostly Q&A / policy / helpdesk portal | High-concurrency shared writes & multi-tenant orgs |
+| **Concurrency** | Local single-user WAL | High read QPS via local-SSD pack replicas across servers | High concurrent reads **and** writes (PostgreSQL MVCC) |
+| **Access Control** | Local file `0600` + `[RO]` pack lock | **DB-level** isolation (router maps roles → allowed domain DBs) | **Row / tenant / attribute RBAC** + centralized audit/KMS |
+| **Scale & Graph** | `<= ~20k–50k` items · 1–2 hop SQLite | `<= ~20k–50k` items **per domain DB** · per-DB 1–2 hop | `100k–10M+` items (`pgvector` ANN) · cross-domain Neo4j multi-hop |
+
+---
+
 ## How Mories Lite Compares
 
 | Capability | Naive Vector RAG | Mem0 / Zep (Graphiti) | Raw Obsidian / LLM-Wiki | **Mories Lite (Apache-2.0)** |

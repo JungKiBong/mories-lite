@@ -1,0 +1,39 @@
+{
+  "access_mode": "read_only",
+  "artifact": {
+    "filename": "pack.db",
+    "format": "sqlite",
+    "sha256": "45d456f60b765effee51dcb0ffc58602a9efa382e7f3b200831914d4396f7f9b",
+    "size_bytes": 176128
+  },
+  "author": "Mories Lite Sample Pack",
+  "created_at": "2026-12-17T02:05:38Z",
+  "description": "Read-only sample InfoSec policy pack demonstrating device export rules, API key rotation (v1->v2 SUPERSEDES), and AI governance.",
+  "export_scope": {
+    "doc_types": [],
+    "exclude_external_packs": false,
+    "exclude_superseded": false,
+    "include_experience": false,
+    "include_tags": [],
+    "include_working_states": false,
+    "selected_items_only": false
+  },
+  "homepage": "",
+  "license": "Apache-2.0",
+  "manifest_sha256": "b8ec18cd02610225635aee81595f44fa7b2b57824f6eec968b5e4609e93ba21a",
+  "namespace": "default",
+  "pack_name": "security-policy",
+  "schema_version": "mories.knowledge_pack.v1",
+  "stats": {
+    "items_count": 4,
+    "relations_count": 1,
+    "working_states_count": 0
+  },
+  "tags": [
+    "sample",
+    "security",
+    "policy"
+  ],
+  "title": "Sample Corporate Security Policy Pack (보안규정 샘플)",
+  "version": "2.0.0"
+}
