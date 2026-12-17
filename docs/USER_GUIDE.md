@@ -360,7 +360,15 @@ mories-lite pack install 'https://github.com/your-org/team-battery-rd-pack' --ke
 # 3) Isolate any read_write pack into its own project DB
 mories-lite pack install 'https://github.com/your-org/public-pack' --as-project ext-public
 
+# 4) Bi-temporal in-place upgrade when a pack releases a new version (v1 -> v2)
+#    - Unchanged clauses kept, edited clauses auto-linked via SUPERSEDES, abolished clauses revoked (preserving `as_of`)
+#    - Automatically creates a single-file SQLite rollback backup under ~/.mories/lite/backups/<slug>/ (last 5 kept)
+mories-lite pack install 'https://github.com/your-org/team-battery-rd-pack' --key-file ../team-rd.key --upgrade --dry-run
+mories-lite pack install 'https://github.com/your-org/team-battery-rd-pack' --key-file ../team-rd.key --upgrade
+
+# Inspect installed packs, revision history & available rollback backups
 mories-lite pack list --project team-battery-rd
+mories-lite pack history --project team-battery-rd
 ```
 > **Security Rule**: Never paste encryption keyfiles or passphrases into an agent chat. Run encrypted `pack install` directly in your local terminal via `--key-file` or `MORIES_LITE_PACK_KEY`.
 

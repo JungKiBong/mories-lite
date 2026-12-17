@@ -365,8 +365,15 @@ mories-lite pack install 'https://github.com/your-org/team-battery-rd-pack' --ke
 # 3) 일반 read_write 팩을 기존 DB와 섞지 않고 독립 프로젝트 DB로 받고 싶을 때
 mories-lite pack install 'https://github.com/your-org/public-pack' --as-project ext-public
 
-# 설치된 팩 목록 확인
+# 4) 사내규정 등 기존 팩이 새 버전(v1 -> v2)으로 업데이트됐을 때 인플레이스 업그레이드
+#    - 안 바뀐 조항 유지, 바뀐 조항 자동 SUPERSEDES 연결, 폐지 조항 revoke (as_of 과거 조회 보존)
+#    - 업그레이드 직전 ~/.mories/lite/backups/<slug>/에 SQLite 온라인 백업 자동 생성 (최근 5개 유지)
+mories-lite pack install 'https://github.com/your-org/team-battery-rd-pack' --key-file ../team-rd.key --upgrade --dry-run
+mories-lite pack install 'https://github.com/your-org/team-battery-rd-pack' --key-file ../team-rd.key --upgrade
+
+# 설치된 팩 목록 및 버전 리비전 이력 · 롤백 백업 확인
 mories-lite pack list --project team-battery-rd
+mories-lite pack history --project team-battery-rd
 ```
 > **보안 팁**: 암호화 팩의 키파일이나 비밀번호는 절대 에이전트 채팅창에 붙여넣지 마세요. 사용자가 직접 로컬 터미널에서 `--key-file` 또는 환경변수 `MORIES_LITE_PACK_KEY`로 실행하는 것이 안전합니다.
 

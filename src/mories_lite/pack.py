@@ -37,11 +37,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .dream_audit import audit_store_conflicts
 from .migration import (
     BUNDLE_SCHEMA_VERSION,
     MAX_MERGE_DB_BYTES,
+    _bounded_import_req_id,
     _canonical_bundle_sha256,
     _normalize_source_pack,
+    _safe_valid_time,
     _sanitize_imported_metadata,
     _sanitize_working_state_payload,
     _strip_ctrl,
@@ -66,9 +69,12 @@ from .store import (
     ALLOWED_REL_TYPES,
     MAX_CONTENT_CHARS,
     MoriesPersonalLiteEngine,
+    PersonalLiteValidationError,
     _ENC_PREFIX,
     _ID_RE,
     _SENSITIVE_VALUE_RE,
+    _now_utc_iso,
+    _sha256_text,
     _validate_namespace,
 )
 
@@ -883,7 +889,7 @@ def https_request_pinned(
 
         req_headers = {
             "Host": parsed.netloc,
-            "User-Agent": "mories-lite-sync/0.9.6",
+            "User-Agent": "mories-lite-sync/0.9.7",
             "Accept-Encoding": "identity",
             "Connection": "close",
         }
@@ -999,7 +1005,7 @@ def _fetch_https_bytes_pinned(
         url,
         method="GET",
         headers={
-            "User-Agent": "mories-lite-pack/0.9.6",
+            "User-Agent": "mories-lite-pack/0.9.7",
             "Accept": "application/octet-stream, application/json;q=0.9",
         },
         max_bytes=max_bytes,
@@ -1306,6 +1312,7 @@ def _write_clean_sqlite_pack(
                 orig_id = it["item_id"]
                 res = eng.remember(
                     it["content"],
+                    item_id=orig_id,
                     namespace=namespace,
                     memory_kind=it["memory_kind"],
                     valid_time=it["valid_time"],
@@ -2230,6 +2237,26 @@ def install_knowledge_pack(
                 dry_run=dry_run,
             )
 
+        if not dry_run:
+            # Record initial revision entry in `pack_history:<eff_pack>` (before locking read_only)
+            m_ver = str((resolved.get("manifest") or {}).get("version") or "0.0.0")
+            _append_pack_history_entry(
+                target_store,
+                pack_name=eff_pack,
+                version=m_ver,
+                artifact_sha256=str(resolved["artifact_sha256"]),
+                action="install",
+                access_mode=access_mode,
+                namespace=tgt_ns,
+                counts={
+                    "added": int(result.get("items_imported", 0)),
+                    "modified": 0,
+                    "revoked": 0,
+                    "unchanged": int(result.get("items_replayed", 0)),
+                },
+                backup_path="",
+            )
+
         locked_read_only = False
         if target_is_isolated_pack_project and not dry_run:
             # Mark isolated installed pack DB metadata & enforce read_only if requested by pack
@@ -2263,6 +2290,747 @@ def install_knowledge_pack(
         out["read_only_applied"] = locked_read_only
         out["manifest"] = resolved["manifest"]
         return out
+
+
+MAX_PACK_HISTORY_ENTRIES = 50
+DEFAULT_MAX_PACK_BACKUPS = 5
+
+
+def _read_pack_history_list(store: Any, pack_name: str) -> List[Dict[str, Any]]:
+    conn = store._require_conn()
+    with store._lock:
+        row = conn.execute(
+            "SELECT v FROM lite_meta WHERE k = ?",
+            (f"pack_history:{pack_name}",),
+        ).fetchone()
+    if row is None:
+        return []
+    try:
+        arr = json.loads(str(row["v"]))
+        return [dict(x) for x in arr if isinstance(x, dict)] if isinstance(arr, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def _append_pack_history_entry(
+    store: Any,
+    *,
+    pack_name: str,
+    version: str,
+    artifact_sha256: str,
+    action: str,
+    access_mode: str,
+    namespace: str,
+    counts: Mapping[str, int],
+    backup_path: str = "",
+) -> Dict[str, Any]:
+    hist = _read_pack_history_list(store, pack_name)
+    next_rev = (max((int(h.get("revision") or 0) for h in hist), default=0)) + 1
+    entry: Dict[str, Any] = {
+        "revision": next_rev,
+        "pack_name": pack_name,
+        "version": str(version or "0.0.0")[:64],
+        "artifact_sha256": str(artifact_sha256 or ""),
+        "installed_at": _now_utc_iso(),
+        "action": str(action or "install"),
+        "access_mode": str(access_mode or "read_write"),
+        "namespace": str(namespace or "default"),
+        "counts": {k: int(v) for k, v in counts.items()},
+    }
+    if backup_path:
+        entry["backup_filename"] = Path(str(backup_path)).name
+    hist.append(entry)
+    if len(hist) > MAX_PACK_HISTORY_ENTRIES:
+        hist = hist[-MAX_PACK_HISTORY_ENTRIES:]
+    raw = json.dumps(hist, ensure_ascii=False, separators=(",", ":"))
+    conn = store._require_conn()
+    with store._lock:
+        with store._write_tx(conn, allow_read_only=True):
+            conn.execute(
+                "INSERT INTO lite_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (f"pack_history:{pack_name}", raw),
+            )
+    return entry
+
+
+def _create_rollback_backup(
+    target_store: Any,
+    *,
+    backup_dir: Path,
+    prev_version: str = "prev",
+    max_backups: int = DEFAULT_MAX_PACK_BACKUPS,
+) -> Path:
+    """Create a WAL-consistent single-file SQLite online backup (`0o600`) from `target_store` and prune old copies."""
+    from .projects import _reject_symlinks_in_path
+
+    db_path = Path(target_store.db_path)
+    if not db_path.is_file() or db_path.is_symlink():
+        raise PackSecurityError(f"Cannot back up non-regular DB path: {db_path}")
+    _reject_symlinks_in_path(backup_dir, label="backup_dir")
+    backup_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(backup_dir, 0o700)
+    except OSError:
+        pass
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "_", str(prev_version or "prev").strip())[:32].strip("._") or "prev"
+    ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    target = backup_dir / f"{ts_tag}_v{safe_ver}.db"
+    suffix_idx = 1
+    while target.exists():
+        target = backup_dir / f"{ts_tag}_v{safe_ver}_{suffix_idx}.db"
+        suffix_idx += 1
+    _reject_symlinks_in_path(target, label="backup_target")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".pack_bak_", suffix=".tmp", dir=str(backup_dir))
+    os.close(fd)
+    try:
+        os.chmod(tmp_name, 0o600)
+    except OSError:
+        pass
+
+    src_conn = target_store._require_conn()
+    dst_conn = sqlite3.connect(tmp_name, timeout=5.0)
+    try:
+        with target_store._lock:
+            src_conn.backup(dst_conn)
+        dst_conn.commit()
+    except Exception:
+        dst_conn.close()
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    else:
+        dst_conn.close()
+    _reject_symlinks_in_path(target, label="backup_target")
+    os.replace(tmp_name, target)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+    # Prune oldest backups beyond `max_backups`
+    keep = max(1, min(int(max_backups), 50))
+    existing = sorted(
+        (p for p in backup_dir.glob("*.db") if p.is_file() and not p.is_symlink()),
+        key=lambda p: (p.stat().st_mtime_ns, p.name),
+    )
+    if len(existing) > keep:
+        for old_p in existing[: len(existing) - keep]:
+            try:
+                old_p.unlink()
+            except OSError:
+                pass
+    return target
+
+
+def _extract_pack_records_readonly(
+    artifact_path: Path,
+    *,
+    artifact_format: str,
+    source_namespace: str,
+    include_working_states: bool,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Read `(items, relations, working_states)` strictly read-only from a verified temp pack artifact."""
+    if artifact_format == "json_bundle":
+        bundle = json.loads(artifact_path.read_text(encoding="utf-8"))
+        verify_bundle_integrity(bundle)
+        raw_items = [
+            dict(it)
+            for it in (bundle.get("items") or [])
+            if str(it.get("state") or "active") == "active"
+            and str(it.get("visibility") or "shared_local") == "shared_local"
+        ]
+        raw_rels = [dict(r) for r in (bundle.get("relations") or [])]
+        raw_ws = [dict(w) for w in (bundle.get("working_states") or [])] if include_working_states else []
+        return raw_items, raw_rels, raw_ws
+
+    quoted = urllib.parse.quote(str(artifact_path.resolve()), safe="/:")
+    conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "lite_items" not in tables:
+            raise PackSecurityError("Pack SQLite artifact missing lite_items table")
+        item_rows = conn.execute(
+            """
+            SELECT item_id, memory_kind, content, valid_time, metadata_json, created_at
+            FROM lite_items
+            WHERE namespace = ? AND state = 'active' AND visibility = 'shared_local'
+            ORDER BY created_at ASC, item_id ASC
+            """,
+            (source_namespace,),
+        ).fetchall()
+        items: List[Dict[str, Any]] = []
+        active_ids: set[str] = set()
+        for r in item_rows:
+            content = str(r["content"] or "").strip()
+            if not content or content.startswith(_ENC_PREFIX):
+                continue
+            raw_meta_s = str(r["metadata_json"] or "{}")
+            if raw_meta_s.startswith(_ENC_PREFIX):
+                raise PackSecurityError("Refusing encrypted metadata ciphertext inside plaintext pack artifact")
+            try:
+                meta = json.loads(raw_meta_s)
+                if not isinstance(meta, dict):
+                    meta = {}
+            except json.JSONDecodeError:
+                meta = {}
+            iid = str(r["item_id"])
+            active_ids.add(iid)
+            items.append({
+                "item_id": iid,
+                "memory_kind": str(r["memory_kind"] or "fact"),
+                "content": content,
+                "valid_time": str(r["valid_time"] or ""),
+                "created_at": str(r["created_at"] or ""),
+                "metadata": meta,
+            })
+
+        rels: List[Dict[str, Any]] = []
+        if "lite_relations" in tables:
+            for r in conn.execute(
+                """
+                SELECT rel_type, source_id, target_id, reason
+                FROM lite_relations
+                WHERE namespace = ? AND state = 'active'
+                ORDER BY created_at ASC, rel_id ASC
+                """,
+                (source_namespace,),
+            ).fetchall():
+                if str(r["source_id"]) in active_ids and str(r["target_id"]) in active_ids:
+                    rels.append({
+                        "rel_type": str(r["rel_type"]),
+                        "source_id": str(r["source_id"]),
+                        "target_id": str(r["target_id"]),
+                        "reason": r["reason"],
+                    })
+
+        ws_list: List[Dict[str, Any]] = []
+        if include_working_states and "lite_working_state" in tables:
+            for r in conn.execute(
+                """
+                SELECT topic, summary_markdown, working_state_json, evidence_ids_json
+                FROM lite_working_state
+                WHERE namespace = ?
+                ORDER BY updated_at DESC
+                """,
+                (source_namespace,),
+            ).fetchall():
+                try:
+                    ws_obj = json.loads(str(r["working_state_json"])) if r["working_state_json"] else None
+                except json.JSONDecodeError:
+                    ws_obj = None
+                try:
+                    eids = json.loads(str(r["evidence_ids_json"] or "[]"))
+                except json.JSONDecodeError:
+                    eids = []
+                ws_list.append({
+                    "topic": str(r["topic"] or ""),
+                    "summary_markdown": str(r["summary_markdown"] or ""),
+                    "working_state": ws_obj,
+                    "evidence_ids": eids if isinstance(eids, list) else [],
+                })
+        return items, rels, ws_list
+    finally:
+        conn.close()
+
+
+def upgrade_knowledge_pack(
+    target_store: Any,
+    source: str,
+    *,
+    pack_name: Optional[str] = None,
+    target_namespace: Optional[str] = None,
+    expected_sha256: str = "",
+    include_working_states: bool = True,
+    run_audit: bool = True,
+    dry_run: bool = False,
+    force: bool = False,
+    ca_bundle: str = "",
+    key_file: Optional[str | os.PathLike[str]] = None,
+    key_material: Optional[str] = None,
+    allow_prompt: bool = False,
+    allow_raw_db: bool = False,
+    allow_merge_read_only: bool = False,
+    target_is_isolated_pack_project: bool = False,
+    target_is_personal: bool = False,
+    backup_dir: Optional[str | os.PathLike[str]] = None,
+    max_backups: int = DEFAULT_MAX_PACK_BACKUPS,
+    fetch_bytes_fn: Optional[Callable[[str, int], Tuple[bytes, str]]] = None,
+) -> Dict[str, Any]:
+    """Bi-temporally upgrade an installed knowledge pack in-place inside `target_store`.
+
+    - Unchanged clauses stay untouched (0 DB writes).
+    - Modified clauses link `new --SUPERSEDES--> old` (strictly linear O(N), `v1->v2->v1` rollback safe).
+    - Abolished clauses are revoked (`revoke_item`, hidden from current recall yet preserved for `as_of`).
+    - Automatically snapshots the pre-upgrade DB via SQLite online backup into `backup_dir` (pruned to `max_backups`)
+      and records revision history in `lite_meta["pack_history:<pack_name>"]`.
+    - Safely unlocks and restores `read_only` in `finally:` for read-only reference pack DBs.
+    """
+    from collections import deque
+
+    with tempfile.TemporaryDirectory(prefix="mories_pack_upgrade_") as td:
+        try:
+            os.chmod(td, 0o700)
+        except OSError:
+            pass
+        tmp_dir = Path(td)
+        resolved = _resolve_pack_artifact_to_temp(
+            source,
+            tmp_dir,
+            expected_sha256=expected_sha256,
+            ca_bundle=ca_bundle,
+            allow_raw_db=allow_raw_db,
+            fetch_bytes_fn=fetch_bytes_fn,
+        )
+        access_mode = str(
+            (resolved.get("manifest") or {}).get("access_mode")
+            or resolved.get("access_mode")
+            or "read_write"
+        )
+        was_read_only = bool(getattr(target_store, "read_only", False))
+        # Fail-closed guard: upgrading a read_only pack into a writable DB requires --allow-merge
+        if (
+            not was_read_only
+            and access_mode == "read_only"
+            and not target_is_isolated_pack_project
+            and not allow_merge_read_only
+        ):
+            raise PackSecurityError(
+                f"Pack {resolved['default_pack_name']!r} has access_mode='read_only'. "
+                "Omit --project to upgrade its isolated read-only project DB, or pass `--allow-merge` "
+                "to upgrade its records inside a writable DB without locking the target DB."
+            )
+        resolved = _decrypt_resolved_artifact_if_needed(
+            resolved,
+            tmp_dir,
+            key_file=key_file,
+            key_material=key_material,
+            allow_prompt=allow_prompt,
+            require_decrypt=True,
+        )
+        eff_pack = _normalize_source_pack(pack_name, fallback=resolved["default_pack_name"])
+        assert eff_pack is not None
+        src_ns = resolved["source_namespace"]
+        tgt_ns = _validate_namespace(target_namespace or src_ns)
+        new_sha = str(resolved["artifact_sha256"])
+        new_ver = str((resolved.get("manifest") or {}).get("version") or "0.0.0")
+
+        hist = _read_pack_history_list(target_store, eff_pack)
+        prev_entry = hist[-1] if hist else None
+        prev_ver = str(prev_entry.get("version") or "prev") if prev_entry else "initial"
+        next_rev = (max((int(h.get("revision") or 0) for h in hist), default=0)) + 1
+
+        if not force and prev_entry and str(prev_entry.get("artifact_sha256") or "") == new_sha:
+            return {
+                "ok": True,
+                "already_up_to_date": True,
+                "dry_run": bool(dry_run),
+                "pack_name": eff_pack,
+                "version": new_ver,
+                "revision": int(prev_entry.get("revision") or 1),
+                "artifact_sha256": new_sha,
+                "added": 0,
+                "modified": 0,
+                "revoked": 0,
+                "unchanged": 0,
+                "backup_path": "",
+            }
+
+        incoming_items, incoming_rels, incoming_ws = _extract_pack_records_readonly(
+            resolved["artifact_path"],
+            artifact_format=resolved["artifact_format"],
+            source_namespace=src_ns,
+            include_working_states=include_working_states,
+        )
+
+        # Fetch existing active non-superseded items belonging ONLY to `eff_pack`
+        conn = target_store._require_conn()
+        with target_store._lock:
+            sup_targets = {
+                str(r["target_id"])
+                for r in conn.execute(
+                    """
+                    SELECT r.target_id
+                    FROM lite_relations r
+                    JOIN lite_items s ON s.item_id = r.source_id
+                    WHERE r.namespace = ? AND r.rel_type = 'SUPERSEDES' AND r.state = 'active'
+                      AND s.namespace = ? AND s.state = 'active'
+                    """,
+                    (tgt_ns, tgt_ns),
+                ).fetchall()
+            }
+            visible_all = target_store._fetch_visible_items_locked(
+                conn, tgt_ns, viewer_agent_id=None, include_all_visibilities=False
+            )
+        old_pack_items: List[Dict[str, Any]] = []
+        for it in visible_all:
+            iid = str(it.get("item_id") or "")
+            if not iid or iid in sup_targets:
+                continue
+            meta = it.get("metadata") if isinstance(it.get("metadata"), Mapping) else {}
+            if str(meta.get("source_pack") or "").strip() != eff_pack:
+                continue
+            old_pack_items.append({
+                "item_id": iid,
+                "content_sha256": _sha256_text(str(it.get("content") or "").strip()),
+                "orig_id": str(meta.get("imported_from_lite_item_id") or meta.get("imported_from_item_id") or "").strip(),
+                "source_file": str(meta.get("source_file") or "").strip(),
+                "heading": str(meta.get("heading") or "").strip().lower(),
+            })
+
+        # Fail-closed guard: refuse using --upgrade to inject an unrelated pack into an existing read_only DB
+        if was_read_only and not hist and not old_pack_items and not force:
+            raise PackSecurityError(
+                f"Target DB is read-only and does not contain pack {eff_pack!r}; "
+                "refusing to inject an unrelated pack via --upgrade (pass --force only if intentionally replacing)"
+            )
+
+        # Tier 1: exact content match (unchanged clauses stay untouched -> 0 DB writes!)
+        old_by_sha: Dict[str, deque[Dict[str, Any]]] = {}
+        for oi in old_pack_items:
+            old_by_sha.setdefault(oi["content_sha256"], deque()).append(oi)
+
+        id_map: Dict[str, str] = {}
+        kept_old_ids: set[str] = set()
+        unmatched_incoming: List[Tuple[Dict[str, Any], str]] = []
+        unchanged_cnt = 0
+
+        for inc in incoming_items:
+            orig_id = str(inc.get("item_id") or "").strip()
+            content = str(inc.get("content") or "").strip()[:MAX_CONTENT_CHARS]
+            if not orig_id or not content:
+                continue
+            csha = _sha256_text(content)
+            q = old_by_sha.get(csha)
+            if q:
+                matched = q.popleft()
+                kept_old_ids.add(matched["item_id"])
+                id_map[orig_id] = matched["item_id"]
+                unchanged_cnt += 1
+            else:
+                unmatched_incoming.append((inc, csha))
+
+        unmatched_old = [oi for oi in old_pack_items if oi["item_id"] not in kept_old_ids]
+
+        # Tier 2: match modified clauses (Pass A: orig_id, Pass B: (source_file, heading), Pass C: source_file)
+        inc_supersedes_map: Dict[int, List[str]] = {}
+        claimed_old_ids: set[str] = set()
+        claimed_inc_pos: set[int] = set()
+
+        def _inc_meta(idx: int) -> Tuple[str, str, str]:
+            it_d = unmatched_incoming[idx][0]
+            m = it_d.get("metadata") if isinstance(it_d.get("metadata"), Mapping) else {}
+            return (
+                str(it_d.get("item_id") or "").strip(),
+                str(m.get("source_file") or "").strip(),
+                str(m.get("heading") or "").strip().lower(),
+            )
+
+        # Pass A: exact imported_from_item_id match
+        for oi in unmatched_old:
+            if not oi["orig_id"]:
+                continue
+            for idx in range(len(unmatched_incoming)):
+                if idx in claimed_inc_pos:
+                    continue
+                inc_oid, _sf, _hd = _inc_meta(idx)
+                if inc_oid == oi["orig_id"]:
+                    inc_supersedes_map.setdefault(idx, []).append(oi["item_id"])
+                    claimed_old_ids.add(oi["item_id"])
+                    claimed_inc_pos.add(idx)
+                    break
+
+        # Pass B: exact (source_file, heading) match
+        for oi in unmatched_old:
+            if oi["item_id"] in claimed_old_ids or not oi["source_file"]:
+                continue
+            for idx in range(len(unmatched_incoming)):
+                if idx in claimed_inc_pos:
+                    continue
+                _oid, inc_sf, inc_hd = _inc_meta(idx)
+                if inc_sf == oi["source_file"] and inc_hd and inc_hd == oi["heading"]:
+                    inc_supersedes_map.setdefault(idx, []).append(oi["item_id"])
+                    claimed_old_ids.add(oi["item_id"])
+                    claimed_inc_pos.add(idx)
+                    break
+
+        # Pass C: same source_file fallback (handles shrunk/rewritten sections strictly O(N))
+        for oi in unmatched_old:
+            if oi["item_id"] in claimed_old_ids or not oi["source_file"]:
+                continue
+            for idx in range(len(unmatched_incoming)):
+                _oid, inc_sf, _hd = _inc_meta(idx)
+                if inc_sf == oi["source_file"]:
+                    inc_supersedes_map.setdefault(idx, []).append(oi["item_id"])
+                    claimed_old_ids.add(oi["item_id"])
+                    break
+
+        # Tier 3: abolished clauses (no match in incoming pack -> revoke)
+        revoke_old_ids = [oi["item_id"] for oi in unmatched_old if oi["item_id"] not in claimed_old_ids]
+        modified_cnt = sum(1 for v in inc_supersedes_map.values() if v)
+        added_cnt = len(unmatched_incoming) - modified_cnt
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "already_up_to_date": False,
+                "pack_name": eff_pack,
+                "previous_version": prev_ver,
+                "version": new_ver,
+                "planned_revision": next_rev,
+                "artifact_sha256": new_sha,
+                "access_mode": access_mode,
+                "planned_added": added_cnt,
+                "planned_modified": modified_cnt,
+                "planned_superseded": len(claimed_old_ids),
+                "planned_revoked": len(revoke_old_ids),
+                "planned_unchanged": unchanged_cnt,
+            }
+
+        # Live upgrade: 1) Create WAL-consistent SQLite online backup BEFORE mutating target DB
+        backup_path_str = ""
+        if backup_dir is not None and Path(target_store.db_path).is_file():
+            bak_p = _create_rollback_backup(
+                target_store,
+                backup_dir=Path(backup_dir),
+                prev_version=prev_ver,
+                max_backups=max_backups,
+            )
+            backup_path_str = str(bak_p)
+
+        should_lock_after = bool(
+            (was_read_only or (target_is_isolated_pack_project and access_mode == "read_only"))
+            and not target_is_personal
+        )
+        if was_read_only:
+            target_store.set_read_only(False)
+
+        superseded_linked = 0
+        revoked_done = 0
+        relations_linked = 0
+        ws_restored = 0
+        try:
+            # 2) Mint new/modified clauses with revision-scoped request_id (v1->v2->v1 rollback safe!)
+            for idx, (inc, csha) in enumerate(unmatched_incoming):
+                orig_id = str(inc.get("item_id") or "").strip()
+                content = str(inc.get("content") or "").strip()[:MAX_CONTENT_CHARS]
+                meta = _sanitize_imported_metadata(
+                    inc.get("metadata"),
+                    orig_id=orig_id,
+                    source_pack=eff_pack,
+                    source_db_sha256=new_sha,
+                    strict_untrusted=True,
+                )
+                meta["pack_revision"] = next_rev
+                meta["pack_version"] = new_ver[:64]
+                kind = str(inc.get("memory_kind") or "fact").strip().lower()
+                if kind not in ALLOWED_MEMORY_KINDS:
+                    kind = "fact"
+                req_id = _bounded_import_req_id(f"pack_upg_r{next_rev}", eff_pack, f"{orig_id}:{csha[:12]}")
+                res = target_store.remember(
+                    content,
+                    namespace=tgt_ns,
+                    memory_kind=kind,
+                    valid_time=_safe_valid_time(inc.get("valid_time")),
+                    subject_id=None,
+                    agent_id=f"pack:{eff_pack}",
+                    session_id=None,
+                    conversation_id=None,
+                    visibility="shared_local",
+                    metadata=meta,
+                    request_id=req_id,
+                    detect_lineage_hints=False,
+                )
+                new_iid = str(res["item_id"])
+                id_map[orig_id] = new_iid
+
+                for old_id in inc_supersedes_map.get(idx, ()):
+                    try:
+                        lr = target_store.link_relation(
+                            source_id=new_iid,
+                            target_id=old_id,
+                            rel_type="SUPERSEDES",
+                            namespace=tgt_ns,
+                            reason=f"pack_upgrade:{eff_pack}:{prev_ver}->{new_ver}",
+                        )
+                        if not lr.get("already_active"):
+                            superseded_linked += 1
+                    except PersonalLiteValidationError:
+                        continue
+
+            # 3) Revoke abolished clauses (preserves `as_of` historical queries!)
+            for old_id in revoke_old_ids:
+                r_rev = target_store.revoke_item(
+                    old_id,
+                    namespace=tgt_ns,
+                    reason=f"pack_removed:{eff_pack}:{new_ver}",
+                )
+                if r_rev.get("ok"):
+                    revoked_done += 1
+
+            # 4) Link incoming pack's internal relations
+            for rel in incoming_rels:
+                src = id_map.get(str(rel.get("source_id") or ""))
+                tgt = id_map.get(str(rel.get("target_id") or ""))
+                rtype = str(rel.get("rel_type") or "")
+                if not src or not tgt or rtype not in ALLOWED_REL_TYPES:
+                    continue
+                try:
+                    clean_reason = _strip_ctrl(str(rel.get("reason") or ""))[:200] or None
+                    if clean_reason and _SENSITIVE_VALUE_RE.search(clean_reason):
+                        clean_reason = None
+                    lr = target_store.link_relation(
+                        source_id=src,
+                        target_id=tgt,
+                        rel_type=rtype,
+                        namespace=tgt_ns,
+                        reason=clean_reason,
+                    )
+                    if not lr.get("already_active"):
+                        relations_linked += 1
+                except Exception:
+                    continue
+
+            # 5) Upsert incoming working states
+            for ws in incoming_ws:
+                raw_topic = _strip_ctrl(str(ws.get("topic") or ""))
+                if not raw_topic:
+                    continue
+                raw_summary = str(ws.get("summary_markdown") or "")
+                if raw_summary.startswith(_ENC_PREFIX):
+                    continue
+                clean_summary = _strip_ctrl(raw_summary)[:4000] or f"Imported topic ({raw_topic[:64]})"
+                clean_ws = _sanitize_working_state_payload(ws.get("working_state"))
+                raw_eids = ws.get("evidence_ids")
+                mapped_eids = [id_map[e] for e in raw_eids if isinstance(e, str) and e in id_map] if isinstance(raw_eids, list) else []
+                target_store.memory_index(
+                    action="upsert_synthesis",
+                    namespace=tgt_ns,
+                    topic=f"pack/{eff_pack}/{raw_topic}"[:128],
+                    summary_markdown=clean_summary,
+                    working_state=clean_ws,
+                    evidence_ids=mapped_eids,
+                )
+                ws_restored += 1
+
+            # 6) Record revision history in `lite_meta` & update pack_access_mode on isolated DBs
+            if target_is_isolated_pack_project:
+                with target_store._lock:
+                    with target_store._write_tx(conn, allow_read_only=True):
+                        conn.execute(
+                            "INSERT INTO lite_meta(k, v) VALUES ('pack_access_mode', ?) "
+                            "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                            (access_mode,),
+                        )
+            hist_entry = _append_pack_history_entry(
+                target_store,
+                pack_name=eff_pack,
+                version=new_ver,
+                artifact_sha256=new_sha,
+                action="upgrade",
+                access_mode=access_mode,
+                namespace=tgt_ns,
+                counts={
+                    "added": added_cnt,
+                    "modified": modified_cnt,
+                    "superseded": superseded_linked,
+                    "revoked": revoked_done,
+                    "unchanged": unchanged_cnt,
+                },
+                backup_path=backup_path_str,
+            )
+            audit_obj = None
+            if run_audit and not getattr(target_store, "crypto_enabled", False):
+                audit_obj = audit_store_conflicts(target_store, namespace=tgt_ns, auto_link_contradicts=False)
+        except Exception as exc:
+            if backup_path_str:
+                raise PackSecurityError(
+                    f"Pack upgrade failed mid-apply ({type(exc).__name__}: {exc}); "
+                    f"pre-upgrade rollback backup is preserved at {backup_path_str}"
+                ) from exc
+            raise
+        finally:
+            if should_lock_after:
+                target_store.set_read_only(True)
+
+        out_u: Dict[str, Any] = {
+            "ok": True,
+            "dry_run": False,
+            "already_up_to_date": False,
+            "upgraded": True,
+            "pack_name": eff_pack,
+            "previous_version": prev_ver,
+            "version": new_ver,
+            "revision": int(hist_entry["revision"]),
+            "artifact_sha256": new_sha,
+            "access_mode": access_mode,
+            "read_only_applied": should_lock_after,
+            "added": added_cnt,
+            "modified": modified_cnt,
+            "superseded": superseded_linked,
+            "revoked": revoked_done,
+            "unchanged": unchanged_cnt,
+            "relations_linked": relations_linked,
+            "working_states_restored": ws_restored,
+            "backup_path": backup_path_str,
+            "manifest": resolved["manifest"],
+        }
+        if audit_obj is not None:
+            out_u["audit"] = audit_obj
+        return out_u
+
+
+def get_pack_history(
+    store: Any,
+    *,
+    pack_name: Optional[str] = None,
+    backup_dir: Optional[str | os.PathLike[str]] = None,
+) -> Dict[str, Any]:
+    """Return recorded pack install/upgrade revision history from `lite_meta` and optional rollback backup list."""
+    conn = store._require_conn()
+    histories: Dict[str, List[Dict[str, Any]]] = {}
+    with store._lock:
+        if pack_name:
+            norm_p = _normalize_source_pack(pack_name)
+            rows = conn.execute(
+                "SELECT k, v FROM lite_meta WHERE k = ?",
+                (f"pack_history:{norm_p}",),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT k, v FROM lite_meta WHERE k LIKE 'pack_history:%' ORDER BY k ASC"
+            ).fetchall()
+    for r in rows:
+        pname = str(r["k"])[len("pack_history:"):]
+        try:
+            arr = json.loads(str(r["v"]))
+            if isinstance(arr, list):
+                histories[pname] = [dict(x) for x in arr if isinstance(x, dict)]
+        except json.JSONDecodeError:
+            continue
+
+    backups: List[Dict[str, Any]] = []
+    if backup_dir is not None:
+        bdir = Path(backup_dir)
+        if bdir.is_dir() and not bdir.is_symlink():
+            for p in sorted(bdir.glob("*.db"), key=lambda x: x.name, reverse=True):
+                if p.is_file() and not p.is_symlink():
+                    backups.append({
+                        "filename": p.name,
+                        "path": str(p),
+                        "size_bytes": int(p.stat().st_size),
+                    })
+    return {
+        "ok": True,
+        "packs": histories,
+        "backups": backups,
+    }
 
 
 def list_installed_packs(
@@ -2372,9 +3140,11 @@ __all__ = [
     "PackSecurityError",
     "create_knowledge_pack",
     "generate_pack_keyfile",
+    "get_pack_history",
     "install_knowledge_pack",
     "list_installed_packs",
     "normalize_pack_url",
+    "upgrade_knowledge_pack",
     "validate_pack_manifest",
     "validate_remote_https_url",
     "verify_knowledge_pack",

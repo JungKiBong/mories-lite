@@ -221,8 +221,9 @@ mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
 mories-lite pack keygen --out ../team-rd.key
 mories-lite pack create --project my-rd --name team-rd --out ./team-rd-pack [--read-only] [--encrypt --key-file ../team-rd.key]
 mories-lite pack verify 'https://github.com/org/team-rd-pack'
-mories-lite pack install 'https://github.com/org/team-rd-pack' [--as-project team-rd] [--key-file ../team-rd.key] --dry-run
+mories-lite pack install 'https://github.com/org/team-rd-pack' [--as-project team-rd] [--upgrade] [--key-file ../team-rd.key] --dry-run
 mories-lite pack list --project my-rd
+mories-lite pack history --project team-rd            # 팩 버전 리비전 이력 및 롤백 백업 조회
 mories-lite merge-db --from ./colleague.db --project my-rd --source-pack colleague --dry-run
 
 # 멀티 위키 자동 동기화 (로컬 · GitHub · S3/MinIO/R2) & 백그라운드 워처

@@ -53,9 +53,11 @@ from .pack import (
     PackSecurityError,
     create_knowledge_pack,
     generate_pack_keyfile,
+    get_pack_history,
     install_knowledge_pack,
     list_installed_packs,
     normalize_pack_url,
+    upgrade_knowledge_pack,
     validate_pack_manifest,
     verify_knowledge_pack,
 )
@@ -111,7 +113,7 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.9.6"
+__version__ = "0.9.7"
 
 __all__ = [
     "ALLOWED_ACCESS_MODES",
@@ -154,6 +156,7 @@ __all__ = [
     "export_markdown_wiki",
     "extract_structured_specs",
     "generate_pack_keyfile",
+    "get_pack_history",
     "get_source_document_chunks",
     "get_watch_status",
     "import_bundle_into_lite",
@@ -201,6 +204,7 @@ __all__ = [
     "sync_all_sources",
     "sync_source",
     "unbind_directory",
+    "upgrade_knowledge_pack",
     "validate_pack_manifest",
     "validate_project_slug",
     "validate_source_id",

@@ -2,6 +2,17 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.9.7] - 2026-12-17
+### Bi-Temporal Knowledge Pack In-Place Upgrade (`--upgrade`), Revision History (`pack history`) & Rollback Backups
+- **In-place bi-temporal pack upgrades (`pack.py`, `cli.py`)**:
+  - Added `mories-lite pack install <source> --upgrade [--max-backups 5] [--force]` (`upgrade_knowledge_pack`): upgrades an installed knowledge pack in place inside a single DB — unchanged clauses stay untouched (0 writes), modified clauses link `new --SUPERSEDES--> old` (3-tier matching: exact `imported_from_lite_item_id`, `(source_file, heading)`, and `source_file`, safe under `v1 → v2 → v1` rollbacks via monotonic revision-scoped `request_id`), and abolished clauses are revoked cleanly (hidden from current recall while preserved for `as_of` point-in-time queries).
+  - First-time `--upgrade` installs cleanly if the target DB does not yet exist; re-running on identical artifact SHA-256 is a zero-write no-op (`already_up_to_date: true`).
+  - Safely unlocks & restores `read_only` in `finally:` for isolated `read_only` reference pack DBs while refusing to lock `personal.db` or writable non-isolated DBs and refusing to inject unrelated packs into an existing `read_only` DB.
+  - Preserves logical `item_id=orig_id` inside SQLite `pack.db` builds (`_write_clean_sqlite_pack`) to match `json_bundle` format for Pass-A ID matching across pack versions.
+- **Automatic SQLite online rollback snapshots & revision history (`pack.py`, `cli.py`)**:
+  - Automatically captures a WAL-consistent single-file SQLite online backup (`0o600`, zero `-wal` dependency) under `~/.mories/lite/backups/<project>/` before mutating the target DB, pruning oldest copies beyond `--max-backups` (default 5).
+  - Added `mories-lite pack history [--project <slug>] [--pack-name <name>]` (`get_pack_history`) reporting revision timelines from `lite_meta["pack_history:*"]` (storing only `backup_filename`, zero host paths) alongside available rollback backups.
+
 ## [0.9.6] - 2026-12-17
 ### Multi-Wiki Incremental Sync (Local · GitHub · S3/MinIO/R2), Zero-Write Watcher & Complete EN/KO User Guides
 - **Multi-Wiki Source Registry & 3 Pure-Stdlib Adapters (`sources.py`, `pack.py`, `importers.py`)**:

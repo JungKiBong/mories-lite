@@ -47,12 +47,15 @@ from .migration import (
     migrate_bundle_to_full,
 )
 from .pack import (
+    DEFAULT_MAX_PACK_BACKUPS,
     PackCryptoError,
     PackSecurityError,
     create_knowledge_pack,
     generate_pack_keyfile,
+    get_pack_history,
     install_knowledge_pack,
     list_installed_packs,
+    upgrade_knowledge_pack,
     verify_knowledge_pack,
 )
 from .pipeline import run_migration_pipeline
@@ -746,6 +749,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pk_install.add_argument("--key-file", default="", help="Access keyfile for encrypted Knowledge Packs (`pack.db.enc`)")
     p_pk_install.add_argument("--allow-raw-db", action="store_true", help="Permit installing a bare .db without manifest.json or pack_kind='knowledge_pack'")
     p_pk_install.add_argument("--allow-merge", action="store_true", help="Permit merging a read_only pack into an existing writable DB")
+    p_pk_install.add_argument(
+        "--upgrade",
+        action="store_true",
+        help="Bi-temporally upgrade an existing pack DB in place (unchanged=keep, changed=SUPERSEDES, removed=revoke + auto rollback backup)",
+    )
+    p_pk_install.add_argument("--force", action="store_true", help="Force --upgrade even when artifact SHA-256 matches the latest installed revision")
+    p_pk_install.add_argument(
+        "--max-backups",
+        type=int,
+        default=DEFAULT_MAX_PACK_BACKUPS,
+        help=f"Max pre-upgrade SQLite rollback backups to keep per project under backups/ (default: {DEFAULT_MAX_PACK_BACKUPS})",
+    )
     p_pk_install.add_argument("--no-working-states", action="store_true", help="Skip importing working_state checkpoints")
     p_pk_install.add_argument("--no-audit", action="store_true", help="Skip post-install 0-LLM conflict audit")
     p_pk_install.add_argument("--dry-run", action="store_true", help="Verify and preview install plan without writing")
@@ -757,6 +772,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pk_list.add_argument("--home", dest="cmd_home", default="", help="Mories Lite home directory override")
     p_pk_list.add_argument("--namespace", default="default", help="Target namespace (default: default)")
     p_pk_list.add_argument("--allow-plaintext-list", action="store_true", help="Permit listing decrypted pack names from crypto DB")
+
+    p_pk_hist = pack_sub.add_parser("history", help="Show pack install/upgrade revision history and rollback backups for a project DB")
+    p_pk_hist.add_argument("--project", dest="cmd_project", default="", help="Target project slug override")
+    p_pk_hist.add_argument("--db-path", dest="cmd_db_path", default="", help="Explicit SQLite DB path override")
+    p_pk_hist.add_argument("--home", dest="cmd_home", default="", help="Mories Lite home directory override")
+    p_pk_hist.add_argument("--pack-name", default="", help="Optional pack slug filter")
 
     p_ui = sub.add_parser("ui", help="Launch or manage loopback-only read-only local memory dashboard (`ui [run|start|status|stop]`)")
     p_ui.add_argument("ui_action", nargs="?", choices=("run", "start", "status", "stop"), default="run", help="Lifecycle action (default: run foreground)")
@@ -1508,20 +1529,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             # Always pin peeked artifact SHA-256 against TOCTOU swap (even for read_write packs!)
             as_project_pinned_sha256 = args.expected_sha256 or str(v_peek["artifact_sha256"])
-            if v_peek.get("access_mode") == "read_only":
-                raw_slug = str(args.pack_name or v_peek["pack_name"] or "").strip().lower().replace(".", "-")
+            raw_slug = str(args.pack_name or v_peek["pack_name"] or "").strip().lower().replace(".", "-")
+            derived_slug: Optional[str] = None
+            try:
+                derived_slug = validate_project_slug(raw_slug, allow_personal=False)
+            except PersonalLiteValidationError:
+                prefixed = f"pack-{raw_slug}"[:64]
                 try:
-                    as_project_slug = validate_project_slug(raw_slug, allow_personal=False)
+                    derived_slug = validate_project_slug(prefixed, allow_personal=False)
                 except PersonalLiteValidationError:
-                    prefixed = f"pack-{raw_slug}"[:64]
-                    try:
-                        as_project_slug = validate_project_slug(prefixed, allow_personal=False)
-                    except PersonalLiteValidationError as exc2:
-                        raise PersonalLiteValidationError(
-                            f"Cannot auto-derive project slug from pack name {raw_slug!r}; pass `--as-project <slug>` explicitly"
-                        ) from exc2
+                    derived_slug = None
+            if v_peek.get("access_mode") == "read_only":
+                if derived_slug is None:
+                    raise PersonalLiteValidationError(
+                        f"Cannot auto-derive project slug from pack name {raw_slug!r}; pass `--as-project <slug>` explicitly"
+                    )
+                as_project_slug = derived_slug
                 eff_project = as_project_slug
                 as_project_pre_verified = v_peek
+            elif bool(getattr(args, "upgrade", False)) and derived_slug is not None:
+                # For read_write packs with --upgrade, only auto-route to projects/<slug>.db if it already exists;
+                # otherwise fall through to active/bound/personal DB where the user originally installed it!
+                if project_db_path(derived_slug, home=home_arg).exists():
+                    as_project_slug = derived_slug
+                    eff_project = as_project_slug
+                    as_project_pre_verified = v_peek
         except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
             _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
             return 2
@@ -1535,9 +1567,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Zero-Mutation pre-open guards for `pack` when DB does not exist yet
     created_as_project_db = False
+    use_pack_upgrade = False
+    upgrade_target_is_isolated = False
     if args.cmd == "pack":
         from .migration import _normalize_source_pack
         from .store import _validate_namespace
+
+        if args.pack_cmd == "install" and bool(getattr(args, "upgrade", False)) and db_path.exists():
+            # Existing target DB + `--upgrade`: upgrade in-place with automatic rollback backup instead of rejecting
+            use_pack_upgrade = True
+            upgrade_target_is_isolated = bool(as_project_slug)
+            as_project_slug = None
 
         if args.pack_cmd == "install" and as_project_slug:
             if db_path.exists():
@@ -1545,8 +1585,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     {
                         "ok": False,
                         "error": (
-                            f"Project {as_project_slug!r} already exists; use `--project {as_project_slug}` "
-                            "to merge into an existing project DB, or choose a new slug for `--as-project`"
+                            f"Project {as_project_slug!r} already exists; pass `--upgrade` for in-place bi-temporal "
+                            f"upgrade (with automatic backup), use `--project {as_project_slug}` to merge, "
+                            "or choose a new slug for `--as-project`"
                         ),
                     },
                     file=sys.stderr,
@@ -1635,6 +1676,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:
                 _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
                 return 2
+        if args.pack_cmd == "history" and not db_path.exists():
+            _emit_json({"ok": True, "packs": {}, "backups": [], "target_db_exists": False})
+            return 0
         if args.pack_cmd == "list" and not db_path.exists():
             try:
                 ns = _validate_namespace(args.namespace)
@@ -2034,6 +2078,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     return 0
                 if args.pack_cmd == "install":
                     eff_sha = as_project_pinned_sha256 or args.expected_sha256
+                    if use_pack_upgrade:
+                        bak_dir = resolve_lite_home(home_arg) / "backups" / proj_label
+                        res = upgrade_knowledge_pack(
+                            store,
+                            args.source,
+                            pack_name=(args.pack_name or None),
+                            target_namespace=(args.namespace or None),
+                            expected_sha256=eff_sha,
+                            include_working_states=not bool(args.no_working_states),
+                            run_audit=not bool(args.no_audit),
+                            dry_run=bool(args.dry_run),
+                            force=bool(getattr(args, "force", False)),
+                            ca_bundle=args.ca_bundle,
+                            key_file=(args.key_file or None),
+                            allow_prompt=True,
+                            allow_raw_db=bool(args.allow_raw_db),
+                            allow_merge_read_only=bool(args.allow_merge),
+                            target_is_isolated_pack_project=bool(upgrade_target_is_isolated),
+                            target_is_personal=(proj_label == "personal"),
+                            backup_dir=bak_dir,
+                            max_backups=int(getattr(args, "max_backups", DEFAULT_MAX_PACK_BACKUPS)),
+                        )
+                        res["project"] = proj_label
+                        _emit_json(res)
+                        return 0
                     res = install_knowledge_pack(
                         store,
                         args.source,
@@ -2060,6 +2129,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         namespace=args.namespace,
                         allow_plaintext_list=bool(args.allow_plaintext_list),
                     )
+                    _emit_json(res)
+                    return 0
+                if args.pack_cmd == "history":
+                    bak_dir = resolve_lite_home(home_arg) / "backups" / proj_label
+                    res = get_pack_history(
+                        store,
+                        pack_name=(args.pack_name or None),
+                        backup_dir=bak_dir,
+                    )
+                    res["project"] = proj_label
                     _emit_json(res)
                     return 0
             except (PackCryptoError, PackSecurityError, PersonalLiteValidationError, ValueError, FileNotFoundError, ssl.SSLError, OSError) as exc:

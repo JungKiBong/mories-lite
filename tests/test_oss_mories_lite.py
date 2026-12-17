@@ -2843,8 +2843,8 @@ def test_v090_redteam_pack_regressions_parity_ssrf_http_cli_and_caps(
     from mories_lite.pack import _fetch_https_bytes_pinned, _is_public_global_ip, _resolve_and_pin_public_ip
 
     # Version consistency across package surfaces
-    assert mories_lite.__version__ == "0.9.6"
-    assert store_mod.LITE_ENGINE_VERSION == "0.9.6"
+    assert mories_lite.__version__ == "0.9.7"
+    assert store_mod.LITE_ENGINE_VERSION == "0.9.7"
 
     # 1) BLOCKER-1: json_bundle pack creation scrubs secrets, private evidence_ids, session_id/conversation_id identically to sqlite
     src_db = tmp_path / "dirty_src.db"
@@ -5298,6 +5298,251 @@ def test_v096_redteam_pass1_regressions(tmp_path, monkeypatch):
     )
     url_v6, host_v6, _canon_v6, is_http_v6 = s3_v6._build_url_and_canonical("docs/a.md")
     assert host_v6 == "[::1]:9000" and url_v6 == "http://[::1]:9000/mybucket/docs/a.md" and is_http_v6 is True
+
+
+def test_v097_pack_inplace_bitemporal_upgrade_history_and_backups(tmp_path, capsys):
+    """Verify v0.9.7 bi-temporal pack --upgrade (unchanged/SUPERSEDES/revoke), v1->v2->v1 rollback safety, as_of queries, auto-backups & pruning, read_only restoration, and pack history."""
+    import os
+    import sqlite3
+    import time
+    from mories_lite import (
+        MoriesLiteStore,
+        cli,
+        create_knowledge_pack,
+        generate_pack_keyfile,
+    )
+
+    home = tmp_path / "upg_home"
+    keyfile = tmp_path / "policy.key"
+    generate_pack_keyfile(keyfile)
+
+    # Build v1.0.0 read_only encrypted corporate policy pack (3 clauses: unchanged, travel cap 150k, fax rule)
+    src_v1_db = tmp_path / "src_v1.db"
+    st1 = MoriesLiteStore(db_path=src_v1_db, local_ml_mode="off")
+    try:
+        st1.remember(
+            "Core working hours are 10:00 to 16:00.",
+            memory_kind="decision",
+            valid_time="2026-01-01T00:00:00Z",
+            metadata={"source_file": "hours.md", "heading": "Core Hours"},
+        )
+        st1.remember(
+            "Domestic business trip lodging cap is 150,000 KRW per night.",
+            memory_kind="decision",
+            valid_time="2026-01-01T00:00:00Z",
+            metadata={"source_file": "travel.md", "heading": "Lodging Cap"},
+        )
+        st1.remember(
+            "Paper expense receipts must be faxed to extension 4400.",
+            memory_kind="decision",
+            valid_time="2026-01-01T00:00:00Z",
+            metadata={"source_file": "fax.md", "heading": "Fax Receipts"},
+        )
+        pack_v1 = tmp_path / "policy_v1"
+        create_knowledge_pack(
+            st1,
+            pack_v1,
+            pack_name="company-policy",
+            version="1.0.0",
+            access_mode="read_only",
+            encrypt=True,
+            key_file=keyfile,
+        )
+    finally:
+        st1.close()
+
+    # Build v2.0.0 pack (hours unchanged, travel updated to 200k, fax abolished, new AI policy added)
+    src_v2_db = tmp_path / "src_v2.db"
+    st2 = MoriesLiteStore(db_path=src_v2_db, local_ml_mode="off")
+    try:
+        st2.remember(
+            "Core working hours are 10:00 to 16:00.",
+            memory_kind="decision",
+            valid_time="2026-01-01T00:00:00Z",
+            metadata={"source_file": "hours.md", "heading": "Core Hours"},
+        )
+        st2.remember(
+            "Domestic business trip lodging cap is 200,000 KRW per night.",
+            memory_kind="decision",
+            valid_time="2026-06-01T00:00:00Z",
+            metadata={"source_file": "travel.md", "heading": "Lodging Cap"},
+        )
+        st2.remember(
+            "Approved AI coding agents may be used on internal repositories.",
+            memory_kind="decision",
+            valid_time="2026-06-01T00:00:00Z",
+            metadata={"source_file": "ai.md", "heading": "AI Policy"},
+        )
+        pack_v2 = tmp_path / "policy_v2"
+        create_knowledge_pack(
+            st2,
+            pack_v2,
+            pack_name="company-policy",
+            version="2.0.0",
+            access_mode="read_only",
+            encrypt=True,
+            key_file=keyfile,
+        )
+    finally:
+        st2.close()
+
+    # 1. First-time install using `--upgrade` works seamlessly and creates isolated [RO] DB
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v1), "--key-file", str(keyfile), "--upgrade"]) == 0
+    res_init = json.loads(capsys.readouterr().out)
+    assert res_init["installed_as_project"] == "company-policy" and res_init["read_only_applied"] is True
+    policy_db = home / "projects" / "company-policy.db"
+    assert policy_db.is_file()
+
+    # Capture unchanged item_id & v1 timestamp for as_of check
+    st_p = MoriesLiteStore(db_path=policy_db, local_ml_mode="off")
+    try:
+        assert st_p.read_only is True
+        hours_item_id = st_p.recall("Core working hours 10:00")["items"][0]["item_id"]
+    finally:
+        st_p.close()
+    from datetime import datetime, timezone
+    time.sleep(0.05)
+    t_after_v1 = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    time.sleep(0.05)
+
+    # 2. Re-running `--upgrade` with identical SHA-256 is a zero-write no-op (already_up_to_date)
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v1), "--key-file", str(keyfile), "--upgrade"]) == 0
+    res_noop = json.loads(capsys.readouterr().out)
+    assert res_noop["already_up_to_date"] is True and res_noop["backup_path"] == ""
+
+    # 3. Dry-run preview of v2.0.0 does not mutate DB or create backups
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v2), "--key-file", str(keyfile), "--upgrade", "--dry-run"]) == 0
+    res_dry = json.loads(capsys.readouterr().out)
+    assert res_dry["dry_run"] is True and res_dry["planned_unchanged"] == 1
+    assert res_dry["planned_modified"] == 1 and res_dry["planned_added"] == 1 and res_dry["planned_revoked"] == 1
+    assert not (home / "backups" / "company-policy").exists()
+
+    # 4. Live v1.0.0 -> v2.0.0 upgrade on [RO] DB
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v2), "--key-file", str(keyfile), "--upgrade", "--max-backups", "2"]) == 0
+    res_v2 = json.loads(capsys.readouterr().out)
+    assert res_v2["ok"] is True and res_v2["upgraded"] is True and res_v2["read_only_applied"] is True
+    assert res_v2["unchanged"] == 1 and res_v2["modified"] == 1 and res_v2["superseded"] == 1
+    assert res_v2["added"] == 1 and res_v2["revoked"] == 1
+    assert res_v2["backup_path"] and Path(res_v2["backup_path"]).is_file()
+    if os.name == "posix":
+        assert (Path(res_v2["backup_path"]).stat().st_mode & 0o077) == 0
+
+    # Verify current truth (v2.0.0 only!), unchanged item_id preserved, historical as_of (v1.0.0!), and read_only re-locked!
+    st_p2 = MoriesLiteStore(db_path=policy_db, local_ml_mode="off")
+    try:
+        assert st_p2.read_only is True
+        # Unchanged clause kept its EXACT original item_id
+        assert st_p2.recall("Core working hours 10:00")["items"][0]["item_id"] == hours_item_id
+        # Current lodging cap returns ONLY 200,000 KRW (0% stale 150,000 leak)
+        rec_now = st_p2.recall("Domestic business trip lodging cap KRW", c3_mode="prune_and_hydrate")
+        assert rec_now["items"] and "200,000 KRW" in rec_now["items"][0]["content"]
+        assert all("150,000 KRW" not in it["content"] for it in rec_now["items"])
+        # Abolished fax clause hidden from current recall
+        rec_fax_now = st_p2.recall("faxed extension 4400", c3_mode="prune_and_hydrate")
+        assert all("4400" not in it["content"] for it in rec_fax_now["items"])
+        # Historical as_of BEFORE upgrade reconstructs BOTH v1 150,000 KRW AND fax 4400!
+        rec_past = st_p2.recall("Domestic business trip lodging cap KRW", as_of=t_after_v1)
+        assert rec_past["items"] and "150,000 KRW" in rec_past["items"][0]["content"]
+        rec_fax_past = st_p2.recall("faxed extension 4400", as_of=t_after_v1)
+        assert any("4400" in it["content"] for it in rec_fax_past["items"])
+    finally:
+        st_p2.close()
+
+    # Backup DB itself is a valid self-contained v1 snapshot
+    bcon = sqlite3.connect(res_v2["backup_path"])
+    try:
+        bak_cnt = bcon.execute("SELECT COUNT(*) FROM lite_items WHERE state='active'").fetchone()[0]
+        assert bak_cnt == 3
+    finally:
+        bcon.close()
+
+    # 5. Rollback v2.0.0 -> v1.0.0 via `--upgrade`: acyclic DAG (no cycle crash!) + current truth back to 150,000 KRW
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v1), "--key-file", str(keyfile), "--upgrade", "--max-backups", "2"]) == 0
+    res_rb = json.loads(capsys.readouterr().out)
+    assert res_rb["ok"] is True and res_rb["upgraded"] is True and res_rb["revision"] == 3
+    st_p3 = MoriesLiteStore(db_path=policy_db, local_ml_mode="off")
+    try:
+        rec_rb = st_p3.recall("Domestic business trip lodging cap KRW", c3_mode="prune_and_hydrate")
+        assert rec_rb["items"] and "150,000 KRW" in rec_rb["items"][0]["content"]
+        assert all("200,000 KRW" not in it["content"] for it in rec_rb["items"])
+    finally:
+        st_p3.close()
+
+    # 6. Third upgrade tests backup pruning (`--max-backups 2` keeps strictly <= 2 backup files)
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v2), "--key-file", str(keyfile), "--upgrade", "--max-backups", "2"]) == 0
+    capsys.readouterr()
+
+    # 7. `pack history` lists all 4 revisions + pruned <= 2 backups
+    assert cli.main(["--home", str(home), "pack", "history", "--project", "company-policy"]) == 0
+    hist_out = json.loads(capsys.readouterr().out)
+    assert hist_out["ok"] is True
+    revs = hist_out["packs"]["company-policy"]
+    assert [r["version"] for r in revs] == ["1.0.0", "2.0.0", "1.0.0", "2.0.0"]
+    assert len(hist_out["backups"]) == 2
+
+    # 8. Fail-closed wrong keyfile leaves [RO] DB completely untouched and still read_only=True
+    wrong_key = tmp_path / "wrong.key"
+    generate_pack_keyfile(wrong_key)
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v1), "--key-file", str(wrong_key), "--upgrade"]) == 2
+    capsys.readouterr()
+    st_p4 = MoriesLiteStore(db_path=policy_db, local_ml_mode="off")
+    try:
+        assert st_p4.read_only is True
+        # H3: lite_meta["pack_history:company-policy"] MUST NOT embed host filesystem path (only backup_filename)
+        raw_hist_val = st_p4._require_conn().execute(
+            "SELECT v FROM lite_meta WHERE k = 'pack_history:company-policy'"
+        ).fetchone()[0]
+        assert str(tmp_path) not in raw_hist_val
+        assert "backup_filename" in raw_hist_val
+    finally:
+        st_p4.close()
+
+    # 9. H1: Pass A exact item_id matching works for items WITHOUT source_file/heading!
+    no_sf_v1 = tmp_path / "nosf_v1.db"
+    no_sf_v2 = tmp_path / "nosf_v2.db"
+    sn1 = MoriesLiteStore(db_path=no_sf_v1, local_ml_mode="off")
+    try:
+        sn1.remember("VPN timeout is 30 minutes.", item_id="policy_vpn_rule", memory_kind="decision")
+        pk_nosf1 = tmp_path / "pk_nosf1"
+        create_knowledge_pack(sn1, pk_nosf1, pack_name="vpn-rules", version="1.0.0", access_mode="read_write")
+    finally:
+        sn1.close()
+    sn2 = MoriesLiteStore(db_path=no_sf_v2, local_ml_mode="off")
+    try:
+        sn2.remember("VPN timeout is 60 minutes.", item_id="policy_vpn_rule", memory_kind="decision")
+        pk_nosf2 = tmp_path / "pk_nosf2"
+        create_knowledge_pack(sn2, pk_nosf2, pack_name="vpn-rules", version="2.0.0", access_mode="read_write")
+    finally:
+        sn2.close()
+    # M4: read_write pack installed into personal.db -> `pack install <v2> --upgrade` (no --project) upgrades personal.db in place!
+    assert cli.main(["--home", str(home), "pack", "install", str(pk_nosf1)]) == 0
+    capsys.readouterr()
+    assert cli.main(["--home", str(home), "pack", "install", str(pk_nosf2), "--upgrade"]) == 0
+    res_nosf = json.loads(capsys.readouterr().out)
+    assert res_nosf["project"] == "personal" and res_nosf["modified"] == 1 and res_nosf["superseded"] == 1 and res_nosf["revoked"] == 0
+    assert not (home / "projects" / "vpn-rules.db").exists()
+
+    # 10. H2: read_only pack --upgrade into personal.db fails without --allow-merge, and WITH --allow-merge NEVER bricks personal.db as read_only!
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v1), "--project", "personal", "--key-file", str(keyfile), "--upgrade"]) == 2
+    capsys.readouterr()
+    assert cli.main(["--home", str(home), "pack", "install", str(pack_v1), "--project", "personal", "--key-file", str(keyfile), "--upgrade", "--allow-merge"]) == 0
+    res_pers_ro = json.loads(capsys.readouterr().out)
+    assert res_pers_ro["read_only_applied"] is False
+    st_pers = MoriesLiteStore(db_path=home / "personal.db", local_ml_mode="off")
+    try:
+        assert st_pers.read_only is False
+    finally:
+        st_pers.close()
+
+    # 11. H2: Unrelated pack CANNOT hijack an existing read_only DB via --upgrade!
+    assert cli.main(["--home", str(home), "pack", "install", str(pk_nosf1), "--project", "company-policy", "--upgrade"]) == 2
+    capsys.readouterr()
+    st_ro_chk = MoriesLiteStore(db_path=policy_db, local_ml_mode="off")
+    try:
+        assert st_ro_chk.read_only is True
+    finally:
+        st_ro_chk.close()
+
 
 
 
