@@ -889,7 +889,7 @@ def https_request_pinned(
 
         req_headers = {
             "Host": parsed.netloc,
-            "User-Agent": "mories-lite-sync/0.9.7",
+            "User-Agent": "mories-lite-sync/0.9.8",
             "Accept-Encoding": "identity",
             "Connection": "close",
         }
@@ -1005,7 +1005,7 @@ def _fetch_https_bytes_pinned(
         url,
         method="GET",
         headers={
-            "User-Agent": "mories-lite-pack/0.9.7",
+            "User-Agent": "mories-lite-pack/0.9.8",
             "Accept": "application/octet-stream, application/json;q=0.9",
         },
         max_bytes=max_bytes,
@@ -1098,12 +1098,56 @@ def _normalize_include_item_ids(include_item_ids: Optional[Sequence[str]]) -> Li
     return out
 
 
+_PACK_CONTENT_LEAK_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("api_token", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|pypi-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b")),
+    ("bearer_or_jwt", re.compile(r"(?:\bBearer\s+[A-Za-z0-9._-]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b)")),
+    ("db_uri_creds", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@")),
+    ("korean_rrn", re.compile(r"\b\d{6}-[1-4]\d{6}\b")),
+    ("credit_card", re.compile(r"\b(?:\d{4}[-\s]){3}\d{4}\b")),
+    ("bcc_header", re.compile(r"(?im)^\s*(?:bcc|비밀참조)\s*[:：]")),
+)
+_PACK_CONFIDENTIAL_TAGS: frozenset[str] = frozenset({
+    "confidential", "private", "personal_mail", "mail_private", "bcc_private", "secret",
+})
+_PACK_CONFIDENTIAL_ENTITY_TYPES: frozenset[str] = frozenset({"email", "quoted_segment"})
+_PACK_UNTRUSTED_TIERS: frozenset[str] = frozenset({"external_untrusted", "promo_quarantine", "unverified_quote"})
+
+
+def _scan_content_for_pack_leaks(content: str) -> Optional[str]:
+    text = str(content or "")
+    for label, pat in _PACK_CONTENT_LEAK_PATTERNS:
+        if pat.search(text):
+            return label
+    return None
+
+
+def _is_confidential_or_email_item(meta: Mapping[str, Any]) -> bool:
+    if not isinstance(meta, Mapping):
+        return False
+    etype = str(meta.get("entity_type") or "").strip().lower()
+    if etype in _PACK_CONFIDENTIAL_ENTITY_TYPES:
+        return True
+    tier = str(meta.get("trust_tier") or "").strip().lower()
+    if tier in _PACK_UNTRUSTED_TIERS:
+        return True
+    if meta.get("bcc_local_only"):
+        return True
+    raw_t = meta.get("tags") if isinstance(meta.get("tags"), list) else []
+    for t in raw_t:
+        if _strip_ctrl(str(t or "")).lstrip("#").lower() in _PACK_CONFIDENTIAL_TAGS:
+            return True
+    return False
+
+
 def _extract_sanitized_pack_snapshot(
     store: Any,
     *,
     namespace: str,
     pack_name: str,
     allow_plaintext_export: bool = False,
+    allow_confidential_items: bool = False,
+    allow_unredacted_content: bool = False,
     include_experience: bool = False,
     include_working_states: bool = False,
     exclude_superseded: bool = False,
@@ -1170,6 +1214,15 @@ def _extract_sanitized_pack_snapshot(
         if exclude_superseded and orig_id in superseded_targets:
             continue
         raw_meta = it.get("metadata") if isinstance(it.get("metadata"), Mapping) else {}
+        if not allow_confidential_items and _is_confidential_or_email_item(raw_meta):
+            continue
+        if not allow_unredacted_content:
+            leak_hit = _scan_content_for_pack_leaks(content)
+            if leak_hit is not None:
+                raise PackSecurityError(
+                    f"Refusing to pack item {orig_id!r}: detected sensitive content ({leak_hit}); "
+                    "redact or exclude it first (or pass allow_unredacted_content=True if explicitly cleared)"
+                )
         if exclude_external_packs and str(raw_meta.get("source_pack") or "").strip():
             continue
         if norm_doc_types_set:
@@ -1230,6 +1283,8 @@ def _extract_sanitized_pack_snapshot(
             topic = _strip_ctrl(str(ws.get("topic") or ""))[:128]
             if not topic or _SENSITIVE_VALUE_RE.search(topic):
                 continue
+            if not allow_confidential_items and topic.lower().startswith("thread:"):
+                continue
             raw_sum = str(ws.get("summary_markdown") or "")
             if raw_sum.startswith(_ENC_PREFIX):
                 raise PackSecurityError("Refusing to pack encrypted working_state ciphertext (ENC_V1:)")
@@ -1238,8 +1293,17 @@ def _extract_sanitized_pack_snapshot(
                 summary = f"Topic checkpoint ({topic[:64]})"
             summary = summary or f"Topic checkpoint ({topic[:64]})"
             clean_ws = _sanitize_working_state_payload(ws.get("working_state"))
+            if not allow_unredacted_content:
+                ws_blob = f"{topic}\n{summary}\n{json.dumps(clean_ws, ensure_ascii=False)}"
+                ws_leak = _scan_content_for_pack_leaks(ws_blob)
+                if ws_leak is not None:
+                    raise PackSecurityError(
+                        f"Refusing to pack working_state {topic!r}: detected sensitive content ({ws_leak})"
+                    )
             raw_eids = ws.get("evidence_ids") if isinstance(ws.get("evidence_ids"), list) else []
             mapped_eids = [str(e) for e in raw_eids if isinstance(e, str) and e in valid_ids]
+            if not allow_confidential_items and raw_eids and not mapped_eids:
+                continue
             clean_working_states.append(
                 {
                     "topic": topic,
@@ -1274,6 +1338,8 @@ def _write_clean_sqlite_pack(
     pack_name: str,
     access_mode: str = "read_write",
     allow_plaintext_export: bool = False,
+    allow_confidential_items: bool = False,
+    allow_unredacted_content: bool = False,
     include_experience: bool = False,
     include_working_states: bool = False,
     exclude_superseded: bool = False,
@@ -1289,6 +1355,8 @@ def _write_clean_sqlite_pack(
         namespace=namespace,
         pack_name=pack_name,
         allow_plaintext_export=allow_plaintext_export,
+        allow_confidential_items=allow_confidential_items,
+        allow_unredacted_content=allow_unredacted_content,
         include_experience=include_experience,
         include_working_states=include_working_states,
         exclude_superseded=exclude_superseded,
@@ -1416,6 +1484,8 @@ def _write_clean_json_bundle_pack(
     namespace: str,
     pack_name: str,
     allow_plaintext_export: bool = False,
+    allow_confidential_items: bool = False,
+    allow_unredacted_content: bool = False,
     include_experience: bool = False,
     include_working_states: bool = False,
     exclude_superseded: bool = False,
@@ -1431,6 +1501,8 @@ def _write_clean_json_bundle_pack(
         namespace=namespace,
         pack_name=pack_name,
         allow_plaintext_export=allow_plaintext_export,
+        allow_confidential_items=allow_confidential_items,
+        allow_unredacted_content=allow_unredacted_content,
         include_experience=include_experience,
         include_working_states=include_working_states,
         exclude_superseded=exclude_superseded,
@@ -1538,6 +1610,9 @@ def create_knowledge_pack(
     allow_prompt: bool = False,
     force_reexport: bool = False,
     allow_plaintext_export: bool = False,
+    allow_personal_db: bool = False,
+    allow_confidential_items: bool = False,
+    allow_unredacted_content: bool = False,
     with_readme: bool = True,
     include_experience: bool = False,
     include_working_states: bool = False,
@@ -1550,13 +1625,35 @@ def create_knowledge_pack(
     """Create a verifiable, shareable Mories Lite Knowledge Pack directory (`manifest.json` + artifact).
 
     Safe-by-default:
+      - Refuses accidental packaging directly from `personal.db` unless `allow_personal_db=True`.
       - Refuses accidental re-packaging from a `read_only` store unless `force_reexport=True`.
-      - Excludes private items, revoked/purged records, `experience` logs, and `working_state`
-        checkpoints unless explicitly opted in.
+      - Excludes private items, confidential/email items, revoked/purged records, `experience` logs,
+        and `working_state` checkpoints unless explicitly opted in, and fails closed on secrets/PII/Bcc in content.
       - Optional AEAD transit/hosting encryption (`encrypt=True`, `mories-lite[crypto]`) produces
         `pack.db.enc` / `pack.bundle.json.enc` with AAD binding manifest fields (note: `manifest.json`
         and `README.md` remain plaintext metadata).
     """
+    src_db_path = getattr(store, "db_path", None)
+    if src_db_path is not None and not allow_personal_db:
+        src_p = Path(src_db_path)
+        is_personal_role = src_p.name.lower() in ("personal.db", "mories_lite.db")
+        if not is_personal_role and src_p.is_file():
+            try:
+                q_p = urllib.parse.quote(str(src_p.resolve()), safe="/:")
+                rcon = sqlite3.connect(f"file:{q_p}?mode=ro", uri=True, timeout=1.0)
+                try:
+                    rr = rcon.execute("SELECT v FROM lite_meta WHERE k = 'store_role'").fetchone()
+                    if rr is not None and str(rr[0]).strip().lower() == "personal":
+                        is_personal_role = True
+                finally:
+                    rcon.close()
+            except sqlite3.Error:
+                pass
+        if is_personal_role:
+            raise PackSecurityError(
+                "Refusing to create a shareable Knowledge Pack directly from personal.db "
+                "(copy curated shareable items into a dedicated project DB first, or pass allow_personal_db=True)"
+            )
     if getattr(store, "read_only", False) and not force_reexport:
         raise PackSecurityError(
             "Refusing to re-export from a read-only shared knowledge pack DB "
@@ -1639,6 +1736,8 @@ def create_knowledge_pack(
             pack_name=pack_norm,
             access_mode=eff_access,
             allow_plaintext_export=allow_plaintext_export,
+            allow_confidential_items=allow_confidential_items,
+            allow_unredacted_content=allow_unredacted_content,
             include_experience=include_experience,
             include_working_states=include_working_states,
             exclude_superseded=exclude_superseded,
@@ -1657,6 +1756,8 @@ def create_knowledge_pack(
             namespace=ns,
             pack_name=pack_norm,
             allow_plaintext_export=allow_plaintext_export,
+            allow_confidential_items=allow_confidential_items,
+            allow_unredacted_content=allow_unredacted_content,
             include_experience=include_experience,
             include_working_states=include_working_states,
             exclude_superseded=exclude_superseded,

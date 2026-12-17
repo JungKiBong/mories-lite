@@ -2,6 +2,19 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.9.8] - 2026-12-17
+### Privacy-First 0-LLM Email Graph Pipeline, Cloud-LLM MCP Firewall, Fail-Closed KEK & Domain-Sharded Service Sample
+- **Cloud-LLM MCP Firewall & Core Security Hardening (`mcp_server.py`, `web_ui.py`, `store.py`, `pack.py`, `projects.py`, `cli.py`)**:
+  - Added `MORIES_LITE_ALLOWED_PROJECTS` comma-separated MCP project allowlist (enforced across `list_projects`, `switch_project`, per-call `project=...`, and embedded `web_ui.py`; rejects combining with `MORIES_LITE_DB_PATH` fail-closed; completely hides private/email vaults from cloud LLMs).
+  - Added `MORIES_LITE_MCP_DISABLE_EXPORT=1` blocking both `mories_lite_export` and `wiki_export` over MCP.
+  - Added `mories-lite kek-init --out <path>` (atomic `0o600` temp + `os.replace`), single-fd `O_NOFOLLOW`/`fstat(S_ISREG)` `MORIES_LITE_KEK_FILE` loader, and persisted `lite_meta.require_kek='1'` (plus `_db_has_kek_wrapped_deks` & `_unwrap_dek_bytes` fail-closed guards).
+  - Hardened `pack create` to refuse `personal.db` / `mories_lite.db` / `store_role='personal'`, auto-exclude email/confidential/untrusted items and `thread:` `working_state`s, and fail closed on secrets/JWT/DB-URI/RRN/card/Bcc leaks in content or `working_state`. Hardened `promote_item_to_personal` to reject untrusted origins and strip `bcc_local_only`.
+- **Storage-Agnostic 0-LLM Email Graph & Privacy Pipeline (`mail_pipeline.py`, `cli.py`, `examples/mail_adapter/`)**:
+  - Added pure-stdlib 3-stage pipeline (`Source Adapter -> process_mail_batch(IR) -> MailSink(LiteMailSink / Full-ready IR)`) supporting `mories.mail_message.v1` JSONL `stdin` pipes (`--from-jsonl -`, zero disk temp files for encrypted corporate mail readers) plus hardened `.eml`, `.mbox`, and `Maildir` parsers (bounded depth/parts/bytes/messages, safe HTML→text stripping scripts & tracking pixels).
+  - Includes JWZ/RFC 5256 threading, Korean+English quoted/forwarded body decomposition (delta-only storage), inverted-index 5-gram shingle containment matching for headerless forwards, 2-axis rule classification (`Scope x Intent`), RFC 8601 fail-closed `trust_tier` Anti-IPI/Anti-Spoofing gate (blocking untrusted `SUPERSEDES` and `working_state` poisoning), `Bcc` isolation (`bcc_local_only`), PII/secret redaction, opaque `subject_id` hashing, and 0-LLM `mories-lite mail-digest`.
+- **Domain-Sharded Multi-Agent Service Sample & Docs (`examples/domain_service/`, `README*.md`, `docs/USER_GUIDE*.md`, `SKILL.md`)**:
+  - Added runnable read-mostly domain-sharded service sample (`server.py` + 3 SHA-256-verified sample packs: `hr-policy`, `security-policy`, `approval-flow`), Personal vs Lite Service vs Mories Full enterprise guides, and updated `SKILL.md` with the email adapter & firewall protocol.
+
 ## [0.9.7] - 2026-12-17
 ### Bi-Temporal Knowledge Pack In-Place Upgrade (`--upgrade`), Revision History (`pack history`) & Rollback Backups
 - **In-place bi-temporal pack upgrades (`pack.py`, `cli.py`)**:

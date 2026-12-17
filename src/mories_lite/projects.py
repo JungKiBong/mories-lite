@@ -312,6 +312,8 @@ def init_project(
     bind_dir: Optional[str | Path] = None,
     crypto_enabled: bool = False,
     kek_bytes: Optional[bytes] = None,
+    kek_file: Optional[str | Path] = None,
+    require_kek: bool = False,
 ) -> Dict[str, Any]:
     """Explicitly initialize an isolated SQLite WAL database for `slug` (or 'personal')."""
     clean = validate_project_slug(slug, allow_personal=True)
@@ -329,6 +331,8 @@ def init_project(
         db_path=target,
         crypto_enabled=crypto_enabled,
         kek_bytes=kek_bytes,
+        kek_file=kek_file,
+        require_kek=require_kek,
         local_ml_mode="off",
     )
     try:
@@ -343,6 +347,7 @@ def init_project(
         "project": clean,
         "db_path": str(target),
         "crypto_enabled": st["crypto_enabled"],
+        "kek_wrapping_enabled": st["kek_wrapping_enabled"],
         "fts5_enabled": st["fts5_enabled"],
         "binding": bound_info,
     }
@@ -577,12 +582,15 @@ def promote_item_to_personal(
     namespace: str = "default",
     viewer_agent_id: Optional[str] = None,
     allow_private: bool = False,
+    allow_untrusted: bool = False,
 ) -> Dict[str, Any]:
     """Explicit single-user idempotent copy of one active fact/decision from a project DB to personal.db.
 
     Security invariants:
       - Fails closed on `crypto_enabled=True -> False` confidentiality downgrade.
       - Rejects `agent_private` / `conversation_private` unless `allow_private=True`.
+      - Rejects untrusted email/quote origins (`external_untrusted`, `promo_quarantine`, `unverified_quote`)
+        unless `allow_untrusted=True`, and strips local-only `bcc_local_only` metadata.
       - Preserves `subject_id` and records provenance metadata (`promoted_from_project`,
         `promoted_from_item_id`, `promoted_from_sha256`).
       - Idempotent via deterministic `request_id = f"promote:{from_project}:{item_id}"`.
@@ -614,6 +622,12 @@ def promote_item_to_personal(
             f"Refusing to promote non-shared item (visibility={vis!r}); pass allow_private=True to override"
         )
     src_meta = dict(item.get("metadata") or {}) if isinstance(item.get("metadata"), Mapping) else {}
+    tier = str(src_meta.get("trust_tier") or "").strip().lower()
+    if tier in ("external_untrusted", "promo_quarantine", "unverified_quote") and not allow_untrusted:
+        raise PersonalLiteValidationError(
+            f"Refusing to promote untrusted-origin item (trust_tier={tier!r}); pass allow_untrusted=True to override"
+        )
+    src_meta.pop("bcc_local_only", None)
     src_meta.update({
         "promoted_from_project": clean_proj,
         "promoted_from_item_id": str(item["item_id"]),

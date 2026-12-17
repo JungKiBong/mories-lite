@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.9.7"
+LITE_ENGINE_VERSION = "0.9.8"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -255,6 +255,129 @@ def _chmod_0600_best_effort(path: Path) -> None:
             os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def _load_kek_from_file(raw_path: str | Path) -> bytes:
+    """Safely load a 32-byte AES-256 KEK (raw 32B or base64-encoded 32B) via single-fd O_NOFOLLOW."""
+    import stat as _stat
+
+    s = str(raw_path or "").strip()
+    if not s or "\x00" in s or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise PersonalLiteValidationError("MORIES_LITE_KEK_FILE contains invalid path characters")
+    p = Path(s).expanduser()
+    if ".." in p.parts:
+        raise PersonalLiteValidationError("MORIES_LITE_KEK_FILE must not contain '..' traversal segments")
+    if p.is_symlink():
+        raise PersonalLiteValidationError("MORIES_LITE_KEK_FILE must not be a symlink")
+    for anc in p.parents:
+        if str(anc) in _OS_SYSTEM_ROOT_SYMLINKS:
+            continue
+        if anc.is_symlink():
+            raise PersonalLiteValidationError(f"MORIES_LITE_KEK_FILE ancestor must not be a symlink: {anc}")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(str(p), flags)
+    except FileNotFoundError:
+        raise PersonalLiteValidationError(f"MORIES_LITE_KEK_FILE not found: {p}") from None
+    except OSError as exc:
+        raise PersonalLiteValidationError(f"MORIES_LITE_KEK_FILE rejected (symlink or unreadable): {p}") from exc
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise PersonalLiteValidationError(f"MORIES_LITE_KEK_FILE must be a regular file: {p}")
+        if os.name == "posix" and (st.st_mode & 0o077):
+            raise PersonalLiteValidationError(
+                f"MORIES_LITE_KEK_FILE {p} has overly permissive permissions "
+                f"(mode {oct(st.st_mode & 0o777)}; run `chmod 600`)"
+            )
+        if st.st_size > 256:
+            raise PersonalLiteValidationError("MORIES_LITE_KEK_FILE exceeds maximum size (256 bytes)")
+        raw = os.read(fd, 257)
+    finally:
+        os.close(fd)
+    if len(raw) > 256:
+        raise PersonalLiteValidationError("MORIES_LITE_KEK_FILE exceeds maximum size (256 bytes)")
+    if len(raw) == 32:
+        return raw
+    try:
+        txt = raw.decode("ascii", errors="strict").strip()
+        decoded = base64.b64decode(txt.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise PersonalLiteValidationError("MORIES_LITE_KEK_FILE must contain 32 raw bytes or valid base64") from exc
+    if len(decoded) != 32:
+        raise PersonalLiteValidationError("MORIES_LITE_KEK_FILE must decode to exactly 32 bytes (AES-256)")
+    return decoded
+
+
+def generate_kek_file(out_path: str | Path, *, overwrite: bool = False) -> Dict[str, Any]:
+    """Atomically generate a random 32-byte AES-256 KEK stored as base64 in a 0600 non-symlink file."""
+    import tempfile as _tempfile
+
+    s = str(out_path or "").strip()
+    if not s or "\x00" in s or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise PersonalLiteValidationError("KEK output path contains invalid characters")
+    p = Path(s).expanduser()
+    if ".." in p.parts:
+        raise PersonalLiteValidationError("KEK output path must not contain '..'")
+    if p.is_symlink():
+        raise PersonalLiteValidationError("KEK output path must not be a symlink")
+    for anc in p.parents:
+        if str(anc) in _OS_SYSTEM_ROOT_SYMLINKS:
+            continue
+        if anc.is_symlink():
+            raise PersonalLiteValidationError(f"KEK output ancestor must not be a symlink: {anc}")
+    if p.exists() and not overwrite:
+        raise PersonalLiteValidationError(f"KEK file already exists: {p} (pass overwrite=True to replace)")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    key_b64 = (base64.b64encode(secrets.token_bytes(32)).decode("ascii") + "\n").encode("ascii")
+    if overwrite:
+        # Atomic 0600 temp file + replace eliminates any world-readable overwrite window
+        fd, tmp_name = _tempfile.mkstemp(prefix=".mories_kek_", suffix=".tmp", dir=str(p.parent))
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            os.write(fd, key_b64)
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            if p.is_symlink():
+                raise PersonalLiteValidationError("KEK output path must not be a symlink")
+            os.replace(tmp_name, p)
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    else:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(p), flags, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            os.write(fd, key_b64)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    _chmod_0600_best_effort(p)
+    return {
+        "ok": True,
+        "kek_file": str(p.resolve()),
+        "algorithm": "aes-256-gcm-kek",
+        "key_bytes": 32,
+        "permissions": "0600",
+    }
 
 
 def _validate_working_state_local(value: Any) -> Optional[Dict[str, Any]]:
@@ -857,6 +980,8 @@ class MoriesPersonalLiteEngine:
         *,
         crypto_enabled: bool = False,
         kek_bytes: Optional[bytes] = None,
+        kek_file: Optional[str | Path] = None,
+        require_kek: bool = False,
         embedding_base_url: Optional[str] = None,
         embedding_model: str = "BAAI/bge-m3",
         embedding_api_key: Optional[str] = None,
@@ -881,6 +1006,7 @@ class MoriesPersonalLiteEngine:
             resolved_kek = bytes(kek_bytes)
         else:
             env_kek = os.environ.get("MORIES_LITE_KEK_B64", "").strip()
+            eff_kek_file = str(kek_file or "").strip() or os.environ.get("MORIES_LITE_KEK_FILE", "").strip()
             if env_kek:
                 try:
                     raw_kek = base64.b64decode(env_kek.encode("ascii"), validate=True)
@@ -889,9 +1015,19 @@ class MoriesPersonalLiteEngine:
                 if len(raw_kek) != 32:
                     raise PersonalLiteValidationError("MORIES_LITE_KEK_B64 must decode to exactly 32 bytes")
                 resolved_kek = raw_kek
+            elif eff_kek_file:
+                resolved_kek = _load_kek_from_file(eff_kek_file)
         if resolved_kek is not None and not self.crypto_enabled:
             raise PersonalLiteValidationError(
-                "kek_bytes / MORIES_LITE_KEK_B64 requires crypto_enabled=True (refusing plaintext DB with KEK)"
+                "kek_bytes / MORIES_LITE_KEK_B64 / MORIES_LITE_KEK_FILE requires crypto_enabled=True "
+                "(refusing plaintext DB with KEK)"
+            )
+        env_req_kek = os.environ.get("MORIES_LITE_REQUIRE_KEK", "0").strip().lower() in ("1", "true", "yes")
+        self.require_kek = bool(require_kek) or env_req_kek
+        if self.crypto_enabled and resolved_kek is None and self.require_kek:
+            raise PersonalLiteValidationError(
+                "crypto_enabled=True with require_kek=True requires kek_bytes, MORIES_LITE_KEK_B64, "
+                "or MORIES_LITE_KEK_FILE (refusing plaintext DEK storage inside DB)"
             )
         self._kek_bytes: Optional[bytes] = resolved_kek
         self.embedding_base_url = _validate_loopback_url(
@@ -1321,6 +1457,31 @@ class MoriesPersonalLiteEngine:
                         f"DB crypto_enabled mode mismatch (db={mode_row['v']!r}, requested={desired!r}); "
                         "refusing silent mode switch fail-closed"
                     )
+                if self.db_path.name.lower() in ("personal.db", "mories_lite.db"):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO lite_meta(k, v) VALUES ('store_role', 'personal')"
+                    )
+                rk_row = conn.execute(
+                    "SELECT v FROM lite_meta WHERE k = 'require_kek'"
+                ).fetchone()
+                if rk_row is not None and str(rk_row["v"]).strip().lower() in ("1", "true", "yes"):
+                    self.require_kek = True
+                    if self.crypto_enabled and self._kek_bytes is None:
+                        raise PersonalLiteError(
+                            "DB requires external KEK (lite_meta.require_kek=1); "
+                            "supply kek_bytes, MORIES_LITE_KEK_B64, or MORIES_LITE_KEK_FILE"
+                        )
+                elif self.crypto_enabled and self.require_kek:
+                    conn.execute(
+                        "INSERT INTO lite_meta(k, v) VALUES ('require_kek', '1') "
+                        "ON CONFLICT(k) DO UPDATE SET v = '1'"
+                    )
+                self._db_has_kek_wrapped_deks = False
+                if self.crypto_enabled:
+                    has_kek_row = conn.execute(
+                        "SELECT 1 FROM lite_deks WHERE substr(key_bytes, 1, 5) = CAST('KEK1:' AS BLOB) LIMIT 1"
+                    ).fetchone()
+                    self._db_has_kek_wrapped_deks = (has_kek_row is not None) or (self._kek_bytes is not None)
                 self._read_only_flag_locked(conn)
 
                 # Built-in SQLite FTS5 index (strictly disabled in crypto_enabled=True mode to prevent plaintext leaks)
@@ -1375,6 +1536,11 @@ class MoriesPersonalLiteEngine:
     # ------------------------------------------------------------------
     def _wrap_dek_bytes(self, dek_id: str, raw_key: bytes) -> bytes:
         if self._kek_bytes is None:
+            if self.require_kek or getattr(self, "_db_has_kek_wrapped_deks", False):
+                raise PersonalLiteError(
+                    f"Refusing to store unwrapped plaintext DEK {dek_id} in a KEK-protected DB; "
+                    "supply kek_bytes, MORIES_LITE_KEK_B64, or MORIES_LITE_KEK_FILE"
+                )
             return raw_key
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -1398,6 +1564,10 @@ class MoriesPersonalLiteEngine:
                 return AESGCM(self._kek_bytes).decrypt(nonce, ct, f"dek-wrap:{dek_id}".encode("utf-8"))
             except Exception as exc:
                 raise PersonalLiteError(f"KEK failed to unwrap DEK {dek_id}") from exc
+        if self.require_kek:
+            raise PersonalLiteError(
+                f"Unwrapped plaintext DEK {dek_id} rejected in require_kek=True mode"
+            )
         return stored_bytes
 
     def _ensure_dek(self, conn: sqlite3.Connection, *, scope_type: str, scope_ref: str) -> Tuple[str, bytes]:

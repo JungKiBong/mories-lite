@@ -3012,17 +3012,34 @@ class MoriesLiteUIServer(ThreadingHTTPServer):
         self._ui_last_activity = time.monotonic()
 
     def _allowed_projects_catalog(self) -> List[Dict[str, Any]]:
+        raw_allow = os.environ.get("MORIES_LITE_ALLOWED_PROJECTS", "").strip()
+        allowed_set: Optional[set[str]] = None
+        if raw_allow:
+            allowed_set = {
+                validate_project_slug(tok.strip(), allow_personal=True)
+                for tok in raw_allow.split(",")
+                if tok.strip()
+            }
+            if not allowed_set:
+                raise PersonalLiteValidationError(
+                    "MORIES_LITE_ALLOWED_PROJECTS is set but contains no valid project slugs"
+                )
         if self._ui_pinned_db_path is not None:
+            if allowed_set is not None:
+                raise PersonalLiteValidationError(
+                    "Pinned db_path cannot be combined with MORIES_LITE_ALLOWED_PROJECTS"
+                )
             return [{"slug": self._ui_default_project or "pinned", "db_path": str(self._ui_pinned_db_path), "is_default": True}]
         out: List[Dict[str, Any]] = []
         default_slug = self._ui_default_project or "personal"
-        pers_path, _, _ = resolve_db_path(project="personal", home=self._ui_home)
-        if pers_path.is_file() and not pers_path.is_symlink():
-            out.append({"slug": "personal", "db_path": str(pers_path), "is_default": default_slug == "personal"})
-        else:
-            legacy_pers = resolve_lite_home(self._ui_home) / "mories_lite.db"
-            if legacy_pers.is_file() and not legacy_pers.is_symlink():
-                out.append({"slug": "personal", "db_path": str(legacy_pers), "is_default": default_slug == "personal"})
+        if allowed_set is None or "personal" in allowed_set:
+            pers_path, _, _ = resolve_db_path(project="personal", home=self._ui_home)
+            if pers_path.is_file() and not pers_path.is_symlink():
+                out.append({"slug": "personal", "db_path": str(pers_path), "is_default": default_slug == "personal"})
+            else:
+                legacy_pers = resolve_lite_home(self._ui_home) / "mories_lite.db"
+                if legacy_pers.is_file() and not legacy_pers.is_symlink():
+                    out.append({"slug": "personal", "db_path": str(legacy_pers), "is_default": default_slug == "personal"})
         proj_info = list_projects(home=self._ui_home)
         proj_list = proj_info.get("projects") if isinstance(proj_info, Mapping) else proj_info
         for p in (proj_list or ()):
@@ -3030,6 +3047,8 @@ class MoriesLiteUIServer(ThreadingHTTPServer):
                 continue
             slug = str(p.get("project") or p.get("slug") or "")
             if slug and slug != "personal" and not slug.startswith("legacy:"):
+                if allowed_set is not None and slug not in allowed_set:
+                    continue
                 out.append({
                     "slug": slug,
                     "db_path": str(p.get("db_path") or ""),

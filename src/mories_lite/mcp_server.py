@@ -16,7 +16,7 @@ from fastmcp import FastMCP
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.9.7"
+__version__ = "0.9.8"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
@@ -43,6 +43,36 @@ def _is_project_switching_locked() -> bool:
     if os.environ.get("MORIES_LITE_DB_PATH", "").strip():
         return True
     return os.environ.get("MORIES_LITE_LOCK_PROJECT", "0").strip().lower() in ("1", "true", "yes")
+
+
+def _allowed_projects_from_env() -> Optional[frozenset[str]]:
+    """Optional comma-separated MCP project allowlist (`MORIES_LITE_ALLOWED_PROJECTS`).
+
+    When set, non-allowlisted DBs (e.g. personal/email vaults) are completely hidden from
+    `list_projects` and fail closed on `switch_project` or per-call `project=...` access.
+    """
+    raw = os.environ.get("MORIES_LITE_ALLOWED_PROJECTS", "")
+    if not raw or not raw.strip():
+        return None
+    allowed: List[str] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        allowed.append(_PROJ_MOD.validate_project_slug(tok, allow_personal=True))
+    if not allowed:
+        raise _LITE_MOD.PersonalLiteValidationError(
+            "MORIES_LITE_ALLOWED_PROJECTS is set but contains no valid project slugs"
+        )
+    return frozenset(allowed)
+
+
+def _enforce_project_allowed(slug: str) -> None:
+    allowed = _allowed_projects_from_env()
+    if allowed is not None and slug not in allowed:
+        raise _LITE_MOD.PersonalLiteValidationError(
+            f"Project {slug!r} is not permitted by MORIES_LITE_ALLOWED_PROJECTS"
+        )
 
 
 def get_active_project() -> Optional[str]:
@@ -210,6 +240,10 @@ def _acquire_engine_locked(project: Optional[str] = None) -> Tuple[str, Any, Dic
     eff_project = project
     switched_source = False
     pinned_db_env = os.environ.get("MORIES_LITE_DB_PATH", "").strip()
+    if pinned_db_env and _allowed_projects_from_env() is not None:
+        raise _LITE_MOD.PersonalLiteValidationError(
+            "MORIES_LITE_DB_PATH cannot be combined with MORIES_LITE_ALLOWED_PROJECTS (fail-closed)"
+        )
     locked_env = os.environ.get("MORIES_LITE_LOCK_PROJECT", "0").strip().lower() in ("1", "true", "yes")
     if eff_project is not None and str(eff_project).strip():
         if pinned_db_env:
@@ -229,6 +263,8 @@ def _acquire_engine_locked(project: Optional[str] = None) -> Tuple[str, Any, Dic
     target_path, proj_label, source = _PROJ_MOD.resolve_db_path(project=eff_project)
     if switched_source:
         source = "mcp:switch_project"
+    if not pinned_db_env:
+        _enforce_project_allowed(proj_label)
     if eff_project is not None and str(eff_project).strip():
         clean_proj = _PROJ_MOD.validate_project_slug(eff_project, allow_personal=True)
         if clean_proj != "personal" and not target_path.exists():
@@ -440,6 +476,10 @@ async def mories_lite_index(
         if act_low == "list_projects":
             def _do_list_projects() -> Dict[str, Any]:
                 if os.environ.get("MORIES_LITE_DB_PATH", "").strip():
+                    if _allowed_projects_from_env() is not None:
+                        raise _LITE_MOD.PersonalLiteValidationError(
+                            "MORIES_LITE_DB_PATH cannot be combined with MORIES_LITE_ALLOWED_PROJECTS (fail-closed)"
+                        )
                     pinned_path, pinned_slug, pinned_src = _PROJ_MOD.resolve_db_path(project=None)
                     summary = _PROJ_MOD._inspect_db_summary(pinned_path) if pinned_path.is_file() else {}
                     pinned_entry = {
@@ -471,6 +511,7 @@ async def mories_lite_index(
                         out_pin["ui_url"] = ui_u
                     return out_pin
                 cat = _PROJ_MOD.list_projects()
+                allowed_projs = _allowed_projects_from_env()
                 with _ENGINE_LOCK:
                     switched = _ACTIVE_PROJECT
                 if switched is not None and not _is_project_switching_locked():
@@ -478,10 +519,15 @@ async def mories_lite_index(
                     active_src = "mcp:switch_project"
                 else:
                     _, active_slug, active_src = _PROJ_MOD.resolve_db_path(project=None)
+                if allowed_projs is not None and active_slug not in allowed_projs:
+                    active_slug = ""
+                    active_src = "restricted"
                 public_projs: List[Dict[str, Any]] = []
                 for p in cat.get("projects") or []:
                     slug = str(p.get("project") or "")
                     if not slug or slug.startswith("legacy:"):
+                        continue
+                    if allowed_projs is not None and slug not in allowed_projs:
                         continue
                     public_projs.append(
                         {
@@ -506,6 +552,7 @@ async def mories_lite_index(
                     "active_project": active_slug,
                     "resolution_source": active_src,
                     "project_switching_locked": _is_project_switching_locked(),
+                    "allowed_projects_restricted": allowed_projs is not None,
                     "project_count": len(public_projs),
                     "projects": public_projs,
                 }
@@ -523,28 +570,33 @@ async def mories_lite_index(
                         "Runtime project switching is locked by MORIES_LITE_DB_PATH or MORIES_LITE_LOCK_PROJECT=1"
                     )
                 req = str(project or "").strip()
-                with _ENGINE_LOCK:
-                    prev_switched = _ACTIVE_PROJECT
-                if prev_switched is not None:
-                    prev_slug = prev_switched
-                else:
-                    _, prev_slug, _ = _PROJ_MOD.resolve_db_path(project=None)
+                allowed_projs = _allowed_projects_from_env()
                 if not req or req.lower() == "default":
-                    with _ENGINE_LOCK:
-                        _ACTIVE_PROJECT = None
-                    _, new_slug, new_src = _PROJ_MOD.resolve_db_path(project=None)
+                    _, default_slug, new_src = _PROJ_MOD.resolve_db_path(project=None)
+                    _enforce_project_allowed(default_slug)
+                    new_slug = default_slug
+                    next_active: Optional[str] = None
                 else:
                     clean_slug = _PROJ_MOD.validate_project_slug(req, allow_personal=True)
+                    _enforce_project_allowed(clean_slug)
                     target_db = _PROJ_MOD.project_db_path(clean_slug)
                     if clean_slug != "personal" and not target_db.is_file():
                         raise _LITE_MOD.PersonalLiteValidationError(
                             f"Project {clean_slug!r} is not initialized; run `mories-lite project init {clean_slug}` "
                             "or `mories-lite pack install <url> --as-project <slug>` first"
                         )
-                    with _ENGINE_LOCK:
-                        _ACTIVE_PROJECT = clean_slug
                     new_slug = clean_slug
                     new_src = "mcp:switch_project"
+                    next_active = clean_slug
+                with _ENGINE_LOCK:
+                    prev_switched = _ACTIVE_PROJECT
+                    _ACTIVE_PROJECT = next_active
+                if prev_switched is not None:
+                    prev_slug = prev_switched
+                else:
+                    _, prev_slug, _ = _PROJ_MOD.resolve_db_path(project=None)
+                if allowed_projs is not None and prev_slug not in allowed_projs:
+                    prev_slug = ""
                 summary_db = _PROJ_MOD.project_db_path(new_slug) if new_slug != "custom" else None
                 summary = _PROJ_MOD._inspect_db_summary(summary_db) if (summary_db is not None and summary_db.is_file()) else {}
                 out: Dict[str, Any] = {
@@ -582,6 +634,10 @@ async def mories_lite_index(
 
             return await asyncio.to_thread(_do_audit)
         if act_low == "wiki_export":
+            if os.environ.get("MORIES_LITE_MCP_DISABLE_EXPORT", "0").strip().lower() in ("1", "true", "yes"):
+                raise _LITE_MOD.PersonalLiteValidationError(
+                    "MCP bulk/wiki export is disabled by MORIES_LITE_MCP_DISABLE_EXPORT=1"
+                )
             if not out_dir:
                 return {"ok": False, "error": "validation_error", "detail": "out_dir is required for action='wiki_export'"}
             safe_out_dir = _resolve_mcp_wiki_export_dir(out_dir)
@@ -913,6 +969,10 @@ async def mories_lite_export(
         eff_viewer = _resolve_mcp_agent(viewer_agent_id, field_name="viewer_agent_id")
 
         def _export() -> Dict[str, Any]:
+            if os.environ.get("MORIES_LITE_MCP_DISABLE_EXPORT", "0").strip().lower() in ("1", "true", "yes"):
+                raise _LITE_MOD.PersonalLiteValidationError(
+                    "MCP bulk export is disabled by MORIES_LITE_MCP_DISABLE_EXPORT=1"
+                )
             with _borrow_engine(project=project) as (eng, _):
                 if eng.crypto_enabled and not _mcp_allow_plaintext_export():
                     raise _LITE_MOD.PersonalLiteValidationError(

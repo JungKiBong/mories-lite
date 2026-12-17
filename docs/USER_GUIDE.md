@@ -1,7 +1,7 @@
 # Mories Lite Complete User Guide (English)
 
 > **Audience**: AI coding agent users (Claude Code, Codex, Cursor), Obsidian / LLM-Wiki second-brain operators, and R&D / engineering knowledge maintainers  
-> **Version**: `v0.9.7` · **License**: Apache-2.0 · **Philosophy**: Zero Docker · Pure Python 3.10+ Stdlib (`dependencies = []`) · 0-LLM Maintenance · Local-First System of Record
+> **Version**: `v0.9.8` · **License**: Apache-2.0 · **Philosophy**: Zero Docker · Pure Python 3.10+ Stdlib (`dependencies = []`) · 0-LLM Maintenance · Local-First System of Record
 
 **[한국어 가이드 (Korean)](USER_GUIDE_KO.md)** · **[README (EN)](../README.md)** · **[Architecture](ARCHITECTURE.md)** · **[Agent Skill](../skills/mories-lite/SKILL.md)**
 
@@ -19,6 +19,7 @@
 9. [Sharing Knowledge Packs (Export, Read-Only & MLPK1 Encryption)](#9-sharing-knowledge-packs-export-read-only--mlpk1-encryption)
 10. [Local Read-Only Web UI Dashboard Guide](#10-local-read-only-web-ui-dashboard-guide)
 11. [Personal Use vs Building a Multi-Agent Service with Mories Lite (and When You Need Mories Full)](#11-personal-use-vs-building-a-multi-agent-service-with-mories-lite-and-when-you-need-mories-full)
+12. [Privacy-First 0-LLM Email Graph Vault & Cloud-LLM Firewall](#12-privacy-first-0-llm-email-graph-vault--cloud-llm-firewall)
 
 ---
 
@@ -493,3 +494,30 @@ To migrate any Mories Lite project DB into Mories Full with zero data loss:
 mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal --dry-run
 mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal
 ```
+
+---
+
+## 12. Privacy-First 0-LLM Email Graph Vault & Cloud-LLM Firewall
+
+To organize personal or corporate emails (including proprietary encrypted corporate formats) without sending raw emails to cloud LLMs or leaking plaintext files on disk:
+
+1. **Create an External `0600` KEK & Encrypted Vault**:
+   ```bash
+   mories-lite kek-init --out ~/.mories_keys/corp-mail.kek
+   mories-lite --crypto --kek-file ~/.mories_keys/corp-mail.kek --require-kek project init my-corp-mail
+   ```
+2. **Pipe Decrypted Emails Over RAM `stdin` (Zero Temp Files on Disk)**:
+   - Supports `mories.mail_message.v1` JSONL streams (`--from-jsonl -`, see [`examples/mail_adapter/corp_mail_adapter_template.py`](../examples/mail_adapter/corp_mail_adapter_template.py)) as well as `--from-eml`, `--from-mbox`, and `--from-maildir`.
+   - Performs 0-LLM JWZ threading, Korean/English quoted-chain decomposition (delta-only storage), inverted-index 5-gram shingle matching for headerless forwards, `Scope x Intent` classification, fail-closed `trust_tier` Anti-IPI/Anti-Spoofing `SUPERSEDES` gating, `Bcc` isolation (`bcc_local_only`), and PII/secret redaction.
+   ```bash
+   python examples/mail_adapter/corp_mail_adapter_template.py --demo | \
+     mories-lite --kek-file ~/.mories_keys/corp-mail.kek --require-kek \
+     mail-ingest --project my-corp-mail --from-jsonl - \
+     --me me@corp.internal --internal-domain corp.internal
+
+   # Local 0-LLM digest (prunes superseded notices, surfaces active requests & deadlines)
+   mories-lite --kek-file ~/.mories_keys/corp-mail.kek --require-kek \
+     mail-digest --project my-corp-mail --allow-plaintext-stdout
+   ```
+3. **Firewall Cloud LLMs (`MORIES_LITE_ALLOWED_PROJECTS`)**:
+   - In your cloud-LLM MCP config (Claude Code / OpenCode / Codex), set `MORIES_LITE_ALLOWED_PROJECTS="work-code,company-hr"` and `MORIES_LITE_MCP_DISABLE_EXPORT="1"` (and never pass `MORIES_LITE_KEK_FILE`). Private/email vaults are completely hidden from `list_projects`, `switch_project`, and embedded Web UI.

@@ -810,7 +810,7 @@ class GitHubWikiAdapter:
         hdrs = {
             "Accept": accept,
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "mories-lite-sync/0.9.7",
+            "User-Agent": "mories-lite-sync/0.9.8",
         }
         if self._token:
             hdrs["Authorization"] = f"Bearer {self._token}"
@@ -1075,7 +1075,7 @@ def build_s3_sigv4_headers(
             f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
             f"SignedHeaders={signed_headers}, Signature={signature}"
         ),
-        "User-Agent": "mories-lite-sync/0.9.7",
+        "User-Agent": "mories-lite-sync/0.9.8",
     }
     if session_token:
         out_headers["x-amz-security-token"] = session_token.strip()

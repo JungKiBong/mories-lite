@@ -38,6 +38,34 @@ from .lifecycle import (
     sanitize_untrusted_text,
 )
 from .local_ml import LocalEmbeddedConformalCertifier, LocalEmbeddedEmbedder
+from .mail_pipeline import (
+    ALLOWED_MAIL_INTENTS,
+    ALLOWED_MAIL_SCOPES,
+    ALLOWED_TRUST_TIERS,
+    MAIL_GRAPH_BATCH_SCHEMA_VERSION,
+    MAIL_MESSAGE_SCHEMA_VERSION,
+    LiteMailSink,
+    MailGraphBatch,
+    MailMemoryEdge,
+    MailMemoryNode,
+    MailSink,
+    MailThreadState,
+    QuotedBlock,
+    RawMailMessage,
+    build_mail_digest,
+    classify_email,
+    html_to_safe_text,
+    ingest_mail_records,
+    iter_eml_mail_messages,
+    iter_jsonl_mail_messages,
+    iter_maildir_mail_messages,
+    iter_mbox_mail_messages,
+    normalize_mail_subject,
+    parse_rfc822_bytes,
+    process_mail_batch,
+    redact_mail_text,
+    split_email_body_and_quotes,
+)
 from .migration import (
     BUNDLE_SCHEMA_VERSION,
     export_bundle_to_file,
@@ -108,16 +136,44 @@ from .store import (
     PersonalLiteError,
     PersonalLiteKeyDestroyedError,
     PersonalLiteValidationError,
+    generate_kek_file,
 )
 from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.9.7"
+__version__ = "0.9.8"
 
 __all__ = [
     "ALLOWED_ACCESS_MODES",
+    "ALLOWED_MAIL_INTENTS",
+    "ALLOWED_MAIL_SCOPES",
+    "ALLOWED_TRUST_TIERS",
     "ALLOWED_UI_HOSTS",
+    "MAIL_GRAPH_BATCH_SCHEMA_VERSION",
+    "MAIL_MESSAGE_SCHEMA_VERSION",
+    "LiteMailSink",
+    "MailGraphBatch",
+    "MailMemoryEdge",
+    "MailMemoryNode",
+    "MailSink",
+    "MailThreadState",
+    "QuotedBlock",
+    "RawMailMessage",
+    "build_mail_digest",
+    "classify_email",
+    "generate_kek_file",
+    "html_to_safe_text",
+    "ingest_mail_records",
+    "iter_eml_mail_messages",
+    "iter_jsonl_mail_messages",
+    "iter_maildir_mail_messages",
+    "iter_mbox_mail_messages",
+    "normalize_mail_subject",
+    "parse_rfc822_bytes",
+    "process_mail_batch",
+    "redact_mail_text",
+    "split_email_body_and_quotes",
     "BUNDLE_SCHEMA_VERSION",
     "CALIBRATION_SCHEMA_VERSION",
     "DEFAULT_CONFORMAL_MODEL",

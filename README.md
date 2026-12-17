@@ -285,6 +285,15 @@ mories-lite audit --project my-app --auto-link [--nli]
 mories-lite hook register --name team-bus --event-types agent_handoff
 mories-lite calibrate --negatives ./domain_negatives.jsonl --out ~/.mories/lite/calibration.json
 mories-lite migrate --from-project my-app --to-full https://mories.internal --dry-run
+
+# Privacy-first 0-LLM email vault (`kek-init` + zero-temp-file JSONL stdin pipe + `mail-digest`)
+mories-lite kek-init --out ~/.mories_keys/corp-mail.kek
+mories-lite --crypto --kek-file ~/.mories_keys/corp-mail.kek --require-kek project init my-corp-mail
+python examples/mail_adapter/corp_mail_adapter_template.py --demo | \
+  mories-lite --kek-file ~/.mories_keys/corp-mail.kek --require-kek \
+  mail-ingest --project my-corp-mail --from-jsonl - --me me@corp.internal --internal-domain corp.internal
+mories-lite --kek-file ~/.mories_keys/corp-mail.kek --require-kek mail-digest --project my-corp-mail --allow-plaintext-stdout
+# Cloud-LLM MCP firewall: MORIES_LITE_ALLOWED_PROJECTS="work-code,company-hr" MORIES_LITE_MCP_DISABLE_EXPORT="1"
 ```
 </details>
 

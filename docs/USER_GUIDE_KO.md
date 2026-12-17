@@ -1,7 +1,7 @@
 # Mories Lite 종합 사용 가이드 (한국어)
 
 > **대상 독자**: Claude Code, Codex, Cursor 등 AI 코딩 에이전트 사용자, Obsidian / LLM-Wiki 세컨드 브레인 운영자, R&D·팀 지식 관리자  
-> **기준 버전**: `v0.9.7` · **라이선스**: Apache-2.0 · **핵심 철학**: Zero Docker · 순수 Python 표준 라이브러리(`dependencies = []`) · 0-LLM 유지비 · 로컬 우선 진실 원장
+> **기준 버전**: `v0.9.8` · **라이선스**: Apache-2.0 · **핵심 철학**: Zero Docker · 순수 Python 표준 라이브러리(`dependencies = []`) · 0-LLM 유지비 · 로컬 우선 진실 원장
 
 **[English User Guide](USER_GUIDE.md)** · **[README (KR)](../README_KO.md)** · **[Architecture](ARCHITECTURE.md)** · **[Agent Skill](../skills/mories-lite/SKILL.md)**
 
@@ -19,6 +19,7 @@
 9. [지식 공유 · Export · Import · 암호화 지식 팩](#9-지식-공유--export--import--암호화-지식-팩)
 10. [로컬 웹 UI 대시보드 기능 소개 및 사용법](#10-로컬-웹-ui-대시보드-기능-소개-및-사용법)
 11. [개인 사용 vs 멀티 에이전트 서비스 구축 (그리고 Mories Full이 필요한 경계)](#11-개인-사용-vs-멀티-에이전트-서비스-구축-그리고-mories-full이-필요한-경계)
+12. [프라이버시 우선 0-LLM 암호화 메일 파이프라인 & 클라우드 LLM 방화벽](#12-프라이버시-우선-0-llm-암호화-메일-파이프라인--클라우드-llm-방화벽)
 
 ---
 
@@ -506,3 +507,30 @@ Lite에서 시작해 규모가 커졌을 때도 데이터 손실 없이 Full로 
 mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal --dry-run
 mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal
 ```
+
+---
+
+## 12. 프라이버시 우선 0-LLM 암호화 메일 파이프라인 & 클라우드 LLM 방화벽
+
+개인·사내 메일(사내 독자 암호화 포맷 포함)을 외부 클라우드 LLM에 노출하지 않고 디스크 평문 유출까지 막으면서 정리·추적하는 권장 절차입니다:
+
+1. **외부 `0600` KEK 생성 & KEK 필수 암호화 DB 초기화**:
+   ```bash
+   mories-lite kek-init --out ~/.mories_keys/corp-mail.kek
+   mories-lite --crypto --kek-file ~/.mories_keys/corp-mail.kek --require-kek project init my-corp-mail
+   ```
+2. **디스크 임시 파일 0B `stdin` 파이프로 0-LLM 적재**:
+   - 사내 독자 복호화 스크립트가 `mories.mail_message.v1` JSONL을 `stdout`으로 흘리면 `--from-jsonl -`로 바로 받습니다(템플릿: [`examples/mail_adapter/corp_mail_adapter_template.py`](../examples/mail_adapter/corp_mail_adapter_template.py)). 표준 `--from-eml`, `--from-mbox`, `--from-maildir`도 지원합니다.
+   - 0-LLM으로 JWZ 스레드 복원, 한·영 인용문 분해(신규 본문 delta만 저장), 헤더 없는 전달 Shingle 추적, `Scope×Intent` 분류, 신뢰 등급(`trust_tier`) 기반 스푸핑/`SUPERSEDES` 차단, `Bcc` 격리(`bcc_local_only`), PII/토큰 자동 마스킹을 수행합니다.
+   ```bash
+   python examples/mail_adapter/corp_mail_adapter_template.py --demo | \
+     mories-lite --kek-file ~/.mories_keys/corp-mail.kek --require-kek \
+     mail-ingest --project my-corp-mail --from-jsonl - \
+     --me me@corp.internal --internal-domain corp.internal
+
+   # 0-LLM 로컬 다이제스트 조회 (구버전 공문 자동 프루닝, 활성 요청·기한 요약)
+   mories-lite --kek-file ~/.mories_keys/corp-mail.kek --require-kek \
+     mail-digest --project my-corp-mail --allow-plaintext-stdout
+   ```
+3. **클라우드 LLM 방화벽 (`MORIES_LITE_ALLOWED_PROJECTS`)**:
+   - Claude Code · OpenCode · Codex MCP 환경변수에 `MORIES_LITE_ALLOWED_PROJECTS="work-code,company-hr"` 및 `MORIES_LITE_MCP_DISABLE_EXPORT="1"`을 지정하고 KEK를 전달하지 않으면, 클라우드 LLM은 `list_projects`·`switch_project`·내장 웹 UI 어디에서도 개인/메일 DB를 볼 수 없습니다.

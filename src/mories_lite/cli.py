@@ -40,6 +40,14 @@ from .lifecycle import (
     render_setup_snippet,
 )
 from .local_ml import _resolve_hf_local_snapshot
+from .mail_pipeline import (
+    build_mail_digest,
+    ingest_mail_records,
+    iter_eml_mail_messages,
+    iter_jsonl_mail_messages,
+    iter_maildir_mail_messages,
+    iter_mbox_mail_messages,
+)
 from .migration import (
     export_bundle_to_file,
     import_bundle_into_lite,
@@ -83,7 +91,12 @@ from .projects import (
     unbind_directory,
     validate_project_slug,
 )
-from .store import MoriesPersonalLiteEngine, PersonalLiteError, PersonalLiteValidationError
+from .store import (
+    MoriesPersonalLiteEngine,
+    PersonalLiteError,
+    PersonalLiteValidationError,
+    generate_kek_file,
+)
 from .sources import (
     SourceSyncError,
     load_sources,
@@ -451,7 +464,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--project", default="", help="Named project store slug (e.g. 'personal' or 'my-app')")
     ap.add_argument("--home", default="", help="Mories Lite home directory (default: MORIES_LITE_HOME or ~/.mories/lite)")
     ap.add_argument("--crypto", action="store_true", help="Enable AES-256-GCM DEK crypto-shredding mode")
+    ap.add_argument("--kek-file", default="", help="0600 AES-256 KEK file for wrapping DEKs (or MORIES_LITE_KEK_FILE)")
+    ap.add_argument("--require-kek", action="store_true", help="Fail closed if crypto_enabled=True lacks an external KEK")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_kek = sub.add_parser("kek-init", help="Generate a 0600 32-byte AES-256 KEK file for encrypted local vaults")
+    p_kek.add_argument("--out", required=True, help="Destination path for the 0600 KEK file (store outside DB/repo)")
+    p_kek.add_argument("--overwrite", action="store_true", help="Overwrite existing KEK file")
 
     p_init = sub.add_parser("init", help="Initialize a local Mories Lite SQLite WAL database")
     p_init.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
@@ -790,6 +809,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ui.add_argument("--write-state", action="store_true", help=argparse.SUPPRESS)
 
     # 0-LLM Migration Pipeline & Offline Graph Interop (v0.7.0)
+    p_mi = sub.add_parser("mail-ingest", help="0-LLM privacy-first email graph ingest (JSONL stdin pipe, .eml, .mbox, or Maildir)")
+    p_mi.add_argument("--project", dest="cmd_project", default="", help="Target project slug (recommend dedicated --crypto DB)")
+    p_mi.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_mi_src = p_mi.add_mutually_exclusive_group(required=True)
+    p_mi_src.add_argument("--from-jsonl", default="", help="mories.mail_message.v1 JSONL path or '-' for stdin pipe (0 temp files)")
+    p_mi_src.add_argument("--from-eml", default="", help="Single .eml file or directory of .eml files")
+    p_mi_src.add_argument("--from-mbox", default="", help="Standard .mbox archive file")
+    p_mi_src.add_argument("--from-maildir", default="", help="Local Maildir directory")
+    p_mi.add_argument("--me", default="", help="Comma-separated user email addresses (for To/Cc/Bcc relevance)")
+    p_mi.add_argument("--internal-domain", default="", help="Comma-separated internal/work email domains (for Scope & trust_tier)")
+    p_mi.add_argument("--personal-email", default="", help="Comma-separated personal email addresses")
+    p_mi.add_argument("--min-relevance", type=float, default=0.25, help="Minimum relevance score R in [0,1] (default: 0.25)")
+    p_mi.add_argument("--include-promos", action="store_true", help="Include promo/newsletter emails (quarantined by default)")
+    p_mi.add_argument("--trusted-authserv-id", default="", help="Optional trusted local MTA authserv-id for RFC 822 Authentication-Results verification")
+    p_mi.add_argument("--allow-plaintext-mail", action="store_true", help="Explicitly permit ingesting emails into a non-encrypted SQLite DB")
+    p_mi.add_argument("--dry-run", action="store_true", help="Classify, thread, and preview graph without writing")
+
+    p_md = sub.add_parser("mail-digest", help="0-LLM local digest of ingested emails (requests, notices, invites, references)")
+    p_md.add_argument("--project", dest="cmd_project", default="", help="Target project slug")
+    p_md.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_md.add_argument("--scope", choices=("work_internal", "work_external", "personal"), default=None)
+    p_md.add_argument("--intent", choices=("notice", "request", "reference", "promo", "invite"), default=None)
+    p_md.add_argument("--min-relevance", type=float, default=0.0)
+    p_md.add_argument("--limit", type=int, default=25)
+    p_md.add_argument("--allow-plaintext-stdout", action="store_true", help="Explicitly permit decrypted digest stdout from crypto DB")
+
     p_iw = sub.add_parser("import-wiki", help="Idempotently migrate an Obsidian / LLM-Wiki / CLAUDE.md folder or file into Mories Lite (0-LLM)")
     p_iw.add_argument("--dir", dest="source_path", required=True, help="Source Markdown directory or single file")
     p_iw.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
@@ -1127,6 +1172,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     pass
         return 0
 
+    if args.cmd == "kek-init":
+        try:
+            res = generate_kek_file(args.out, overwrite=bool(args.overwrite))
+            _emit_json(res)
+            return 0
+        except (PersonalLiteError, PersonalLiteValidationError, ValueError) as exc:
+            _emit_json({"ok": False, "error": "kek_init_failed", "detail": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+
     if args.cmd == "project":
         if args.proj_cmd == "init":
             bind_dir = Path.cwd() if args.bind_cwd else None
@@ -1135,6 +1189,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 home=home_arg,
                 bind_dir=bind_dir,
                 crypto_enabled=bool(args.crypto),
+                kek_file=(args.kek_file or None),
+                require_kek=bool(args.require_kek),
             )
             _emit_json(res)
             return 0
@@ -1432,7 +1488,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             src_crypto = _resolve_crypto_flag(src_db, bool(args.crypto))
             with tempfile.TemporaryDirectory(prefix="mories_mig_") as td:
                 tmp_bundle = Path(td) / f"{src_slug}.bundle.json"
-                eng = MoriesPersonalLiteEngine(db_path=src_db, crypto_enabled=src_crypto, local_ml_mode="off")
+                eng = MoriesPersonalLiteEngine(
+                    db_path=src_db,
+                    crypto_enabled=src_crypto,
+                    kek_file=(args.kek_file or None),
+                    require_kek=bool(args.require_kek),
+                    local_ml_mode="off",
+                )
                 try:
                     export_bundle_to_file(
                         eng,
@@ -1471,10 +1533,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise PersonalLiteValidationError(f"Source project DB not found: {src_db}")
         pers_db = project_db_path("personal", home=home_arg)
         src_eng = MoriesPersonalLiteEngine(
-            db_path=src_db, crypto_enabled=_resolve_crypto_flag(src_db, bool(args.crypto)), local_ml_mode="off"
+            db_path=src_db,
+            crypto_enabled=_resolve_crypto_flag(src_db, bool(args.crypto)),
+            kek_file=(args.kek_file or None),
+            require_kek=bool(args.require_kek),
+            local_ml_mode="off",
         )
         pers_eng = MoriesPersonalLiteEngine(
-            db_path=pers_db, crypto_enabled=_resolve_crypto_flag(pers_db, bool(args.crypto)), local_ml_mode="off"
+            db_path=pers_db,
+            crypto_enabled=_resolve_crypto_flag(pers_db, bool(args.crypto)),
+            kek_file=(args.kek_file or None),
+            require_kek=bool(args.require_kek),
+            local_ml_mode="off",
         )
         try:
             res = promote_item_to_personal(
@@ -1763,6 +1833,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             os.environ["MORIES_LITE_PROJECT"] = eff_project
         if args.crypto:
             os.environ["MORIES_LITE_CRYPTO"] = "1"
+        if args.kek_file:
+            os.environ["MORIES_LITE_KEK_FILE"] = str(args.kek_file)
+        if args.require_kek:
+            os.environ["MORIES_LITE_REQUIRE_KEK"] = "1"
         if getattr(args, "with_ui", False):
             os.environ["MORIES_LITE_AUTO_UI"] = "1"
             os.environ["MORIES_LITE_UI_HOST"] = str(args.ui_host)
@@ -1792,7 +1866,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             except Exception as exc:
                 sync_report = {"ok": False, "error": str(exc)}
-        proj_eng = MoriesPersonalLiteEngine(db_path=db_path, crypto_enabled=crypto_enabled, local_ml_mode="off")
+        proj_eng = MoriesPersonalLiteEngine(
+            db_path=db_path,
+            crypto_enabled=crypto_enabled,
+            kek_file=(args.kek_file or None),
+            require_kek=bool(args.require_kek),
+            local_ml_mode="off",
+        )
         pers_eng: Optional[MoriesPersonalLiteEngine] = None
         try:
             pers_db = project_db_path("personal", home=home_arg)
@@ -1831,7 +1911,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "status" and getattr(args, "check_ml", False):
         local_ml_for_cmd = os.environ.get("MORIES_LITE_LOCAL_ML", "off").strip().lower() or "off"
 
-    store = MoriesPersonalLiteEngine(db_path=db_path, crypto_enabled=crypto_enabled, local_ml_mode=local_ml_for_cmd)
+    store = MoriesPersonalLiteEngine(
+        db_path=db_path,
+        crypto_enabled=crypto_enabled,
+        kek_file=(args.kek_file or None),
+        require_kek=bool(args.require_kek),
+        local_ml_mode=local_ml_for_cmd,
+    )
     try:
         if args.cmd == "show":
             try:
@@ -2196,6 +2282,77 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 namespace=args.namespace,
                 include_superseded=not bool(args.active_only),
                 allow_plaintext_export=bool(args.allow_plaintext_export),
+            )
+            _emit_json(res)
+            return 0
+        if args.cmd == "mail-ingest":
+            if not store.crypto_enabled and not bool(args.allow_plaintext_mail):
+                _emit_json(
+                    {
+                        "ok": False,
+                        "error": "plaintext_mail_blocked",
+                        "detail": "Refusing to ingest emails into a plaintext DB; initialize with `--crypto --kek-file <path> --require-kek` (or pass --allow-plaintext-mail to override)",
+                    },
+                    file=sys.stderr,
+                    indent=None,
+                )
+                return 2
+            me_list = [x.strip() for x in str(args.me).split(",") if x.strip()]
+            dom_list = [x.strip() for x in str(args.internal_domain).split(",") if x.strip()]
+            pers_list = [x.strip() for x in str(args.personal_email).split(",") if x.strip()]
+            trusted_authserv = str(args.trusted_authserv_id or "").strip() or None
+            if args.from_jsonl:
+                stream = iter_jsonl_mail_messages(args.from_jsonl)
+            elif args.from_eml:
+                stream = iter_eml_mail_messages(
+                    args.from_eml,
+                    trusted_authserv_id=trusted_authserv,
+                    internal_domains=dom_list or None,
+                )
+            elif args.from_mbox:
+                stream = iter_mbox_mail_messages(
+                    args.from_mbox,
+                    trusted_authserv_id=trusted_authserv,
+                    internal_domains=dom_list or None,
+                )
+            else:
+                stream = iter_maildir_mail_messages(
+                    args.from_maildir,
+                    trusted_authserv_id=trusted_authserv,
+                    internal_domains=dom_list or None,
+                )
+            res = ingest_mail_records(
+                store,
+                stream,
+                namespace=args.namespace,
+                my_emails=me_list or None,
+                internal_domains=dom_list or None,
+                personal_emails=pers_list or None,
+                min_relevance=float(args.min_relevance),
+                include_promos=bool(args.include_promos),
+                dry_run=bool(args.dry_run),
+            )
+            _emit_json(res)
+            return 0
+        if args.cmd == "mail-digest":
+            if store.crypto_enabled and not bool(args.allow_plaintext_stdout):
+                _emit_json(
+                    {
+                        "ok": False,
+                        "error": "plaintext_stdout_blocked",
+                        "detail": "Refusing decrypted mail-digest stdout from crypto_enabled=True DB without --allow-plaintext-stdout",
+                    },
+                    file=sys.stderr,
+                    indent=None,
+                )
+                return 2
+            res = build_mail_digest(
+                store,
+                namespace=args.namespace,
+                scope=args.scope,
+                intent=args.intent,
+                min_relevance=float(args.min_relevance),
+                limit=int(args.limit),
             )
             _emit_json(res)
             return 0
