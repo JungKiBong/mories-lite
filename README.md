@@ -11,7 +11,7 @@
 [![Zero Docker](https://img.shields.io/badge/Core-Zero_Docker_%C2%B7_Pure_Stdlib-059669)](#30-second-quickstart)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp--agent-skill-setup)
 
-**[English](https://github.com/JungKiBong/mories-lite/blob/main/README.md)** · **[한국어 (Korean)](https://github.com/JungKiBong/mories-lite/blob/main/README_KO.md)** · **[Changelog](https://github.com/JungKiBong/mories-lite/blob/main/CHANGELOG.md)** · **[Architecture](https://github.com/JungKiBong/mories-lite/blob/main/docs/ARCHITECTURE.md)** · **[Agent Skill](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)**
+**[English](https://github.com/JungKiBong/mories-lite/blob/main/README.md)** · **[한국어 (Korean)](https://github.com/JungKiBong/mories-lite/blob/main/README_KO.md)** · **[User Guide (EN)](https://github.com/JungKiBong/mories-lite/blob/main/docs/USER_GUIDE.md)** · **[사용 가이드 (KR)](https://github.com/JungKiBong/mories-lite/blob/main/docs/USER_GUIDE_KO.md)** · **[Changelog](https://github.com/JungKiBong/mories-lite/blob/main/CHANGELOG.md)** · **[Architecture](https://github.com/JungKiBong/mories-lite/blob/main/docs/ARCHITECTURE.md)** · **[Agent Skill](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md)**
 
 </div>
 
@@ -74,10 +74,16 @@ Your Obsidian / LLM-Wiki (.md / .txt)
 ```
 
 ```bash
+# One-off non-destructive migration
 mories-lite pipeline --from-wiki='./my-obsidian-vault' --profile='obsidian' --project='my-app' --dry-run
-mories-lite pipeline --from-wiki='./my-rd-md-notes' --profile='rd' --project='my-rd' --wiki-out='./clean-wiki'
+
+# Or register multiple local, GitHub, and S3/MinIO/R2 wikis for 0-LLM incremental auto-sync (`SUPERSEDES` on edit, `revoke` on delete)
+mories-lite source add my-vault  ~/Obsidian/Vault --profile obsidian --project my-app
+mories-lite source add team-wiki github://your-org/llm-wiki@main/docs --profile llm-wiki --project team-kb --token-file ~/.mories/lite/keys/gh.token
+mories-lite source add rd-bucket s3://rd-wiki/papers --endpoint https://minio.corp.internal:9000 --allow-private-endpoint --profile rd --project my-rd --creds-file ~/.mories/lite/keys/s3.creds
+mories-lite sync --all && mories-lite watch start --interval 30
 ```
-*(Note: `importers` parses `.md` and `.txt` files — for PDF/DOCX papers or patents, convert to Markdown first with tools like `markitdown`.)*
+*(Note: `importers` parses `.md` and `.txt` files — for PDF/DOCX papers or patents, convert to Markdown first with tools like `markitdown`. See the full [User Guide (EN)](https://github.com/JungKiBong/mories-lite/blob/main/docs/USER_GUIDE.md) / [사용 가이드 (KR)](https://github.com/JungKiBong/mories-lite/blob/main/docs/USER_GUIDE_KO.md) for walkthroughs.)*
 
 ### 3. Shareable & Encrypted Knowledge Packs via GitHub (`mories-lite pack`)
 Publish canonical `shared_local` team knowledge (`working_state`, `experience` logs, private items, and secrets are **excluded by default**) with optional `--read-only` protection and `MLPK1` AES-256-GCM transit encryption:
@@ -114,9 +120,10 @@ mories-lite pack install 'https://github.com/your-org/company-rd-pack' --key-fil
 1. **Bi-Temporal Belief Revision & Bilingual BM25 (`store.py`, `c3_gate.py`)**
    - Explicit `SUPERSEDES` / `CONTRADICTS` lineage, `c3_mode="prune_and_hydrate"` (transitive multi-hop tip hydration, `0%` stale leak when linked), and `as_of` transaction-time rollback.
    - Out-of-band `working_state` JSON (`<= 2 KiB`) keeps `blocked_paths` and mutable checklists out of search queries; default bilingual EN/KO BM25 handles Korean Josa particles, technical IDs (`ISO-26262`, `v2.84`), and canonical `decision`/`fact` priority over daily `experience` logs.
-2. **0-LLM Vault Migration, Auto-Extraction & Read-Only Local UI (`importers.py`, `pipeline.py`, `web_ui.py`)**
+2. **0-LLM Multi-Wiki Auto-Sync, Auto-Extraction & Read-Only Local UI (`sources.py`, `sync.py`, `importers.py`, `web_ui.py`)**
    - Deterministically extracts `doc_type`, `#tags`, key-value attributes, multi-column Markdown tables, LaTeX equations, physical units, figure refs, DOI/arXiv/patent IDs, and `source_file:line_start-line_end` provenance from `.md`/`.txt` with block-safe chunking and `RELATED_TO` 1–2 hop graph recall (`expand_hops`).
-   - `mories-lite ui` (`ui start|status|stop` or `serve --with-ui`) runs a **strictly read-only** (`GET`/`HEAD` only, `405` on writes, loopback-only, zero external CDNs, strict CSP) local dashboard with an interactive SVG Knowledge Graph, DB original-content viewer (`/item/<id>`, `/source`, serverless `mories-lite show`), KO/EN i18n, Light/Dark theme, and visual command builders for **Export Pack**, **Import Pack**, and **Migrate Docs / Vault** (`webkitdirectory` preview, 0 bytes uploaded).
+   - Register multiple **Local, GitHub (`github://`), and S3/MinIO/R2/NCP (`s3://`, pure-stdlib SigV4)** wikis for 0-LLM incremental sync (`mories-lite source add` / `sync` / `watch start` / `prime --sync`): edits auto-link `SUPERSEDES` (safe under `git revert`), renames preserve lineage, deletions revoke only on complete listings, and idle watcher polls execute **0 DB/WAL writes**.
+   - `mories-lite ui` (`ui start|status|stop` or `serve --with-ui`) runs a **strictly read-only** (`GET`/`HEAD` only, `405` on writes, loopback-only, zero external CDNs, strict CSP) local dashboard with an interactive SVG Knowledge Graph, DB original-content viewer (`/item/<id>`, `/source`, serverless `mories-lite show`), KO/EN i18n, Light/Dark theme, **Synced Wiki Sources** status, and 4 visual command builders (**Export Pack**, **Import Pack**, **Migrate Docs / Vault**, **Sync Multi-Wiki**).
 3. **Portable Encrypted Knowledge Packs, Read-Only Guardrail & Online DB Switching (`pack.py`, `pack_crypto.py`, `mcp_server.py`)**
    - Safe-by-default `pack create` exports only `active` + `shared_local` canonical knowledge (excluding private items, `working_state`, `experience`, `subject_id`, and secrets), with optional `--read-only` engine guardrail (auto-installs as isolated `projects/<slug>.db` with `[RO]` badge and `project lock|unlock`) and opt-in `MLPK1` `AES-256-GCM` transit encryption (`--encrypt`, `raw256` keyfile or bounded `scrypt` passphrase; requires `[crypto]`).
    - `pack verify`/`install` enforces a curated Knowledge DB gate (`pack_kind='knowledge_pack'`), HTTPS/TLS `>= 1.2`, pinned public-IP SSRF/DNS-rebinding defense, bounded streaming, single-fd local copy, and post-install 0-LLM conflict audit. Agents can discover and switch active memory DBs live via `mories_lite_index(action="list_projects" | "switch_project")` within the fixed 7-tool MCP surface. Includes offline Neo4j APOC JSONL / Cypher / GraphML / JSON-LD interop.
@@ -220,6 +227,15 @@ mories-lite pack verify 'https://github.com/org/team-rd-pack'
 mories-lite pack install 'https://github.com/org/team-rd-pack' [--as-project team-rd] [--key-file ../team-rd.key] --dry-run
 mories-lite pack list --project my-rd
 mories-lite merge-db --from ./colleague.db --project my-rd --source-pack colleague --dry-run
+
+# Multi-Wiki Auto-Sync (Local · GitHub · S3/MinIO/R2) & Continuous Watcher
+mories-lite source add my-vault ~/Obsidian/Vault --profile obsidian --project my-app
+mories-lite source add team-gh github://org/llm-wiki@main/docs --profile llm-wiki --project team-kb --token-file ~/.mories/lite/keys/gh.token
+mories-lite source add rd-s3 s3://rd-bucket/wiki --endpoint https://minio.corp.internal:9000 --allow-private-endpoint --creds-file ~/.mories/lite/keys/s3.creds
+mories-lite source list
+mories-lite sync --all [--dry-run] [--audit]
+mories-lite watch start --interval 30                # watch status | watch stop (zero-write idle polls)
+mories-lite prime --project my-app --sync            # zero-daemon on-demand sync at SessionStart
 
 # Vault / Graph migration & audit
 mories-lite pipeline --from-wiki ./vault --profile obsidian --project my-app --wiki-out ./clean-wiki --graph-out ./graph.cypher

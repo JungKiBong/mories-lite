@@ -16,7 +16,7 @@ from fastmcp import FastMCP
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.9.5"
+__version__ = "0.9.6"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
@@ -390,6 +390,14 @@ async def mories_lite_status(project: Optional[str] = None) -> Dict[str, Any]:
                 ui_u = get_embedded_ui_url()
                 if ui_u:
                     st["ui_url"] = ui_u
+                try:
+                    from .sources import load_sources as _load_sources
+                    from .sync import get_watch_status as _get_watch_status
+
+                    st["synced_sources_count"] = len(_load_sources(project=st["active_project"]))
+                    st["watch_running"] = bool(_get_watch_status(clean_stale=False).get("running"))
+                except Exception:
+                    pass
                 return st
 
         return await asyncio.to_thread(_run)

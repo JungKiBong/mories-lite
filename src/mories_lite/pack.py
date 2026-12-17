@@ -488,6 +488,35 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> Dict[str, Any]:
     return out_manifest
 
 
+_PERMANENT_BLOCKED_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),      # AWS/GCP/Azure IMDS & IPv4 link-local
+    ipaddress.ip_network("100.100.100.200/32"),  # Alibaba Cloud IMDS
+    ipaddress.ip_network("224.0.0.0/4"),         # Multicast
+    ipaddress.ip_network("240.0.0.0/4"),         # Reserved
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),           # IPv6 link-local
+    ipaddress.ip_network("fd00:ec2::254/128"),   # AWS IPv6 IMDS
+    ipaddress.ip_network("ff00::/8"),            # IPv6 multicast
+    ipaddress.ip_network("64:ff9b::/96"),        # NAT64
+    ipaddress.ip_network("64:ff9b:1::/48"),      # Local NAT64
+    ipaddress.ip_network("::ffff:0:0/96"),       # IPv4-mapped IPv6
+)
+
+_ALLOWED_PRIVATE_ENDPOINT_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("::1/128"),
+)
+
+_AUTH_HEADERS_STRIP_ON_REDIRECT: frozenset[str] = frozenset(
+    {"authorization", "cookie", "host", "proxy-authorization", "x-amz-security-token"}
+)
+
+
 def _is_public_global_ip(raw_ip: str) -> bool:
     try:
         ip = ipaddress.ip_address(raw_ip)
@@ -512,10 +541,50 @@ def _is_public_global_ip(raw_ip: str) -> bool:
     )
 
 
-def _resolve_and_pin_public_ip(host: str, port: int) -> str:
+def _is_allowed_private_endpoint_ip(raw_ip: str) -> bool:
+    """Allow public IPs or RFC1918/ULA/loopback while permanently blocking cloud IMDS & link-local."""
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None or ip.sixtofour is not None or ip.teredo is not None:
+            return False
+        if getattr(ip, "is_site_local", False):
+            return False
+    for net in _PERMANENT_BLOCKED_NETS:
+        if ip.version == net.version and ip in net:
+            return False
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return False
+    if _is_public_global_ip(raw_ip):
+        return True
+    return any(ip.version == net.version and ip in net for net in _ALLOWED_PRIVATE_ENDPOINT_NETS)
+
+
+def _is_loopback_ip(raw_ip: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and (ip.ipv4_mapped is not None or ip.sixtofour is not None or ip.teredo is not None):
+        return False
+    return bool(ip.is_loopback)
+
+
+def _resolve_and_pin_ip(
+    host: str,
+    port: int,
+    *,
+    allow_private_endpoint: bool = False,
+    loopback_only: bool = False,
+) -> str:
     clean_host = host.strip().lower().rstrip(".")
-    if not clean_host or clean_host in ("localhost", "ip6-localhost", "ip6-loopback") or clean_host.endswith(".local"):
-        raise PackSecurityError(f"Refusing non-public host {host!r}")
+    if not clean_host:
+        raise PackSecurityError(f"Refusing empty host {host!r}")
+    if not allow_private_endpoint and not loopback_only:
+        if clean_host in ("localhost", "ip6-localhost", "ip6-loopback") or clean_host.endswith(".local"):
+            raise PackSecurityError(f"Refusing non-public host {host!r}")
     try:
         infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -527,15 +596,30 @@ def _resolve_and_pin_public_ip(host: str, port: int) -> str:
         if family not in (socket.AF_INET, socket.AF_INET6):
             continue
         addr = str(sockaddr[0])
-        if not _is_public_global_ip(addr):
-            raise PackSecurityError(
-                f"SSRF guard blocked non-public IP {addr!r} resolved for host {clean_host!r}"
-            )
+        if loopback_only:
+            if not _is_loopback_ip(addr):
+                raise PackSecurityError(
+                    f"Plaintext http:// is permitted on loopback only; blocked {addr!r} for {clean_host!r}"
+                )
+        elif allow_private_endpoint:
+            if not _is_allowed_private_endpoint_ip(addr):
+                raise PackSecurityError(
+                    f"SSRF guard permanently blocked IMDS/link-local/reserved IP {addr!r} for host {clean_host!r}"
+                )
+        else:
+            if not _is_public_global_ip(addr):
+                raise PackSecurityError(
+                    f"SSRF guard blocked non-public IP {addr!r} resolved for host {clean_host!r}"
+                )
         if pinned_ip is None:
             pinned_ip = addr
     if pinned_ip is None:
-        raise PackSecurityError(f"No public IPv4/IPv6 address resolved for {clean_host!r}")
+        raise PackSecurityError(f"No permitted IPv4/IPv6 address resolved for {clean_host!r}")
     return pinned_ip
+
+
+def _resolve_and_pin_public_ip(host: str, port: int) -> str:
+    return _resolve_and_pin_ip(host, port, allow_private_endpoint=False)
 
 
 def validate_remote_https_url(url: str) -> urllib.parse.SplitResult:
@@ -693,77 +777,194 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def _fetch_https_bytes_pinned(
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned strictly to a validated loopback IP (local MinIO / test servers only)."""
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        pinned_ip: str,
+        port: int = 80,
+        timeout: float = DEFAULT_REMOTE_TIMEOUT_SEC,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+
+
+def https_request_pinned(
     url: str,
     *,
-    max_bytes: int,
+    method: str = "GET",
+    headers: Optional[Mapping[str, str]] = None,
+    max_bytes: int = 4 * 1024 * 1024,
     timeout_sec: float = DEFAULT_REMOTE_TIMEOUT_SEC,
     total_timeout_sec: float = DEFAULT_REMOTE_TOTAL_TIMEOUT_SEC,
     ca_bundle: str = "",
-) -> Tuple[bytes, str]:
-    """Download bytes over strict HTTPS/TLS>=1.2 with pinned public-IP SSRF defense, redirect cap, byte cap, and Slowloris deadline."""
-    ctx = _make_ssl_context(ca_bundle)
+    max_redirects: int = 0,
+    allow_private_endpoint: bool = False,
+    allow_loopback_http: bool = False,
+) -> Tuple[int, Dict[str, str], bytes, str]:
+    """Perform a pinned-IP HTTPS request with strict TLS>=1.2, IMDS SSRF defense, redirect control, and streaming caps.
+
+    By default `max_redirects=0` so authenticated GitHub/S3 requests never leak `Authorization` or
+    `X-Amz-Security-Token` across redirects. Returns `(status, lowercased_headers, body_bytes, final_url)`.
+    """
+    meth = str(method or "GET").strip().upper()
+    if meth not in ("GET", "HEAD"):
+        raise PackSecurityError(f"Unsupported HTTP method {method!r}; only GET/HEAD allowed")
+    ctx: Optional[ssl.SSLContext] = None
     deadline = time.monotonic() + max(0.05, float(total_timeout_sec))
-    current_url = url
-    for hop in range(MAX_REMOTE_REDIRECTS + 1):
+    current_url = str(url or "").strip()
+    cur_headers: Dict[str, str] = {}
+    if headers:
+        for k, v in headers.items():
+            ks = str(k or "").strip()
+            vs = str(v or "")
+            if not ks or any(c in ks for c in "\r\n:") or any(c in vs for c in "\r\n"):
+                raise PackSecurityError("Invalid HTTP header name or value")
+            cur_headers[ks] = vs
+
+    orig_origin: Optional[Tuple[str, str, int]] = None
+    hops = max(0, min(int(max_redirects), MAX_REMOTE_REDIRECTS))
+
+    for hop in range(hops + 1):
         rem = deadline - time.monotonic()
         if rem <= 0:
-            raise PackSecurityError("Remote fetch exceeded total wall-clock timeout")
-        parsed = validate_remote_https_url(current_url)
-        host = parsed.hostname or ""
-        port = parsed.port or 443
-        pinned_ip = _resolve_and_pin_public_ip(host, port)
+            raise PackSecurityError("Remote request exceeded total wall-clock timeout")
+        raw = current_url
+        if not raw or len(raw) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+            raise PackSecurityError("Invalid remote URL")
+        if "#" in raw:
+            raise PackSecurityError("URL fragments ('#') are forbidden in remote URLs")
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        if scheme == "https":
+            is_http = False
+        elif scheme == "http" and allow_loopback_http:
+            is_http = True
+        else:
+            raise PackSecurityError(f"Refusing non-HTTPS remote URL scheme {parsed.scheme!r}; only https:// is permitted")
+        if not parsed.hostname:
+            raise PackSecurityError("Remote URL missing hostname")
+        if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+            raise PackSecurityError("Credentials or '@' userinfo in remote URL are forbidden")
+        try:
+            raw_port = parsed.port
+        except ValueError:
+            raise PackSecurityError("Invalid port in remote URL") from None
+        if raw_port is not None and not (1 <= raw_port <= 65535):
+            raise PackSecurityError(f"Invalid port {raw_port} in remote URL")
+        host = parsed.hostname
+        port = raw_port or (80 if is_http else 443)
+        this_origin = (scheme, host.lower(), port)
+        if orig_origin is None:
+            orig_origin = this_origin
+        elif this_origin != orig_origin:
+            cur_headers = {
+                k: v for k, v in cur_headers.items() if k.lower() not in _AUTH_HEADERS_STRIP_ON_REDIRECT
+            }
+
+        if not allow_private_endpoint and not is_http:
+            pinned_ip = _resolve_and_pin_public_ip(host, port)
+        else:
+            pinned_ip = _resolve_and_pin_ip(
+                host,
+                port,
+                allow_private_endpoint=allow_private_endpoint,
+                loopback_only=is_http,
+            )
         req_path = parsed.path or "/"
         if parsed.query:
             req_path = f"{req_path}?{parsed.query}"
 
-        conn = _PinnedHTTPSConnection(
-            host,
-            pinned_ip=pinned_ip,
-            port=port,
-            timeout=min(float(timeout_sec), rem),
-            context=ctx,
-        )
-        try:
-            conn.request(
-                "GET",
-                req_path,
-                headers={
-                    "Host": parsed.netloc,
-                    "User-Agent": "mories-lite-pack/0.9.5",
-                    "Accept": "application/octet-stream, application/json;q=0.9",
-                    "Accept-Encoding": "identity",
-                    "Connection": "close",
-                },
+        req_headers = {
+            "Host": parsed.netloc,
+            "User-Agent": "mories-lite-sync/0.9.6",
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+        }
+        for k, v in cur_headers.items():
+            # Avoid duplicate case-variant Host/Connection headers
+            low = k.lower()
+            if low == "host":
+                req_headers["Host"] = v
+            elif low == "user-agent":
+                req_headers["User-Agent"] = v
+            elif low == "accept-encoding":
+                req_headers["Accept-Encoding"] = v
+            elif low == "connection":
+                req_headers["Connection"] = v
+            else:
+                req_headers[k] = v
+
+        if is_http:
+            conn: http.client.HTTPConnection = _PinnedHTTPConnection(
+                host,
+                pinned_ip=pinned_ip,
+                port=port,
+                timeout=min(float(timeout_sec), rem),
             )
+        else:
+            if ctx is None:
+                ctx = _make_ssl_context(ca_bundle)
+            conn = _PinnedHTTPSConnection(
+                host,
+                pinned_ip=pinned_ip,
+                port=port,
+                timeout=min(float(timeout_sec), rem),
+                context=ctx,
+            )
+        try:
+            conn.request(meth, req_path, headers=req_headers)
             resp = conn.getresponse()
             status = int(resp.status)
+            if hasattr(resp, "getheaders"):
+                resp_headers = {str(k).lower(): str(v) for k, v in resp.getheaders()}
+            else:
+                resp_headers = {
+                    k: str(v)
+                    for k, v in (
+                        ("location", resp.getheader("Location")),
+                        ("content-length", resp.getheader("Content-Length")),
+                        ("etag", resp.getheader("ETag")),
+                        ("retry-after", resp.getheader("Retry-After")),
+                        ("x-ratelimit-remaining", resp.getheader("X-RateLimit-Remaining")),
+                        ("x-ratelimit-reset", resp.getheader("X-RateLimit-Reset")),
+                        ("x-amz-bucket-region", resp.getheader("x-amz-bucket-region")),
+                    )
+                    if v is not None
+                }
             if status in (301, 302, 303, 307, 308):
-                if hop >= MAX_REMOTE_REDIRECTS:
-                    raise PackSecurityError(f"Too many HTTPS redirects (>{MAX_REMOTE_REDIRECTS}) fetching pack")
-                loc = (resp.getheader("Location") or "").strip()
-                if not loc:
-                    raise PackSecurityError(f"HTTP {status} redirect missing Location header")
-                next_url = urllib.parse.urljoin(current_url, loc)
-                validate_remote_https_url(next_url)
-                current_url = next_url
-                continue
-            if status != 200:
-                raise PackSecurityError(f"Remote fetch failed with HTTP {status} for {parsed.netloc}{parsed.path}")
-            cl_hdr = resp.getheader("Content-Length")
+                if hop < hops:
+                    loc = (resp_headers.get("location") or "").strip()
+                    if not loc:
+                        raise PackSecurityError(f"HTTP {status} redirect missing Location header")
+                    next_url = urllib.parse.urljoin(current_url, loc)
+                    current_url = next_url
+                    continue
+                return status, resp_headers, b"", current_url
+            if meth == "HEAD" or status in (204, 304):
+                return status, resp_headers, b"", current_url
+            cl_hdr = resp_headers.get("content-length")
             if cl_hdr is not None:
                 try:
                     cl_val = int(cl_hdr.strip())
                 except ValueError:
                     cl_val = -1
                 if cl_val > max_bytes:
-                    raise PackSecurityError(f"Remote payload Content-Length ({cl_val} B) exceeds limit ({max_bytes} B)")
+                    raise PackSecurityError(
+                        f"Remote payload Content-Length ({cl_val} B) exceeds limit ({max_bytes} B)"
+                    )
             chunks: List[bytes] = []
             seen = 0
             while True:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    raise PackSecurityError("Remote fetch exceeded total wall-clock timeout")
+                    raise PackSecurityError("Remote request exceeded total wall-clock timeout")
                 if getattr(conn, "sock", None) is not None:
                     try:
                         conn.sock.settimeout(min(float(timeout_sec), rem))
@@ -776,13 +977,45 @@ def _fetch_https_bytes_pinned(
                 if seen > max_bytes:
                     raise PackSecurityError(f"Remote payload exceeded streaming size limit ({max_bytes} B)")
                 chunks.append(buf)
-            return b"".join(chunks), current_url
+            return status, resp_headers, b"".join(chunks), current_url
         finally:
             try:
                 conn.close()
             except Exception:
                 pass
-    raise PackSecurityError("Remote fetch exhausted redirects")
+    raise PackSecurityError("Remote request exhausted redirects")
+
+
+def _fetch_https_bytes_pinned(
+    url: str,
+    *,
+    max_bytes: int,
+    timeout_sec: float = DEFAULT_REMOTE_TIMEOUT_SEC,
+    total_timeout_sec: float = DEFAULT_REMOTE_TOTAL_TIMEOUT_SEC,
+    ca_bundle: str = "",
+) -> Tuple[bytes, str]:
+    """Download bytes over strict HTTPS/TLS>=1.2 with pinned public-IP SSRF defense, redirect cap, byte cap, and Slowloris deadline."""
+    status, _headers, body, final_url = https_request_pinned(
+        url,
+        method="GET",
+        headers={
+            "User-Agent": "mories-lite-pack/0.9.6",
+            "Accept": "application/octet-stream, application/json;q=0.9",
+        },
+        max_bytes=max_bytes,
+        timeout_sec=timeout_sec,
+        total_timeout_sec=total_timeout_sec,
+        ca_bundle=ca_bundle,
+        max_redirects=MAX_REMOTE_REDIRECTS,
+        allow_private_endpoint=False,
+        allow_loopback_http=False,
+    )
+    if status in (301, 302, 303, 307, 308):
+        raise PackSecurityError(f"Too many HTTPS redirects (>{MAX_REMOTE_REDIRECTS}) fetching pack")
+    if status != 200:
+        parsed = urllib.parse.urlsplit(final_url)
+        raise PackSecurityError(f"Remote fetch failed with HTTP {status} for {parsed.netloc}{parsed.path}")
+    return body, final_url
 
 
 def _normalize_doc_types_filter(doc_types: Optional[Sequence[str]]) -> List[str]:

@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.9.5"
+LITE_ENGINE_VERSION = "0.9.6"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -1277,6 +1277,29 @@ class MoriesPersonalLiteEngine:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_lite_inbox_to ON lite_agent_inbox(namespace, to_agent, seq)"
+                )
+
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS lite_sync_files (
+                        namespace TEXT NOT NULL DEFAULT 'default',
+                        source_id TEXT NOT NULL,
+                        rel_path_hash TEXT NOT NULL,
+                        rel_path TEXT NOT NULL,
+                        remote_etag TEXT NOT NULL DEFAULT '',
+                        content_sha256 TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL DEFAULT 0,
+                        file_rev INTEGER NOT NULL DEFAULT 1,
+                        chunks_json TEXT NOT NULL DEFAULT '[]',
+                        state TEXT NOT NULL DEFAULT 'synced',
+                        dek_id TEXT,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (namespace, source_id, rel_path_hash)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lite_sync_files_ns_src ON lite_sync_files(namespace, source_id, state)"
                 )
 
                 conn.execute(
@@ -2942,6 +2965,325 @@ class MoriesPersonalLiteEngine:
             "state": "revoked",
             "revision": new_rev,
             "reason": reason,
+            "namespace_epoch": epoch_info["epoch"],
+        }
+
+    def get_sync_source_meta(self, source_id: str) -> Dict[str, Any]:
+        """Read per-source sync cursor/telemetry stored in `lite_meta`."""
+        sid = str(source_id or "").strip()
+        if not sid:
+            return {}
+        conn = self._require_conn()
+        with self._lock:
+            row = conn.execute(
+                "SELECT v FROM lite_meta WHERE k = ?",
+                (f"sync_source:{sid}",),
+            ).fetchone()
+        if row is None:
+            return {}
+        try:
+            obj = json.loads(str(row["v"]))
+            return obj if isinstance(obj, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+    def set_sync_source_meta(self, source_id: str, payload: Mapping[str, Any]) -> None:
+        """Persist sanitized per-source sync cursor/telemetry into `lite_meta` (fails closed on read_only)."""
+        sid = str(source_id or "").strip()
+        if not sid:
+            raise PersonalLiteValidationError("source_id must be non-empty")
+        raw = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if len(raw.encode("utf-8")) > 16_384:
+            raise PersonalLiteValidationError("sync_source metadata exceeds 16 KiB limit")
+        conn = self._require_conn()
+        with self._lock:
+            with self._write_tx(conn):
+                conn.execute(
+                    "INSERT INTO lite_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    (f"sync_source:{sid}", raw),
+                )
+
+    def get_sync_files(
+        self,
+        source_id: str,
+        *,
+        namespace: str = "default",
+        include_deleted: bool = False,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Return `{rel_path_hash: row_dict}` for tracked synced files of `source_id`."""
+        ns = _validate_namespace(namespace)
+        sid = str(source_id or "").strip()
+        if not sid:
+            return {}
+        conn = self._require_conn()
+        out: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            sql = (
+                "SELECT rel_path_hash, rel_path, remote_etag, content_sha256, size_bytes, "
+                "file_rev, chunks_json, state, dek_id, updated_at "
+                "FROM lite_sync_files WHERE namespace = ? AND source_id = ?"
+            )
+            params: List[Any] = [ns, sid]
+            if not include_deleted:
+                sql += " AND state = 'synced'"
+            rows = conn.execute(sql, params).fetchall()
+            for row in rows:
+                ph = str(row["rel_path_hash"])
+                raw_rp = str(row["rel_path"])
+                raw_cj = str(row["chunks_json"] or "[]")
+                dek_id = row["dek_id"]
+                if self.crypto_enabled and dek_id:
+                    raw_rp = self._decrypt_text(
+                        conn, raw_rp, aad=self._aad_for(ns, f"sync:{sid}:{ph}", "rel_path")
+                    )
+                    raw_cj = self._decrypt_text(
+                        conn, raw_cj, aad=self._aad_for(ns, f"sync:{sid}:{ph}", "chunks")
+                    )
+                try:
+                    chunks = json.loads(raw_cj)
+                    if not isinstance(chunks, list):
+                        chunks = []
+                except json.JSONDecodeError:
+                    chunks = []
+                out[ph] = {
+                    "rel_path_hash": ph,
+                    "rel_path": raw_rp,
+                    "remote_etag": str(row["remote_etag"] or ""),
+                    "content_sha256": str(row["content_sha256"] or ""),
+                    "size_bytes": int(row["size_bytes"] or 0),
+                    "file_rev": int(row["file_rev"] or 1),
+                    "chunks": chunks,
+                    "state": str(row["state"] or "synced"),
+                    "updated_at": str(row["updated_at"] or ""),
+                }
+        return out
+
+    def apply_sync_file_delta(
+        self,
+        *,
+        source_id: str,
+        rel_path: str,
+        rel_path_hash: str,
+        remote_etag: str,
+        content_sha256: str,
+        size_bytes: int,
+        file_rev: int,
+        state: str,
+        new_chunks: Sequence[Mapping[str, Any]] = (),
+        kept_chunks: Sequence[Mapping[str, Any]] = (),
+        supersedes_pairs: Sequence[Tuple[int, str, str]] = (),
+        revoke_item_ids: Sequence[str] = (),
+        namespace: str = "default",
+        agent_id: str = "sync",
+    ) -> Dict[str, Any]:
+        """Atomically commit a single synced file delta inside ONE short `_write_tx` (`BEGIN IMMEDIATE`).
+
+        - `new_chunks`: sequence of dicts with keys `(chunk_index, content, memory_kind, valid_time, subject_id,
+          metadata, request_id, heading, content_sha256)`.
+        - `kept_chunks`: already-active chunk descriptors `{"chunk_index", "item_id", "content_sha256", "heading"}`.
+        - `supersedes_pairs`: sequence of `(new_chunk_pos_in_new_chunks, old_item_id, reason)`.
+        - `revoke_item_ids`: old item_ids to revoke (removed sections or deleted files).
+        """
+        ns = _validate_namespace(namespace)
+        ag_id = _validate_id(agent_id, field_name="agent_id")
+        sid = str(source_id or "").strip()
+        st = str(state or "synced").strip().lower()
+        if not sid or st not in ("synced", "deleted"):
+            raise PersonalLiteValidationError("Invalid source_id or sync file state")
+        now = _now_utc_iso()
+
+        # Pre-validate & serialize chunk inputs BEFORE acquiring DB write lock
+        prepared_new: List[Dict[str, Any]] = []
+        for ch in new_chunks:
+            raw_content = ch.get("content")
+            if not isinstance(raw_content, str) or not raw_content.strip():
+                raise PersonalLiteValidationError("content must be a non-empty string")
+            text = raw_content.strip()
+            if len(text) > MAX_CONTENT_CHARS:
+                raise PersonalLiteValidationError(f"content exceeds {MAX_CONTENT_CHARS} chars")
+            if text.startswith(_ENC_PREFIX):
+                raise PersonalLiteValidationError("content must not start with internal encryption marker")
+            kind = _validate_memory_kind(str(ch.get("memory_kind") or "fact"))
+            vt = _parse_iso_utc(ch.get("valid_time"), field_name="valid_time")
+            subj = _validate_optional_id(ch.get("subject_id"), field_name="subject_id")
+            req_id = _validate_optional_id(ch.get("request_id"), field_name="request_id")
+            raw_meta = ch.get("metadata")
+            if raw_meta is not None and not isinstance(raw_meta, Mapping):
+                raise PersonalLiteValidationError("metadata must be a JSON object")
+            meta_obj = dict(raw_meta or {})
+            meta_json = json.dumps(meta_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            if len(meta_json.encode("utf-8")) > MAX_METADATA_BYTES:
+                raise PersonalLiteValidationError(f"metadata exceeds {MAX_METADATA_BYTES} bytes")
+            prepared_new.append({
+                "chunk_index": int(ch.get("chunk_index", 0)),
+                "text": text,
+                "digest": _sha256_text(text),
+                "kind": kind,
+                "vt": vt,
+                "subj": subj,
+                "req_id": req_id,
+                "meta_obj": meta_obj,
+                "meta_json": meta_json,
+                "heading": str(ch.get("heading") or "")[:200],
+            })
+
+        conn = self._require_conn()
+        created_ids: List[str] = []
+        replayed_count = 0
+        superseded_count = 0
+        revoked_count = 0
+
+        with self._lock:
+            with self._write_tx(conn):
+                for item in prepared_new:
+                    req_id = item["req_id"]
+                    iid: Optional[str] = None
+                    if req_id is not None:
+                        ex = conn.execute(
+                            "SELECT item_id FROM lite_items WHERE namespace = ? AND request_id = ?",
+                            (ns, req_id),
+                        ).fetchone()
+                        if ex is not None:
+                            iid = str(ex["item_id"])
+                            replayed_count += 1
+                    if iid is None:
+                        iid = f"ml_{uuid.uuid4().hex[:16]}"
+                        dek_id: Optional[str] = None
+                        stored_content = item["text"]
+                        stored_meta = item["meta_json"]
+                        if self.crypto_enabled:
+                            dek_id, key = self._ensure_dek(conn, scope_type="item", scope_ref=f"{ns}:{iid}")
+                            stored_content = self._encrypt_text(
+                                item["text"], dek_id=dek_id, key=key, aad=self._aad_for(ns, iid, "content")
+                            )
+                            stored_meta = self._encrypt_text(
+                                item["meta_json"], dek_id=dek_id, key=key, aad=self._aad_for(ns, iid, "meta")
+                            )
+                        conn.execute(
+                            """
+                            INSERT INTO lite_items(
+                                item_id, namespace, memory_kind, state, content, content_sha256,
+                                valid_time, created_at, updated_at, revision, subject_id, dek_id,
+                                metadata_json, request_id, agent_id, session_id, conversation_id, visibility
+                            ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, NULL, 'shared_local')
+                            """,
+                            (
+                                iid, ns, item["kind"], stored_content, item["digest"], item["vt"],
+                                now, now, item["subj"], dek_id, stored_meta, req_id, ag_id,
+                            ),
+                        )
+                        if self._fts5_enabled and not self.crypto_enabled:
+                            meta_fts = _extract_searchable_meta_text(item["meta_obj"])
+                            fts_text = f"{item['text']}\n{meta_fts}" if meta_fts else item["text"]
+                            conn.execute(
+                                "INSERT INTO lite_items_fts(item_id, namespace, content) VALUES (?, ?, ?)",
+                                (iid, ns, fts_text),
+                            )
+                    created_ids.append(iid)
+
+                for new_pos, old_id, reason in supersedes_pairs:
+                    if not (0 <= int(new_pos) < len(created_ids)):
+                        continue
+                    src_id = created_ids[int(new_pos)]
+                    tgt_id = str(old_id or "").strip()
+                    if not tgt_id or src_id == tgt_id:
+                        continue
+                    trow = conn.execute(
+                        "SELECT state FROM lite_items WHERE item_id = ? AND namespace = ?",
+                        (tgt_id, ns),
+                    ).fetchone()
+                    if trow is None or str(trow["state"]) != "active":
+                        continue
+                    self._insert_relation_locked(conn, ns, "SUPERSEDES", src_id, tgt_id, reason=reason, now=now)
+                    superseded_count += 1
+
+                for old_id in revoke_item_ids:
+                    tgt_id = str(old_id or "").strip()
+                    if not tgt_id:
+                        continue
+                    row = conn.execute(
+                        "SELECT state, revision FROM lite_items WHERE item_id = ? AND namespace = ?",
+                        (tgt_id, ns),
+                    ).fetchone()
+                    if row is None or str(row["state"]) != "active":
+                        continue
+                    conn.execute(
+                        """
+                        UPDATE lite_items
+                        SET state = 'revoked', revoked_at = ?, updated_at = ?, revision = ?
+                        WHERE item_id = ? AND namespace = ?
+                        """,
+                        (now, now, int(row["revision"]) + 1, tgt_id, ns),
+                    )
+                    if self._fts5_enabled:
+                        conn.execute("DELETE FROM lite_items_fts WHERE item_id = ?", (tgt_id,))
+                    revoked_count += 1
+
+                final_chunks: List[Dict[str, Any]] = []
+                if st == "synced":
+                    for kc in kept_chunks:
+                        final_chunks.append({
+                            "chunk_index": int(kc.get("chunk_index", 0)),
+                            "item_id": str(kc["item_id"]),
+                            "content_sha256": str(kc.get("content_sha256") or ""),
+                            "heading": str(kc.get("heading") or "")[:200],
+                        })
+                    for idx_pos, item in enumerate(prepared_new):
+                        final_chunks.append({
+                            "chunk_index": item["chunk_index"],
+                            "item_id": created_ids[idx_pos],
+                            "content_sha256": item["digest"],
+                            "heading": item["heading"],
+                        })
+                    final_chunks.sort(key=lambda x: (int(x["chunk_index"]), str(x["item_id"])))
+
+                chunks_raw = json.dumps(final_chunks, ensure_ascii=False, separators=(",", ":"))
+                stored_rp = str(rel_path)
+                stored_cj = chunks_raw
+                sync_dek_id: Optional[str] = None
+                if self.crypto_enabled:
+                    sync_dek_id, skey = self._ensure_dek(
+                        conn, scope_type="item", scope_ref=f"{ns}:sync:{sid}:{rel_path_hash}"
+                    )
+                    stored_rp = self._encrypt_text(
+                        stored_rp, dek_id=sync_dek_id, key=skey, aad=self._aad_for(ns, f"sync:{sid}:{rel_path_hash}", "rel_path")
+                    )
+                    stored_cj = self._encrypt_text(
+                        stored_cj, dek_id=sync_dek_id, key=skey, aad=self._aad_for(ns, f"sync:{sid}:{rel_path_hash}", "chunks")
+                    )
+
+                conn.execute(
+                    """
+                    INSERT INTO lite_sync_files(
+                        namespace, source_id, rel_path_hash, rel_path, remote_etag,
+                        content_sha256, size_bytes, file_rev, chunks_json, state, dek_id, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(namespace, source_id, rel_path_hash) DO UPDATE SET
+                        rel_path = excluded.rel_path,
+                        remote_etag = excluded.remote_etag,
+                        content_sha256 = excluded.content_sha256,
+                        size_bytes = excluded.size_bytes,
+                        file_rev = excluded.file_rev,
+                        chunks_json = excluded.chunks_json,
+                        state = excluded.state,
+                        dek_id = excluded.dek_id,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        ns, sid, rel_path_hash, stored_rp, str(remote_etag or ""),
+                        str(content_sha256 or ""), int(size_bytes), int(file_rev),
+                        stored_cj, st, sync_dek_id, now,
+                    ),
+                )
+                epoch_info = self._bump_epoch_locked(conn, ns, f"sync:{sid}:{rel_path_hash[:12]}:{st}")
+
+        return {
+            "ok": True,
+            "created_ids": created_ids,
+            "replayed_count": replayed_count,
+            "superseded_count": superseded_count,
+            "revoked_count": revoked_count,
+            "final_chunks": final_chunks,
             "namespace_epoch": epoch_info["epoch"],
         }
 

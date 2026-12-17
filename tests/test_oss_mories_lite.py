@@ -2843,8 +2843,8 @@ def test_v090_redteam_pack_regressions_parity_ssrf_http_cli_and_caps(
     from mories_lite.pack import _fetch_https_bytes_pinned, _is_public_global_ip, _resolve_and_pin_public_ip
 
     # Version consistency across package surfaces
-    assert mories_lite.__version__ == "0.9.5"
-    assert store_mod.LITE_ENGINE_VERSION == "0.9.5"
+    assert mories_lite.__version__ == "0.9.6"
+    assert store_mod.LITE_ENGINE_VERSION == "0.9.6"
 
     # 1) BLOCKER-1: json_bundle pack creation scrubs secrets, private evidence_ids, session_id/conversation_id identically to sqlite
     src_db = tmp_path / "dirty_src.db"
@@ -4717,6 +4717,589 @@ def test_v095_encrypted_knowledge_pack_read_only_and_db_gate(
     assert rc == 0
     res_arch = json.loads(capsys.readouterr().out)
     assert res_arch["installed_as_project"] == "pack-archive" and res_arch["read_only_applied"] is True
+
+
+def test_v096_local_multi_wiki_incremental_sync_revert_rename_and_watcher(tmp_path, capsys):
+    """Verify v0.9.6 local multi-wiki sync, git-revert DAG, rename preservation, chunk shrink/grow, crypto/RO guards, zero-write watcher, and UI/MCP invariants."""
+    import os
+    import sqlite3
+    import time
+    from mories_lite import (
+        MoriesLiteStore,
+        cli,
+        create_knowledge_pack,
+        create_ui_server,
+        get_source_document_chunks,
+        get_watch_status,
+        init_project,
+        mcp_server,
+        register_source,
+        run_watcher_loop,
+        set_project_read_only,
+        start_watcher_background,
+        stop_watcher,
+        sync_source,
+    )
+    from mories_lite.sync import watch_state_path
+
+    # Strict 7-tool MCP invariant
+    assert len(mcp_server.LITE_MCP_TOOL_NAMES) == 7
+
+    home = tmp_path / "lite_home"
+    vault_a = tmp_path / "vault_a"
+    vault_b = tmp_path / "vault_b"
+    vault_a.mkdir()
+    vault_b.mkdir()
+    init_project("lab", home=home)
+
+    # 1. Two sources both having README.md into the SAME project DB must NEVER collide
+    (vault_a / "README.md").write_text("# Alpha Spec\nAlpha voltage is 3.85 V.\n", encoding="utf-8")
+    (vault_b / "README.md").write_text("# Beta Spec\nBeta voltage is 4.20 V.\n", encoding="utf-8")
+    (vault_a / "spec.md").write_text("# Battery Policy\n## Sec1\nPort is 8080.\n", encoding="utf-8")
+
+    assert cli.main(["--home", str(home), "source", "add", "wiki-a", str(vault_a), "--project", "lab", "--profile", "obsidian"]) == 0
+    capsys.readouterr()
+    assert cli.main(["--home", str(home), "source", "add", "wiki-b", str(vault_b), "--project", "lab", "--profile", "obsidian"]) == 0
+    capsys.readouterr()
+
+    r_a1 = sync_source("wiki-a", home=home)
+    r_b1 = sync_source("wiki-b", home=home)
+    assert r_a1["ok"] is True and r_a1["added"] == 2
+    assert r_b1["ok"] is True and r_b1["added"] == 1
+
+    lab_db = home / "projects" / "lab.db"
+    st = MoriesLiteStore(db_path=lab_db, local_ml_mode="off")
+    try:
+        doc_a = get_source_document_chunks(st, "wiki-a/README.md")
+        doc_b = get_source_document_chunks(st, "wiki-b/README.md")
+        assert doc_a["ok"] is True and doc_a["total_chunks"] == 1 and "3.85 V" in doc_a["chunks"][0]["content"]
+        assert doc_b["ok"] is True and doc_b["total_chunks"] == 1 and "4.20 V" in doc_b["chunks"][0]["content"]
+        t1_iso = st._now_utc_iso() if hasattr(st, "_now_utc_iso") else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    finally:
+        st.close()
+
+    # 2. git revert (v1 -> v2 -> v1): must NOT crash with cyclic SUPERSEDES, and current truth must be v1!
+    time.sleep(0.02)
+    (vault_a / "spec.md").write_text("# Battery Policy\n## Sec1\nPort is 9443.\n", encoding="utf-8")
+    r_a2 = sync_source("wiki-a", home=home, force_rehash=True)
+    assert r_a2["modified"] == 1 and r_a2["chunks_superseded"] == 1
+
+    time.sleep(0.02)
+    (vault_a / "spec.md").write_text("# Battery Policy\n## Sec1\nPort is 8080.\n", encoding="utf-8")
+    r_a3 = sync_source("wiki-a", home=home, force_rehash=True)
+    assert r_a3["modified"] == 1 and r_a3["chunks_superseded"] == 1 and r_a3["chunks_created"] == 1
+
+    st = MoriesLiteStore(db_path=lab_db, local_ml_mode="off")
+    try:
+        rec_now = st.recall("Battery Policy Port", c3_mode="prune_and_hydrate")
+        assert rec_now["items"] and "8080" in rec_now["items"][0]["content"]
+        assert all("9443" not in it["content"] for it in rec_now["items"])
+        # 3. Multi-chunk grow (1->3), partial edit (keep unchanged chunk!), shrink (3->1), pure section delete
+    finally:
+        st.close()
+
+    big_s1 = "# Multi\n## Alpha\n" + ("Alpha body text. " * 220) + "\n## Beta\n" + ("Beta body text. " * 220) + "\n## Gamma\n" + ("Gamma body text. " * 220)
+    (vault_a / "multi.md").write_text(big_s1, encoding="utf-8")
+    r_m1 = sync_source("wiki-a", home=home)
+    assert r_m1["added"] == 1 and r_m1["chunks_created"] >= 3
+
+    st = MoriesLiteStore(db_path=lab_db, local_ml_mode="off")
+    try:
+        before_multi = st.get_sync_files("wiki-a")
+        multi_row = next(r for r in before_multi.values() if r["rel_path"] == "multi.md")
+        orig_alpha_id = multi_row["chunks"][0]["item_id"]
+        orig_count = len(multi_row["chunks"])
+    finally:
+        st.close()
+
+    # Pure section deletion (remove Gamma, keep Alpha & Beta identical) -> unchanged Alpha keeps its exact item_id; Gamma revoked!
+    big_s2 = "# Multi\n## Alpha\n" + ("Alpha body text. " * 220) + "\n## Beta\n" + ("Beta body text. " * 220)
+    (vault_a / "multi.md").write_text(big_s2, encoding="utf-8")
+    r_m2 = sync_source("wiki-a", home=home, force_rehash=True)
+    assert r_m2["modified"] == 1 and r_m2["chunks_created"] == 0 and r_m2["chunks_revoked"] >= 1
+    st = MoriesLiteStore(db_path=lab_db, local_ml_mode="off")
+    try:
+        after_multi = st.get_sync_files("wiki-a")
+        multi_row2 = next(r for r in after_multi.values() if r["rel_path"] == "multi.md")
+        assert multi_row2["chunks"][0]["item_id"] == orig_alpha_id
+        assert len(multi_row2["chunks"]) < orig_count
+    finally:
+        st.close()
+
+    # Shrink & rewrite (2 -> 1 chunk) produces strictly linear O(N) edges (<= removed_old) and 0 orphans
+    (vault_a / "multi.md").write_text("# Multi\nSingle rewritten summary.\n", encoding="utf-8")
+    r_m3 = sync_source("wiki-a", home=home, force_rehash=True)
+    assert r_m3["modified"] == 1 and r_m3["chunks_created"] == 1 and r_m3["chunks_superseded"] == len(multi_row2["chunks"])
+
+    # 4. File rename (README.md -> GUIDE.md identical content): zero silent data loss!
+    (vault_b / "README.md").rename(vault_b / "GUIDE.md")
+    r_ren = sync_source("wiki-b", home=home)
+    assert r_ren["renamed"] == 1 and r_ren["deleted"] == 0 and r_ren["chunks_superseded"] == 1
+    st = MoriesLiteStore(db_path=lab_db, local_ml_mode="off")
+    try:
+        rec_b = st.recall("Beta Spec voltage 4.20", c3_mode="prune_and_hydrate")
+        guide_hits = [it for it in rec_b["items"] if it["metadata"].get("source_file") == "wiki-b/GUIDE.md"]
+        assert guide_hits and "4.20 V" in guide_hits[0]["content"]
+        assert all(it["metadata"].get("source_file") != "wiki-b/README.md" for it in rec_b["items"])
+    finally:
+        st.close()
+
+    # 5. Truncated listing (`max_files=1`) MUST execute 0 revocations!
+    r_trunc = sync_source("wiki-a", home=home, max_files=1)
+    assert r_trunc["is_complete"] is False and r_trunc["deleted"] == 0 and r_trunc["chunks_revoked"] == 0
+
+    # Complete listing file deletion revokes cleanly
+    (vault_a / "multi.md").unlink()
+    r_del = sync_source("wiki-a", home=home)
+    assert r_del["is_complete"] is True and r_del["deleted"] == 1 and r_del["chunks_revoked"] == 1
+
+    # 6. Knowledge pack export never leaks lite_sync_files rows
+    pk_dir = tmp_path / "out_pack"
+    st = MoriesLiteStore(db_path=lab_db, local_ml_mode="off")
+    try:
+        create_knowledge_pack(st, pk_dir, pack_name="lab-pack")
+    finally:
+        st.close()
+    pcon = sqlite3.connect(str(pk_dir / "pack.db"))
+    try:
+        sync_cnt = pcon.execute("SELECT COUNT(*) FROM lite_sync_files").fetchone()[0]
+        assert sync_cnt == 0
+    finally:
+        pcon.close()
+
+    # 7. Zero-Write Idle Poll Invariant: idle watch tick writes 0 bytes to .db and -wal
+    wal_p = Path(f"{lab_db}-wal")
+    db_stat_before = (lab_db.stat().st_mtime_ns, lab_db.stat().st_size)
+    wal_size_before = wal_p.stat().st_size if wal_p.exists() else 0
+    w_once = run_watcher_loop(home=home, interval_sec=5, debounce_sec=0.0, once=True)
+    assert w_once["ok"] is True and w_once["deltas_committed"] == 0
+    assert (lab_db.stat().st_mtime_ns, lab_db.stat().st_size) == db_stat_before
+    wal_size_after = wal_p.stat().st_size if wal_p.exists() else 0
+    assert wal_size_after == wal_size_before == 0
+
+    # 8. Stale watch.state.json pointing to live unrelated PID (ourselves!) MUST NOT kill us
+    watch_state_path(home=home).write_text(
+        json.dumps({"pid": os.getpid(), "instance_token": "fake-stale-token"}),
+        encoding="utf-8",
+    )
+    st_stop_stale = stop_watcher(home=home)
+    assert st_stop_stale["ok"] is True and st_stop_stale["stopped"] is False and st_stop_stale["stale_cleaned"] is True
+
+    # Real background watcher start -> status -> stop (zero zombies)
+    w_start = start_watcher_background(home=home, interval_sec=10, debounce_sec=0.0)
+    assert w_start["ok"] is True and w_start["running"] is True
+    assert get_watch_status(home=home)["running"] is True
+    w_stop = stop_watcher(home=home)
+    assert w_stop["ok"] is True and w_stop["stopped"] is True
+    assert get_watch_status(home=home)["running"] is False
+
+    # 9. read_only project DB fails closed BEFORE sync
+    set_project_read_only("lab", read_only=True, home=home)
+    with pytest.raises(Exception, match="read-only"):
+        sync_source("wiki-a", home=home)
+    set_project_read_only("lab", read_only=False, home=home)
+
+    # 10. prime --sync + Web UI /api/overview exposes sanitized synced_sources (zero host abs path!)
+    assert cli.main(["--home", str(home), "prime", "--project", "lab", "--sync", "--json"]) == 0
+    prime_out = json.loads(capsys.readouterr().out)
+    assert prime_out["sync_summary"]["ok"] is True and prime_out["sync_summary"]["sources_processed"] == 2
+
+    srv = create_ui_server(host="127.0.0.1", port=0, home=home, project="lab")
+    import threading
+    import http.client
+
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        port = srv.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/api/overview?project=lab")
+        r = c.getresponse()
+        assert r.status == 200
+        ov = json.loads(r.read().decode("utf-8"))
+        assert len(ov["synced_sources"]) == 2
+        for s_item in ov["synced_sources"]:
+            assert s_item["uri"].startswith("local://")
+            assert str(tmp_path) not in json.dumps(s_item)
+        c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 11. crypto_enabled DB encrypts lite_sync_files rel_path and chunks_json
+    crypto_vault = tmp_path / "crypto_vault"
+    crypto_vault.mkdir()
+    (crypto_vault / "lab_formula.md").write_text("# Encrypted Lab\nClassified formula 42.\n", encoding="utf-8")
+    cdb = home / "projects" / "crypto-lab.db"
+    c_eng = MoriesLiteStore(db_path=cdb, local_ml_mode="off", crypto_enabled=True)
+    c_eng.close()
+    register_source("crypto-src", str(crypto_vault), project="crypto-lab", home=home)
+    rc_sync = sync_source("crypto-src", home=home)
+    assert rc_sync["ok"] is True and rc_sync["added"] == 1
+    raw_con = sqlite3.connect(str(cdb))
+    try:
+        row_enc = raw_con.execute("SELECT rel_path, chunks_json FROM lite_sync_files WHERE source_id='crypto-src'").fetchone()
+        assert row_enc is not None
+        assert "lab_formula.md" not in row_enc[0]
+        assert row_enc[0].startswith("ENC_V1:") and row_enc[1].startswith("ENC_V1:")
+    finally:
+        raw_con.close()
+
+
+def test_v096_remote_github_s3_sigv4_security_and_edge_cases(tmp_path, monkeypatch):
+    """Verify GitHub & S3 SigV4 pure-stdlib adapters, IMDS SSRF block, 0-redirect credential protection, XML DTD block, and pagination cycle defense."""
+    import os
+    from datetime import datetime, timezone
+    from mories_lite import (
+        MoriesLiteStore,
+        SourceSyncError,
+        build_s3_sigv4_headers,
+        init_project,
+        register_source,
+        sync_source,
+    )
+    from mories_lite.pack import _is_allowed_private_endpoint_ip
+    from mories_lite.sources import parse_s3_list_objects_v2_xml
+
+    home = tmp_path / "remote_home"
+    init_project("remote-proj", home=home)
+
+    # 1. IMDS & link-local permanently blocked even under --allow-private-endpoint
+    assert _is_allowed_private_endpoint_ip("10.1.2.3") is True
+    assert _is_allowed_private_endpoint_ip("192.168.10.20") is True
+    assert _is_allowed_private_endpoint_ip("127.0.0.1") is True
+    for bad_ip in ("169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254", "fe80::1", "::ffff:169.254.169.254", "0.0.0.0"):
+        assert _is_allowed_private_endpoint_ip(bad_ip) is False, f"IMDS/link-local IP must be blocked: {bad_ip}"
+
+    # 2. Credential file hardening: reject 0644 token file, accept 0600, reject raw token in --auth-env
+    bad_tok = tmp_path / "world.token"
+    bad_tok.write_text("ghp_dummy_read_only_token_123456\n", encoding="utf-8")
+    os.chmod(bad_tok, 0o644)
+    with pytest.raises(SourceSyncError, match="insecure permissions"):
+        register_source("gh-bad", "github://acme/wiki@main", project="remote-proj", token_file=str(bad_tok), home=home)
+
+    good_tok = tmp_path / "owner.token"
+    good_tok.write_text("my-readonly-pat-value\n", encoding="utf-8")
+    os.chmod(good_tok, 0o600)
+    register_source("gh-wiki", "github://acme/wiki@main/docs", project="remote-proj", token_file=str(good_tok), home=home)
+    # sources.json must NEVER contain the raw token string
+    assert "my-readonly-pat-value" not in (home / "sources.json").read_text(encoding="utf-8")
+
+    # 3. GitHub adapter: subpath walk, symlink mode=120000 skipped, 304 zero-write, truncated blocks deletion, 302 blocked
+    gh_state = {"commit": "aaa111", "etag": '"et-1"', "truncated": False, "redirect": False, "blob_v": "v1"}
+    seen_gh_calls: List[Tuple[str, Dict[str, str]]] = []
+
+    def fake_gh_http(url, *, method="GET", headers=None, max_redirects=0, **kwargs):
+        assert max_redirects == 0  # Mandatory: zero redirects for authenticated GitHub API
+        hdrs = dict(headers or {})
+        seen_gh_calls.append((url, hdrs))
+        assert hdrs.get("Authorization") == "Bearer my-readonly-pat-value"
+        if gh_state["redirect"]:
+            return 302, {"location": "https://evil.example/steal"}, b"", url
+        if url.endswith("/commits/main"):
+            if hdrs.get("If-None-Match") == gh_state["etag"]:
+                return 304, {"etag": gh_state["etag"]}, b"", url
+            body = json.dumps({"sha": gh_state["commit"], "commit": {"tree": {"sha": "root_tree"}}}).encode("utf-8")
+            return 200, {"etag": gh_state["etag"]}, body, url
+        if url.endswith("/git/trees/root_tree"):
+            body = json.dumps({"tree": [{"path": "docs", "type": "tree", "sha": "docs_tree"}]}).encode("utf-8")
+            return 200, {}, body, url
+        if url.endswith("/git/trees/docs_tree?recursive=1"):
+            tree_nodes = [
+                {"path": "guide.md", "type": "blob", "mode": "100644", "sha": f"sha_{gh_state['blob_v']}", "size": 60},
+                {"path": "evil_link.md", "type": "blob", "mode": "120000", "sha": "sha_sym", "size": 12},
+            ]
+            body = json.dumps({"truncated": gh_state["truncated"], "tree": tree_nodes}).encode("utf-8")
+            return 200, {}, body, url
+        if f"/git/blobs/sha_{gh_state['blob_v']}" in url:
+            assert hdrs.get("Accept") == "application/vnd.github.raw+json"
+            txt = f"# Guide\nSpec value is {gh_state['blob_v']}.\n"
+            return 200, {}, txt.encode("utf-8"), url
+        return 404, {}, b"", url
+
+    r_gh1 = sync_source("gh-wiki", home=home, http_request=fake_gh_http)
+    assert r_gh1["ok"] is True and r_gh1["added"] == 1 and r_gh1["skipped_symlink"] == 1
+
+    # 304 Not Modified fast-path (0 blob fetches)
+    before_calls = len(seen_gh_calls)
+    r_gh_304 = sync_source("gh-wiki", home=home, http_request=fake_gh_http)
+    assert r_gh_304["ok"] is True and r_gh_304["not_modified"] is True
+    assert len(seen_gh_calls) == before_calls + 1
+
+    # Truncated tree MUST NOT revoke tracked files
+    gh_state.update({"commit": "bbb222", "etag": '"et-2"', "truncated": True, "blob_v": "v2"})
+    r_gh_tr = sync_source("gh-wiki", home=home, http_request=fake_gh_http)
+    assert r_gh_tr["is_complete"] is False and r_gh_tr["deleted"] == 0 and r_gh_tr["modified"] == 1
+
+    # 302 redirect fails closed (token never sent to redirect target)
+    gh_state["redirect"] = True
+    with pytest.raises(SourceSyncError, match="redirect"):
+        sync_source("gh-wiki", home=home, http_request=fake_gh_http)
+
+    # 4. S3 SigV4 deterministic header check (non-ASCII Korean key + custom port :9000 + STS token)
+    fixed_dt = datetime(2026, 12, 17, 1, 2, 3, tzinfo=timezone.utc)
+    h_s3, q_s3 = build_s3_sigv4_headers(
+        method="GET",
+        host_header="minio.corp:9000",
+        canonical_uri="/kb/docs/%ED%95%9C%EA%B8%80.md",
+        query_params=[("prefix", "docs/"), ("list-type", "2")],
+        access_key="AKIA_TEST_READONLY",
+        secret_key="SECRET_TEST_READONLY",
+        region="kr-standard",
+        session_token="STS_TOK",
+        now_utc=fixed_dt,
+    )
+    assert q_s3 == "list-type=2&prefix=docs%2F"
+    assert h_s3["Host"] == "minio.corp:9000"
+    assert h_s3["x-amz-security-token"] == "STS_TOK"
+    assert "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token" in h_s3["Authorization"]
+    assert "Credential=AKIA_TEST_READONLY/20261217/kr-standard/s3/aws4_request" in h_s3["Authorization"]
+
+    # S3 XML DTD / ENTITY bomb rejected pre-parse
+    with pytest.raises(SourceSyncError, match="DTD/ENTITY"):
+        parse_s3_list_objects_v2_xml(b'<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "x">]><ListBucketResult/>')
+
+    # S3 Adapter end-to-end (multi-page + loop breaker + 301 region hint + modify + delete)
+    s3_creds = tmp_path / "s3.creds"
+    s3_creds.write_text("[default]\naws_access_key_id = AK_RO\naws_secret_access_key = SK_RO\n", encoding="utf-8")
+    os.chmod(s3_creds, 0o600)
+    register_source(
+        "s3-wiki",
+        "s3://team-kb/wiki",
+        project="remote-proj",
+        endpoint="https://minio.corp.internal:9000",
+        region="auto",
+        allow_private_endpoint=True,
+        creds_file=str(s3_creds),
+        home=home,
+    )
+    s3_mode = {"phase": "page2", "loop": False, "redir": False}
+
+    def fake_s3_http(url, *, method="GET", headers=None, max_redirects=0, **kwargs):
+        assert max_redirects == 0
+        assert "AWS4-HMAC-SHA256" in (headers or {}).get("Authorization", "")
+        if s3_mode["redir"]:
+            return 301, {"x-amz-bucket-region": "ap-northeast-2"}, b"", url
+        if "list-type=2" in url:
+            if s3_mode["loop"]:
+                xml = (
+                    b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    b"<IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken>"
+                    b"<Contents><Key>wiki/a.md</Key><ETag>\"e1\"</ETag><Size>30</Size><LastModified>2026-12-17T00:00:00Z</LastModified></Contents>"
+                    b"</ListBucketResult>"
+                )
+                return 200, {}, xml, url
+            if "continuation-token=tok1" in url:
+                xml = (
+                    b"<ListBucketResult><IsTruncated>false</IsTruncated>"
+                    b"<Contents><Key>wiki/b.md</Key><ETag>\"e2\"</ETag><Size>30</Size><LastModified>2026-12-17T00:00:00Z</LastModified></Contents>"
+                    b"</ListBucketResult>"
+                )
+                return 200, {}, xml, url
+            if s3_mode["phase"] == "delete_b":
+                xml = (
+                    b"<ListBucketResult><IsTruncated>false</IsTruncated>"
+                    b"<Contents><Key>wiki/a.md</Key><ETag>\"e1\"</ETag><Size>30</Size><LastModified>2026-12-17T00:00:00Z</LastModified></Contents>"
+                    b"</ListBucketResult>"
+                )
+                return 200, {}, xml, url
+            xml = (
+                b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken>"
+                b"<Contents><Key>wiki/</Key><ETag>\"dir\"</ETag><Size>0</Size></Contents>"
+                b"<Contents><Key>wiki/a.md</Key><ETag>\"e1\"</ETag><Size>30</Size><LastModified>2026-12-17T00:00:00Z</LastModified></Contents>"
+                b"</ListBucketResult>"
+            )
+            return 200, {}, xml, url
+        if url.endswith("/team-kb/wiki/a.md"):
+            return 200, {}, b"# S3 Doc A\nAlpha constant 11.\n", url
+        if url.endswith("/team-kb/wiki/b.md"):
+            return 200, {}, b"# S3 Doc B\nBeta constant 22.\n", url
+        return 404, {}, b"", url
+
+    r_s3_1 = sync_source("s3-wiki", home=home, http_request=fake_s3_http)
+    assert r_s3_1["ok"] is True and r_s3_1["added"] == 2 and r_s3_1["is_complete"] is True
+
+    # Duplicate NextContinuationToken pagination loop -> is_complete=False, 0 deletions!
+    s3_mode["loop"] = True
+    r_s3_loop = sync_source("s3-wiki", home=home, http_request=fake_s3_http)
+    assert r_s3_loop["is_complete"] is False and r_s3_loop["deleted"] == 0
+    s3_mode["loop"] = False
+
+    # 301 redirect fails closed with region hint
+    s3_mode["redir"] = True
+    with pytest.raises(SourceSyncError, match="ap-northeast-2"):
+        sync_source("s3-wiki", home=home, http_request=fake_s3_http)
+    s3_mode["redir"] = False
+
+    # Clean deletion of b.md
+    s3_mode["phase"] = "delete_b"
+    r_s3_del = sync_source("s3-wiki", home=home, http_request=fake_s3_http)
+    assert r_s3_del["deleted"] == 1 and r_s3_del["chunks_revoked"] == 1
+
+
+def test_v096_redteam_pass1_regressions(tmp_path, monkeypatch):
+    """Regressions for all Red-Team Pass-1 findings (H1-H7, M8-M12)."""
+    import base64
+    import os
+    import threading
+    import time
+    from mories_lite import (
+        MoriesLiteStore,
+        PersonalLiteError,
+        SourceSyncError,
+        init_project,
+        load_sources,
+        register_source,
+        run_watcher_loop,
+        sync_source,
+    )
+    from mories_lite.sources import S3WikiAdapter, parse_s3_list_objects_v2_xml
+    from mories_lite.sync import stop_watcher, watch_lock_path
+
+    home = tmp_path / "rt_home"
+    # M12: load_sources() on fresh home must NOT create .sources.json.lock
+    assert load_sources(home=home) == {}
+    assert not (home / ".sources.json.lock").exists()
+
+    init_project("rt-proj", home=home)
+
+    # H1: --profile claude-md sync upserts working_state cleanly (no AttributeError)
+    cm_dir = tmp_path / "cm_vault"
+    cm_dir.mkdir()
+    (cm_dir / "CLAUDE.md").write_text(
+        "# Project Rules\n- Always use TLS 1.3 on port 9443.\n- NEVER use deprecated port 8080.\n- Do not modify legacy_auth.py.\n",
+        encoding="utf-8",
+    )
+    register_source("cm-src", str(cm_dir), project="rt-proj", profile="claude-md", home=home)
+    r_cm = sync_source("cm-src", home=home)
+    assert r_cm["ok"] is True and r_cm["working_states_upserted"] >= 1
+
+    # H2: sync --audit accurately reports audit_conflicts >= 1
+    conf_dir = tmp_path / "conf_vault"
+    conf_dir.mkdir()
+    (conf_dir / "a.md").write_text("# Gateway A\nPayment gateway listens on port 8080.\n", encoding="utf-8")
+    (conf_dir / "b.md").write_text("# Gateway B\nPayment gateway listens on port 9443.\n", encoding="utf-8")
+    init_project("conf-proj", home=home)
+    register_source("conf-src", str(conf_dir), project="conf-proj", home=home)
+    r_conf = sync_source("conf-src", home=home, run_audit=True)
+    assert r_conf["ok"] is True and int(r_conf.get("audit_conflicts", 0)) >= 1
+
+    # H3: Custom GitHub --endpoint MUST NOT receive ambient GITHUB_TOKEN
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_personal_ambient_token_must_not_leak")
+    register_source(
+        "ghes-wiki",
+        "github://corp/docs@main",
+        project="rt-proj",
+        endpoint="https://git.corp.internal/api/v3",
+        allow_private_endpoint=True,
+        home=home,
+    )
+    seen_hdrs: List[Dict[str, str]] = []
+
+    def fake_ghes(url, *, headers=None, **kw):
+        seen_hdrs.append(dict(headers or {}))
+        return 304, {}, b"", url
+
+    sync_source("ghes-wiki", home=home, http_request=fake_ghes)
+    assert seen_hdrs and "Authorization" not in seen_hdrs[0]
+
+    # H4: UTF-16LE XML DTD bomb rejected pre-parse
+    utf16_bomb = '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY x "a">]><ListBucketResult/>'.encode("utf-16")
+    with pytest.raises(SourceSyncError, match="non-UTF-8|NUL|DTD"):
+        parse_s3_list_objects_v2_xml(utf16_bomb)
+
+    # H5: crypto_enabled=True fails closed on wrong KEK in get_sync_files + 0 idle writes after seed
+    kek1 = base64.b64encode(os.urandom(32)).decode("ascii")
+    kek2 = base64.b64encode(os.urandom(32)).decode("ascii")
+    monkeypatch.setenv("MORIES_LITE_KEK_B64", kek1)
+    cv = tmp_path / "cv_vault"
+    cv.mkdir()
+    (cv / "note.md").write_text("# Crypto Note\nAlpha value 77.\n", encoding="utf-8")
+    cdb = home / "projects" / "enc-proj.db"
+    c_eng = MoriesLiteStore(db_path=cdb, local_ml_mode="off", crypto_enabled=True)
+    c_eng.close()
+    register_source("cv-src", str(cv), project="enc-proj", home=home)
+    assert sync_source("cv-src", home=home)["added"] == 1
+    # Wrong KEK must raise PersonalLiteError (fail closed, never swallow!)
+    monkeypatch.setenv("MORIES_LITE_KEK_B64", kek2)
+    c_bad = MoriesLiteStore(db_path=cdb, local_ml_mode="off", crypto_enabled=True)
+    try:
+        with pytest.raises(PersonalLiteError):
+            c_bad.get_sync_files("cv-src")
+    finally:
+        c_bad.close()
+    monkeypatch.setenv("MORIES_LITE_KEK_B64", kek1)
+    # Idle watcher on crypto DB: 0 delta writes after initial seed
+    res_w_c = run_watcher_loop(home=home, sources_filter=["cv-src"], interval_sec=5, debounce_sec=0.0, once=True)
+    assert res_w_c["ok"] is True and res_w_c["deltas_committed"] == 0
+    monkeypatch.delenv("MORIES_LITE_KEK_B64", raising=False)
+
+    # H7: Local watcher transient deletion is debounced (not immediately revoked during debounce_sec)
+    deb_home = tmp_path / "deb_home"
+    deb_v = tmp_path / "deb_vault"
+    deb_v.mkdir()
+    (deb_v / "live.md").write_text("# Live Doc\nMust survive transient unlink.\n", encoding="utf-8")
+    init_project("deb-proj", home=deb_home)
+    register_source("deb-src", str(deb_v), project="deb-proj", interval_sec=5, home=deb_home)
+    assert sync_source("deb-src", home=deb_home)["added"] == 1
+    # Delete file right before starting watcher with debounce=30s; stop after 0.6s -> must NOT revoke!
+    (deb_v / "live.md").unlink()
+    w_res_box: Dict[str, Any] = {}
+
+    def _run_deb_w():
+        w_res_box["res"] = run_watcher_loop(home=deb_home, sources_filter=["deb-src"], interval_sec=5, debounce_sec=30.0, once=False)
+
+    t_w = threading.Thread(target=_run_deb_w, daemon=True)
+    t_w.start()
+    time.sleep(0.6)
+    stop_watcher(home=deb_home)
+    t_w.join(timeout=4.0)
+    assert w_res_box.get("res", {}).get("deltas_committed", 0) == 0
+    st_deb = MoriesLiteStore(db_path=deb_home / "projects" / "deb-proj.db", local_ml_mode="off")
+    try:
+        assert len(st_deb.get_sync_files("deb-src")) == 1
+    finally:
+        st_deb.close()
+
+    # M8: Frontmatter `supersedes: readme` in src-a MUST NOT supersede src-b/README.md
+    iso_home = tmp_path / "iso_home"
+    init_project("iso-proj", home=iso_home)
+    va = tmp_path / "iso_a"
+    vb = tmp_path / "iso_b"
+    va.mkdir()
+    vb.mkdir()
+    (vb / "README.md").write_text("# B Readme\nB canonical fact.\n", encoding="utf-8")
+    register_source("src-b", str(vb), project="iso-proj", home=iso_home)
+    assert sync_source("src-b", home=iso_home)["added"] == 1
+    (va / "override.md").write_text("---\nsupersedes: [readme]\n---\n# A Override\nA trying to supersede B.\n", encoding="utf-8")
+    register_source("src-a", str(va), project="iso-proj", home=iso_home)
+    r_iso = sync_source("src-a", home=iso_home)
+    assert r_iso["relations_linked"] == 0
+    st_iso = MoriesLiteStore(db_path=iso_home / "projects" / "iso-proj.db", local_ml_mode="off")
+    try:
+        rec_b = st_iso.recall("B canonical fact", c3_mode="prune_and_hydrate")
+        assert rec_b["items"] and "B canonical fact" in rec_b["items"][0]["content"]
+    finally:
+        st_iso.close()
+
+    # M9: IPv6 loopback S3 endpoint formats `[::1]:9000` cleanly in URL & Host header
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AK")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "SK")
+    s3_v6 = S3WikiAdapter(
+        {
+            "source_id": "v6-s3",
+            "kind": "s3",
+            "uri": "s3://mybucket/docs",
+            "endpoint": "http://[::1]:9000",
+            "region": "us-east-1",
+            "allow_private_endpoint": True,
+            "auth": {"env_prefix": "AWS_"},
+        }
+    )
+    url_v6, host_v6, _canon_v6, is_http_v6 = s3_v6._build_url_and_canonical("docs/a.md")
+    assert host_v6 == "[::1]:9000" and url_v6 == "http://[::1]:9000/mybucket/docs/a.md" and is_http_v6 is True
+
+
 
 
 

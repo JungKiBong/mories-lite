@@ -262,6 +262,7 @@ def _overview_payload(
     projects: Sequence[Mapping[str, Any]] = (),
     active_project: str = "personal",
     mcp_active_project: Optional[str] = None,
+    home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     ns = _validate_namespace(namespace)
     conn = store._require_conn()
@@ -387,6 +388,29 @@ def _overview_payload(
         conflict_ids=conflict_ids,
         max_nodes=24,
     )
+    synced_sources_out: List[Dict[str, Any]] = []
+    watch_status_out: Dict[str, Any] = {"running": False, "last_delta_at": ""}
+    try:
+        from .sources import load_sources as _load_sources, sanitize_source_for_ui as _sanitize_source
+        from .sync import get_watch_status as _get_watch_status
+
+        ws_info = _get_watch_status(home=home, clean_stale=False)
+        watch_status_out = {
+            "running": bool(ws_info.get("running")),
+            "last_delta_at": str(ws_info.get("last_delta_at") or ""),
+        }
+        reg = _load_sources(home=home)
+        for sid, cfg in sorted(reg.items()):
+            if str(cfg.get("project") or "personal") != str(active_project or "personal"):
+                continue
+            s_entry = _sanitize_source(cfg)
+            meta_s = store.get_sync_source_meta(sid)
+            s_entry["last_sync_at"] = str(meta_s.get("last_sync_at") or "")
+            s_entry["last_status"] = str(meta_s.get("last_status") or "never")
+            s_entry["files_tracked"] = int(meta_s.get("files_tracked") or 0)
+            synced_sources_out.append(s_entry)
+    except Exception:
+        pass
     return {
         "ok": True,
         "active_project": active_project,
@@ -409,6 +433,8 @@ def _overview_payload(
         "recent_items": recent_items,
         "graph": overview_graph,
         "projects": public_projects,
+        "synced_sources": synced_sources_out,
+        "watch_status": watch_status_out,
     }
 
 
@@ -1046,6 +1072,10 @@ def _render_provenance_kv_html(
         )
     if meta.get("source_pack"):
         rows.append(("Knowledge Pack", f'<span class="badge pack">pack:{html.escape(str(meta.get("source_pack")), quote=True)}</span>'))
+    if meta.get("source_id"):
+        rows.append(("Sync Source", f'<span class="badge pack">source:{html.escape(str(meta.get("source_id")), quote=True)}</span>'))
+    if meta.get("source_uri"):
+        rows.append(("Source URI", f'<code>{html.escape(str(meta.get("source_uri")), quote=True)}</code>'))
     if isinstance(meta.get("identifiers"), list) and meta["identifiers"]:
         rows.append(("Identifiers", html.escape(", ".join(str(x) for x in meta["identifiers"][:16]), quote=True)))
     if isinstance(meta.get("tags"), list) and meta["tags"]:
@@ -1140,6 +1170,8 @@ def render_item_html(
     ]
     if meta.get("source_pack"):
         badges.append(f'<span class="badge pack">pack:{html.escape(str(meta.get("source_pack")), quote=True)}</span>')
+    if meta.get("source_id"):
+        badges.append(f'<span class="badge pack">source:{html.escape(str(meta.get("source_id")), quote=True)}</span>')
     if any(str(lk.get("rel_type")) == "SUPERSEDES" and str(lk.get("direction")) == "inbound" for lk in links if isinstance(lk, Mapping)):
         badges.append(f'<span class="badge warn">{html.escape(lbl["superseded"], quote=True)}</span>')
     if any(str(lk.get("rel_type")) == "CONTRADICTS" for lk in links if isinstance(lk, Mapping)):
@@ -1562,6 +1594,7 @@ _DASHBOARD_HTML = """<!doctype html>
       <button class="tab-btn active" id="tabExportBtn" type="button" data-i18n="tab_export">Export Pack (pack create)</button>
       <button class="tab-btn" id="tabImportBtn" type="button" data-i18n="tab_import">Import Pack (pack verify / install)</button>
       <button class="tab-btn" id="tabMigrateBtn" type="button" data-i18n="tab_migrate">Migrate Docs / Vault (Obsidian · LLM-Wiki · R&amp;D)</button>
+      <button class="tab-btn" id="tabSyncBtn" type="button" data-i18n="tab_sync">Sync Multi-Wiki (Local · GitHub · S3)</button>
     </div>
 
     <div id="packExportPane">
@@ -1725,6 +1758,52 @@ _DASHBOARD_HTML = """<!doctype html>
         <pre class="cmd-box" id="migPrompt"></pre>
       </div>
     </div>
+
+    <div id="packSyncPane" style="display:none;">
+      <div class="pack-grid">
+        <div class="pack-field">
+          <label for="syncId">Source Name (slug)</label>
+          <input id="syncId" type="text" value="team-wiki" placeholder="e.g. rd-wiki, eng-github, minio-kb" />
+        </div>
+        <div class="pack-field" style="grid-column: span 2;">
+          <label for="syncUri">Wiki URI (Local folder, github://owner/repo@main/docs, or s3://bucket/prefix)</label>
+          <input id="syncUri" type="text" placeholder="github://org/llm-wiki@main/docs  or  s3://bucket/wiki  or  ~/Obsidian/Vault" />
+        </div>
+        <div class="pack-field">
+          <label for="syncProfile">Wiki Profile</label>
+          <select id="syncProfile">
+            <option value="obsidian" selected>obsidian</option>
+            <option value="llm-wiki">llm-wiki</option>
+            <option value="rd">rd (.md/.txt + tables/LaTeX)</option>
+            <option value="claude-md">claude-md</option>
+          </select>
+        </div>
+        <div class="pack-field">
+          <label for="syncInterval">Watch Interval (sec)</label>
+          <input id="syncInterval" type="text" value="300" placeholder="300" />
+        </div>
+        <div class="pack-field">
+          <label for="syncAuthRef">Optional Auth Env Var / 0600 Creds Path (zero raw tokens!)</label>
+          <input id="syncAuthRef" type="text" placeholder="GITHUB_TOKEN  or  ~/.mories/lite/keys/gh.token" />
+        </div>
+        <div class="pack-field">
+          <label for="syncEndpoint">Optional Custom HTTPS Endpoint (MinIO / R2 / GHES)</label>
+          <input id="syncEndpoint" type="text" placeholder="e.g. https://minio.corp.internal" />
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input id="syncWatchChk" type="checkbox" checked /> Include <code>mories-lite watch start</code> (zero-write idle watcher)</label>
+        <label><input id="syncPrivateChk" type="checkbox" /> <code>--allow-private-endpoint</code> (corporate RFC1918 MinIO; IMDS still blocked)</label>
+      </div>
+      <div id="syncWarn" class="warn-text"></div>
+      <div class="cmd-wrap">
+        <div class="cmd-head">
+          <span class="sub">Generated 0-LLM Multi-Wiki Sync CLI Commands</span>
+          <button class="secondary" id="copySyncCmdBtn" type="button">Copy CLI</button>
+        </div>
+        <pre class="cmd-box" id="syncCmd"></pre>
+      </div>
+    </div>
   </section>
 
   <div class="split">
@@ -1753,6 +1832,10 @@ _DASHBOARD_HTML = """<!doctype html>
         <div class="chips" id="packsBox"></div>
         <div style="margin-top:10px;" class="sub" data-i18n="tags_sub">Top Tags (click to filter)</div>
         <div class="chips" id="tagsBox"></div>
+      </section>
+      <section class="card" style="margin-bottom:16px;">
+        <h2 data-i18n="synced_sources_heading">Synced Wiki Sources (0-LLM)</h2>
+        <div id="syncSourcesBox" class="muted"></div>
       </section>
       <section class="card" style="margin-bottom:16px;">
         <h2 data-i18n="conflicts_heading">0-LLM Conflict Audit</h2>
@@ -1817,6 +1900,9 @@ _DASHBOARD_JS = """(function() {
       tab_export: "Export Pack (pack create)",
       tab_import: "Import Pack (pack verify / install)",
       tab_migrate: "Migrate Docs / Vault (Obsidian · LLM-Wiki · R&D)",
+      tab_sync: "Sync Multi-Wiki (Local · GitHub · S3)",
+      synced_sources_heading: "Synced Wiki Sources (0-LLM)",
+      no_synced_sources: "No synced wiki sources registered for this project yet (use the Sync Multi-Wiki tab or `mories-lite source add`).",
       imp_name_lbl: "Pack Name Override (optional)",
       imp_asproj_lbl: "Install as Isolated New Project DB (--as-project, optional)",
       imp_sha_lbl: "SHA-256 Pin (optional; required for raw remote .db)",
@@ -1868,6 +1954,9 @@ _DASHBOARD_JS = """(function() {
       tab_export: "팩 내보내기 (pack create)",
       tab_import: "팩 가져오기 (GitHub / 로컬)",
       tab_migrate: "문서 / 볼트 마이그레이션 (Obsidian · LLM-Wiki · R&D)",
+      tab_sync: "멀티 위키 자동 동기화 (로컬 · GitHub · S3)",
+      synced_sources_heading: "동기화 중인 위키 소스 (0-LLM)",
+      no_synced_sources: "이 프로젝트에 등록된 자동 동기화 위키가 없습니다 (멀티 위키 자동 동기화 탭 또는 `mories-lite source add` 사용).",
       imp_name_lbl: "팩 이름 지정 (선택)",
       imp_asproj_lbl: "독립 신규 프로젝트 DB로 설치 (--as-project, 선택)",
       imp_sha_lbl: "SHA-256 핀 (선택; 원격 .db 직접 지정 시 필수)",
@@ -2178,6 +2267,44 @@ _DASHBOARD_JS = """(function() {
       "3. Report the imported item count, RELATED_TO graph edges created, and any 0-LLM conflicts detected."
     ];
     el("migPrompt").textContent = promptLines.join("\\n");
+  }
+
+  function updateSyncCommands() {
+    const sid = cleanSlug(el("syncId").value, "team-wiki");
+    const uri = stripCtrl(el("syncUri").value) || "github://org/llm-wiki@main/docs";
+    const prof = el("syncProfile").value || "obsidian";
+    const iv = Math.max(5, parseInt(el("syncInterval").value || "300", 10) || 300);
+    const authRef = stripCtrl(el("syncAuthRef").value);
+    const ep = stripCtrl(el("syncEndpoint").value);
+    const addWatch = Boolean(el("syncWatchChk").checked);
+    const allowPriv = Boolean(el("syncPrivateChk").checked);
+
+    const warns = [];
+    if (authRef && /^(ghp_|github_pat_|AKIA|ASIA|pypi-)/.test(authRef)) {
+      warns.push("Never paste a raw secret token here — pass an ENV VAR name (e.g. GITHUB_TOKEN) or a 0600 file path!");
+    }
+    el("syncWarn").textContent = warns.join(" ");
+
+    const addParts = ["mories-lite", "source", "add", shQuote(sid), shQuote(uri), "--profile=" + shQuote(prof), "--interval=" + String(iv)];
+    if (isNamedProject(currentProject)) addParts.push("--project=" + shQuote(currentProject));
+    if (ep) addParts.push("--endpoint=" + shQuote(ep));
+    if (allowPriv) addParts.push("--allow-private-endpoint");
+    if (authRef) {
+      const isS3 = uri.toLowerCase().startsWith("s3://");
+      const isEnv = /^[A-Z][A-Z0-9_]{1,63}$/.test(authRef);
+      if (isS3) {
+        addParts.push((isEnv ? "--env-prefix=" : "--creds-file=") + shQuote(authRef));
+      } else {
+        addParts.push((isEnv ? "--auth-env=" : "--token-file=") + shQuote(authRef));
+      }
+    }
+    const lines = [
+      addParts.join(" "),
+      "mories-lite sync " + shQuote(sid) + " --dry-run",
+      "mories-lite sync " + shQuote(sid),
+    ];
+    if (addWatch) lines.push("mories-lite watch start --interval=" + String(Math.min(iv, 60)));
+    el("syncCmd").textContent = lines.join("\\n");
   }
 
   function handlePickedFolderFiles(fileList) {
@@ -2608,6 +2735,25 @@ _DASHBOARD_JS = """(function() {
       tbox.appendChild(c);
     });
 
+    const sbox = el("syncSourcesBox");
+    if (sbox) {
+      clear(sbox);
+      const wsInfo = data.watch_status || {};
+      const wBadge = mk("div", "sub", (currentLang === "ko" ? "워처 상태: " : "Watcher: ") + (wsInfo.running ? "RUNNING" : "STOPPED"));
+      sbox.appendChild(wBadge);
+      const srcs = data.synced_sources || [];
+      if (!srcs.length) {
+        sbox.appendChild(mk("div", "muted", tr("no_synced_sources")));
+      } else {
+        srcs.forEach((s) => {
+          const d = mk("div", "item");
+          d.appendChild(mk("div", "rel-tag", "[" + String(s.kind || "local").toUpperCase() + "] " + s.source_id + " (" + (s.files_tracked || 0) + " files)"));
+          d.appendChild(mk("div", "muted", (s.uri || "") + " · " + (s.last_status || "never") + (s.last_sync_at ? (" · " + String(s.last_sync_at).slice(0, 19)) : "")));
+          sbox.appendChild(d);
+        });
+      }
+    }
+
     const cbox = el("conflictsBox");
     clear(cbox);
     if (data.audit_deferred) {
@@ -2714,6 +2860,7 @@ _DASHBOARD_JS = """(function() {
     updateSelectionUI();
     updatePackImportCommands();
     updateMigrateCommands();
+    updateSyncCommands();
     if (el("qInput").value.trim()) { loadOverview().then(runSearch); } else { loadOverview(); }
   });
   el("refreshBtn").addEventListener("click", () => { loadOverview(); if (el("qInput").value.trim()) runSearch(); });
@@ -2744,6 +2891,7 @@ _DASHBOARD_JS = """(function() {
       ["export", "tabExportBtn", "packExportPane"],
       ["import", "tabImportBtn", "packImportPane"],
       ["migrate", "tabMigrateBtn", "packMigratePane"],
+      ["sync", "tabSyncBtn", "packSyncPane"],
     ];
     map.forEach(([key, btnId, paneId]) => {
       const on = key === which;
@@ -2754,6 +2902,7 @@ _DASHBOARD_JS = """(function() {
   el("tabExportBtn").addEventListener("click", () => activateComposerTab("export"));
   el("tabImportBtn").addEventListener("click", () => activateComposerTab("import"));
   el("tabMigrateBtn").addEventListener("click", () => activateComposerTab("migrate"));
+  el("tabSyncBtn").addEventListener("click", () => activateComposerTab("sync"));
 
   ["pkName", "pkOut", "pkFmt", "pkTitle", "pkIncTags", "pkIncExp", "pkIncWs", "pkExSup", "pkExExt", "pkReadOnly", "pkEncrypt"].forEach((id) => {
     el(id).addEventListener("input", updatePackExportCommands);
@@ -2783,6 +2932,11 @@ _DASHBOARD_JS = """(function() {
     el(id).addEventListener("input", updateMigrateCommands);
     el(id).addEventListener("change", updateMigrateCommands);
   });
+  ["syncId", "syncUri", "syncProfile", "syncInterval", "syncAuthRef", "syncEndpoint", "syncWatchChk", "syncPrivateChk"].forEach((id) => {
+    el(id).addEventListener("input", updateSyncCommands);
+    el(id).addEventListener("change", updateSyncCommands);
+  });
+  el("copySyncCmdBtn").addEventListener("click", () => copyTextToClipboard(el("syncCmd").textContent, el("copySyncCmdBtn")));
   el("migPickBtn").addEventListener("click", () => el("migDirPicker").click());
   el("migDirPicker").addEventListener("change", (e) => {
     handlePickedFolderFiles(e.target.files);
@@ -2802,6 +2956,7 @@ _DASHBOARD_JS = """(function() {
   updatePackExportCommands();
   updatePackImportCommands();
   updateMigrateCommands();
+  updateSyncCommands();
   loadOverview();
 })();
 """
@@ -3082,6 +3237,7 @@ class _MoriesLiteUIHandler(BaseHTTPRequestHandler):
                     projects=self.server._allowed_projects_catalog(),
                     active_project=slug,
                     mcp_active_project=self.server._current_mcp_active_project(),
+                    home=self.server._ui_home,
                 )
                 self._send_json(HTTPStatus.OK, payload, head_only=head_only)
                 return

@@ -1056,6 +1056,193 @@ def _parse_claude_md_profile(
         }
 
 
+_STRICT_SENSITIVE_ANCESTORS: frozenset[str] = frozenset(
+    {".ssh", ".gnupg", ".aws", ".kube", "secrets", "credentials"}
+)
+
+
+def is_safe_wiki_relpath(rel_posix: str, *, profile: str = "obsidian") -> Tuple[bool, str]:
+    """Validate a relative POSIX path across local, GitHub, and S3 adapters identically.
+
+    Returns `(True, "ok")` or `(False, reason)` where reason is `"invalid" | "sensitive" | "ext"`.
+    """
+    raw = str(rel_posix or "").strip()
+    if not raw or len(raw) > 1024:
+        return False, "invalid"
+    if raw.startswith("/") or "\\" in raw or "\x00" in raw:
+        return False, "invalid"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return False, "invalid"
+    parts = raw.split("/")
+    if any(not seg or seg in (".", "..") for seg in parts):
+        return False, "invalid"
+    for seg in parts[:-1]:
+        low = seg.lower()
+        if seg.startswith(".") or low in _SKIP_DIRS or low in _STRICT_SENSITIVE_ANCESTORS or _SENSITIVE_NAME_RE.search(seg):
+            return False, "sensitive"
+    fname = parts[-1]
+    if fname.startswith(".") or _SENSITIVE_NAME_RE.search(fname):
+        return False, "sensitive"
+    prof = str(profile or "obsidian").strip().lower()
+    allowed_exts = (".md", ".markdown", ".txt") if prof == "rd" else (".md", ".markdown")
+    low_name = fname.lower()
+    if not any(low_name.endswith(ext) for ext in allowed_exts):
+        return False, "ext"
+    return True, "ok"
+
+
+def build_scoped_source_file(rel_posix: str, source_id: Optional[str] = None) -> str:
+    """Build a viewer-safe `source_file` (<= 200 chars) scoped by `source_id` when syncing multiple wikis."""
+    clean_rel = str(rel_posix or "").strip().lstrip("/")
+    if not source_id:
+        return clean_rel[:200]
+    scoped = f"{source_id}/{clean_rel}"
+    if len(scoped) <= 200:
+        return scoped
+    digest = hashlib.sha256(scoped.encode("utf-8")).hexdigest()[:10]
+    ext = Path(clean_rel).suffix[:16]
+    keep = max(1, 200 - len(source_id) - 1 - 1 - len(digest) - len(ext))
+    return f"{source_id}/{clean_rel[:keep]}_{digest}{ext}"[:200]
+
+
+def parse_wiki_document_text(
+    rel_posix: str,
+    raw_text: str,
+    *,
+    profile: str = "obsidian",
+    default_kind: str = "fact",
+    source_id: Optional[str] = None,
+    source_uri: Optional[str] = None,
+    bundle: Optional[ParsedWikiBundle] = None,
+) -> ParsedWikiBundle:
+    """Parse a single Markdown/text wiki document in memory (0-LLM) into `ParsedWikiBundle`.
+
+    Reused identically by local `parse_wiki_source` and remote `local`/`github`/`s3` sync adapters.
+    """
+    prof = str(profile or "obsidian").strip().lower()
+    if prof not in ("obsidian", "llm-wiki", "claude-md", "rd"):
+        raise PersonalLiteValidationError(
+            f"Unsupported import profile {profile!r}; expected 'obsidian', 'llm-wiki', 'rd', or 'claude-md'"
+        )
+    out_bundle = bundle if bundle is not None else ParsedWikiBundle(source_root=str(source_id or rel_posix), profile=prof)
+    rel = Path(rel_posix)
+    scoped_source_file = build_scoped_source_file(rel_posix, source_id=source_id)
+    clean_uri = str(source_uri or "").strip()[:300] or None
+
+    fm, body = parse_yaml_frontmatter(raw_text)
+    norm_raw = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if norm_raw.startswith("\ufeff"):
+        norm_raw = norm_raw[1:]
+    body_start_line = 1
+    if fm or (bool(re.match(r"^---[ \t]*\n", norm_raw)) and body != norm_raw):
+        prefix_raw = norm_raw[: len(norm_raw) - len(body)]
+        body_start_line = prefix_raw.count("\n") + 1
+    rel_no_ext = rel.with_suffix("").as_posix().lower()
+    stem_low = rel.stem.lower()
+    title = str(fm.get("title") or _extract_first_h1(body) or rel.stem).strip()[:160]
+    rd_meta = _extract_rd_metadata(rel, title, fm, body)
+    valid_time = _normalize_valid_time(fm.get("valid_time") or fm.get("date") or fm.get("updated")) or rd_meta["inferred_date"]
+    subject_id = str(fm.get("subject_id") or "").strip() or None
+    status_low = str(fm.get("status") or "").strip().lower()
+    is_deprecated = status_low in ("deprecated", "superseded", "revoked", "archived")
+    sup_refs = _normalize_ref_list(fm.get("supersedes"))
+    con_refs = _normalize_ref_list(fm.get("contradicts"))
+
+    source_keys = list(dict.fromkeys([
+        k for k in (rel_no_ext, stem_low, str(fm.get("id") or "").strip().lower(), title.lower()) if k
+    ]))
+    if source_id:
+        scoped_no_ext = f"{source_id}/{rel_no_ext}".lower()
+        if scoped_no_ext not in source_keys:
+            source_keys.insert(0, scoped_no_ext)
+    for ident in rd_meta["identifiers"]:
+        il = ident.lower()
+        if il not in source_keys:
+            source_keys.append(il)
+
+    if prof == "claude-md":
+        _parse_claude_md_profile(
+            scoped_source_file,
+            title,
+            body,
+            valid_time=valid_time,
+            source_keys=source_keys,
+            bundle=out_bundle,
+        )
+        if source_id:
+            for rec in out_bundle.records:
+                if rec.source_file == scoped_source_file:
+                    rec.metadata.setdefault("source_id", source_id)
+                    rec.metadata.setdefault("source_rel_path", rel_posix[:200])
+                    if clean_uri:
+                        rec.metadata.setdefault("source_uri", clean_uri)
+        return out_bundle
+
+    kind = _infer_memory_kind(rel, fm, default_kind, doc_type=rd_meta["doc_type"])
+    wikilinks = rd_meta["wikilinks"]
+    tags = rd_meta["tags"]
+    # Reserve exact max space for "[title / heading (part NN)] " prefix so content never slices off a table/formula tail
+    max_sec_chars = max(1024, MAX_CHUNK_CHARS - (len(title) + 230))
+    sections = _split_markdown_sections(
+        body,
+        default_title=title,
+        body_start_line=body_start_line,
+        max_chunk_chars=max_sec_chars,
+    )
+    if not sections:
+        return out_bundle
+
+    for idx, (heading, sec_text, line_start, line_end, page_num) in enumerate(sections):
+        prefix = f"[{title}]" if heading.lower() == title.lower() else f"[{title} / {heading}]"
+        content = f"{prefix} {sec_text}".strip()
+        if len(content) > MAX_CHUNK_CHARS:
+            content = content[:MAX_CHUNK_CHARS]
+        chunk_rd = _extract_chunk_rd_artifacts(sec_text, rel)
+        meta: Dict[str, Any] = {
+            "source_file": scoped_source_file,
+            "heading": heading[:200],
+            "line_start": line_start,
+            "line_end": line_end,
+            "profile": prof,
+            "doc_type": rd_meta["doc_type"],
+        }
+        if source_id:
+            meta["source_id"] = source_id
+            meta["source_rel_path"] = rel_posix[:200]
+        if clean_uri:
+            meta["source_uri"] = clean_uri
+        if page_num is not None:
+            meta["page"] = page_num
+        if tags:
+            meta["tags"] = tags
+        if rd_meta["identifiers"]:
+            meta["identifiers"] = rd_meta["identifiers"]
+        if rd_meta["attributes"]:
+            meta["attributes"] = rd_meta["attributes"]
+        if wikilinks:
+            meta["wikilinks"] = [str(w)[:128] for w in wikilinks]
+        meta.update(chunk_rd)
+        meta = _fit_metadata_budget(meta)
+        out_bundle.records.append(
+            ParsedRecord(
+                source_file=scoped_source_file,
+                source_keys=source_keys,
+                chunk_index=idx,
+                content=content,
+                memory_kind=kind,
+                valid_time=valid_time,
+                subject_id=subject_id,
+                supersedes_refs=sup_refs if idx == 0 else [],
+                contradicts_refs=con_refs if idx == 0 else [],
+                related_refs=rd_meta["related_refs"] if idx == 0 else [],
+                deprecated=is_deprecated,
+                metadata=meta,
+            )
+        )
+
+    return out_bundle
+
+
 def parse_wiki_source(
     source_path: str | Path,
     *,
@@ -1081,11 +1268,10 @@ def parse_wiki_source(
 
     md_files: List[Tuple[Path, Path]] = []
     if resolved.is_file():
-        strict_sensitive_ancestors = frozenset({".ssh", ".gnupg", ".aws", ".kube", "secrets", "credentials"})
         parent_sensitive = (
             resolved.parent.name.lower() in _SKIP_DIRS
             or bool(_SENSITIVE_NAME_RE.search(resolved.parent.name))
-            or any(part.lower() in strict_sensitive_ancestors for part in resolved.parent.parts)
+            or any(part.lower() in _STRICT_SENSITIVE_ANCESTORS for part in resolved.parent.parts)
         )
         if resolved.name.startswith(".") or _SENSITIVE_NAME_RE.search(resolved.name) or parent_sensitive:
             bundle.files_skipped_sensitive += 1
@@ -1146,101 +1332,12 @@ def parse_wiki_source(
             continue
         total_bytes += fsize
         bundle.files_scanned += 1
-
-        fm, body = parse_yaml_frontmatter(raw_text)
-        norm_raw = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-        if norm_raw.startswith("\ufeff"):
-            norm_raw = norm_raw[1:]
-        body_start_line = 1
-        if fm or (bool(re.match(r"^---[ \t]*\n", norm_raw)) and body != norm_raw):
-            prefix_raw = norm_raw[: len(norm_raw) - len(body)]
-            body_start_line = prefix_raw.count("\n") + 1
-        rel_posix = rel.as_posix()
-        rel_no_ext = rel.with_suffix("").as_posix().lower()
-        stem_low = rel.stem.lower()
-        title = str(fm.get("title") or _extract_first_h1(body) or rel.stem).strip()[:160]
-        rd_meta = _extract_rd_metadata(rel, title, fm, body)
-        valid_time = _normalize_valid_time(fm.get("valid_time") or fm.get("date") or fm.get("updated")) or rd_meta["inferred_date"]
-        subject_id = str(fm.get("subject_id") or "").strip() or None
-        status_low = str(fm.get("status") or "").strip().lower()
-        is_deprecated = status_low in ("deprecated", "superseded", "revoked", "archived")
-        sup_refs = _normalize_ref_list(fm.get("supersedes"))
-        con_refs = _normalize_ref_list(fm.get("contradicts"))
-
-        source_keys = list(dict.fromkeys([
-            k for k in (rel_no_ext, stem_low, str(fm.get("id") or "").strip().lower(), title.lower()) if k
-        ]))
-        for ident in rd_meta["identifiers"]:
-            il = ident.lower()
-            if il not in source_keys:
-                source_keys.append(il)
-
-        if prof == "claude-md":
-            _parse_claude_md_profile(
-                rel_posix,
-                title,
-                body,
-                valid_time=valid_time,
-                source_keys=source_keys,
-                bundle=bundle,
-            )
-            continue
-
-        kind = _infer_memory_kind(rel, fm, default_kind, doc_type=rd_meta["doc_type"])
-        wikilinks = rd_meta["wikilinks"]
-        tags = rd_meta["tags"]
-        # Reserve exact max space for "[title / heading (part NN)] " prefix so content never slices off a table/formula tail
-        max_sec_chars = max(1024, MAX_CHUNK_CHARS - (len(title) + 230))
-        sections = _split_markdown_sections(
-            body,
-            default_title=title,
-            body_start_line=body_start_line,
-            max_chunk_chars=max_sec_chars,
+        parse_wiki_document_text(
+            rel.as_posix(),
+            raw_text,
+            profile=prof,
+            default_kind=default_kind,
+            bundle=bundle,
         )
-        if not sections:
-            continue
-
-        for idx, (heading, sec_text, line_start, line_end, page_num) in enumerate(sections):
-            prefix = f"[{title}]" if heading.lower() == title.lower() else f"[{title} / {heading}]"
-            content = f"{prefix} {sec_text}".strip()
-            if len(content) > MAX_CHUNK_CHARS:
-                content = content[:MAX_CHUNK_CHARS]
-            chunk_rd = _extract_chunk_rd_artifacts(sec_text, rel)
-            meta: Dict[str, Any] = {
-                "source_file": rel_posix,
-                "heading": heading[:200],
-                "line_start": line_start,
-                "line_end": line_end,
-                "profile": prof,
-                "doc_type": rd_meta["doc_type"],
-            }
-            if page_num is not None:
-                meta["page"] = page_num
-            if tags:
-                meta["tags"] = tags
-            if rd_meta["identifiers"]:
-                meta["identifiers"] = rd_meta["identifiers"]
-            if rd_meta["attributes"]:
-                meta["attributes"] = rd_meta["attributes"]
-            if wikilinks:
-                meta["wikilinks"] = [str(w)[:128] for w in wikilinks]
-            meta.update(chunk_rd)
-            meta = _fit_metadata_budget(meta)
-            bundle.records.append(
-                ParsedRecord(
-                    source_file=rel_posix,
-                    source_keys=source_keys,
-                    chunk_index=idx,
-                    content=content,
-                    memory_kind=kind,
-                    valid_time=valid_time,
-                    subject_id=subject_id,
-                    supersedes_refs=sup_refs if idx == 0 else [],
-                    contradicts_refs=con_refs if idx == 0 else [],
-                    related_refs=rd_meta["related_refs"] if idx == 0 else [],
-                    deprecated=is_deprecated,
-                    metadata=meta,
-                )
-            )
 
     return bundle

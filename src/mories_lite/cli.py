@@ -81,6 +81,23 @@ from .projects import (
     validate_project_slug,
 )
 from .store import MoriesPersonalLiteEngine, PersonalLiteError, PersonalLiteValidationError
+from .sources import (
+    SourceSyncError,
+    load_sources,
+    register_source,
+    remove_source,
+    sanitize_source_for_ui,
+    validate_source_id,
+)
+from .sync import (
+    get_watch_status,
+    revoke_source_items,
+    run_watcher_loop,
+    start_watcher_background,
+    stop_watcher,
+    sync_all_sources,
+    sync_source,
+)
 from .wiki_export import export_markdown_wiki
 
 
@@ -487,8 +504,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_prime.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_prime.add_argument("--namespace", default="default", help="Target namespace (default: default)")
     p_prime.add_argument("--max-chars", type=int, default=DEFAULT_PRIME_CHARS, help="Max output chars (cap 4096)")
+    p_prime.add_argument("--sync", action="store_true", help="Run fast incremental sync for enabled sources targeting this project before priming")
+    p_prime.add_argument("--sync-timeout", type=float, default=5.0, help="Wall-clock timeout in seconds for --sync (default: 5.0)")
     p_prime.add_argument("--allow-plaintext-stdout", action="store_true", help="Permit decrypted stdout from crypto DB")
     p_prime.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON instead of raw prompt block")
+
+    # Multi-Wiki Source Registry, Incremental Sync & Managed Watcher
+    p_src = sub.add_parser("source", help="Manage multi-wiki sync sources (local, github://, s3://; zero secrets persisted)")
+    src_sub = p_src.add_subparsers(dest="source_cmd", required=True)
+    p_sadd = src_sub.add_parser("add", help="Register a local, GitHub, or S3 wiki source in ~/.mories/lite/sources.json")
+    p_sadd.add_argument("source_id", help="Lowercase source slug (e.g. rd-wiki, eng-docs)")
+    p_sadd.add_argument("uri", help="Local path, github://<owner>/<repo>[@<ref>][/<subpath>], or s3://<bucket>[/<prefix>]")
+    p_sadd.add_argument("--project", dest="cmd_project", default="", help="Target project slug (default: personal or bound project)")
+    p_sadd.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_sadd.add_argument("--profile", choices=("obsidian", "llm-wiki", "rd", "claude-md"), default="obsidian")
+    p_sadd.add_argument("--default-kind", choices=("fact", "decision", "experience"), default="fact")
+    p_sadd.add_argument("--interval", type=int, default=300, help="Polling interval in seconds for watch mode (default: 300)")
+    p_sadd.add_argument("--endpoint", default="", help="Custom HTTPS endpoint (GHES, MinIO, Cloudflare R2, NCP, etc.)")
+    p_sadd.add_argument("--region", default="", help="S3 region (default: us-east-1; e.g. auto for R2, kr-standard for NCP)")
+    p_sadd.add_argument("--path-style", action="store_true", help="Force S3 path-style addressing (auto-enabled for custom --endpoint)")
+    p_sadd.add_argument("--ca-bundle", default="", help="Custom PEM CA bundle for corporate TLS endpoints")
+    p_sadd.add_argument("--allow-private-endpoint", action="store_true", help="Permit RFC1918/ULA/loopback endpoint (IMDS still permanently blocked)")
+    p_sadd.add_argument("--auth-env", default="", help="Environment variable name holding Read-Only GitHub PAT (e.g. GITHUB_TOKEN)")
+    p_sadd.add_argument("--token-file", default="", help="Path to 0600 file holding Read-Only GitHub PAT")
+    p_sadd.add_argument("--env-prefix", default="", help="Env var prefix for S3 keys (default: AWS_; e.g. TEAM_S3_)")
+    p_sadd.add_argument("--creds-file", default="", help="Path to 0600 INI or KEY=VALUE file holding Read-Only S3 keys")
+    p_sadd.add_argument("--creds-profile", default="", help="INI section name inside --creds-file (default: default)")
+    p_sadd.add_argument("--auto-audit", action="store_true", help="Run 0-LLM conflict audit automatically after syncing changes")
+    p_sadd.add_argument("--overwrite", action="store_true", help="Overwrite an existing source registration with the same source_id")
+
+    p_slist = src_sub.add_parser("list", help="List registered wiki sync sources (sanitized, zero secrets)")
+    p_slist.add_argument("--project", dest="cmd_project", default="", help="Optional project slug filter")
+    p_sshow = src_sub.add_parser("show", help="Show configuration and last sync status for one wiki source")
+    p_sshow.add_argument("source_id", help="Registered source slug")
+    p_srm = src_sub.add_parser("remove", help="Remove a wiki source from sources.json (non-destructive by default)")
+    p_srm.add_argument("source_id", help="Registered source slug")
+    p_srm.add_argument("--revoke-items", action="store_true", help="Also revoke all active DB items synced from this source")
+
+    p_sync = sub.add_parser("sync", help="Run 0-LLM incremental wiki sync (add/modify->SUPERSEDES/delete->revoke)")
+    p_sync.add_argument("source_id", nargs="?", default="", help="Source slug to sync (or omit with --all)")
+    p_sync.add_argument("--all", dest="sync_all", action="store_true", help="Sync all enabled sources")
+    p_sync.add_argument("--project", dest="cmd_project", default="", help="Filter --all to a specific project slug")
+    p_sync.add_argument("--dry-run", action="store_true", help="Preview additions/modifications/renames/deletions without writing")
+    p_sync.add_argument("--force-rehash", action="store_true", help="Re-fetch and re-hash files even if ETag/mtime matches")
+    p_sync.add_argument("--audit", action="store_true", help="Run 0-LLM conflict audit after syncing changes")
+
+    p_watch = sub.add_parser("watch", help="Zombie-free zero-write background wiki sync watcher (run|start|status|stop)")
+    p_watch.add_argument("watch_action", nargs="?", choices=("run", "start", "status", "stop"), default="run")
+    p_watch.add_argument("--source", dest="watch_sources", action="append", default=[], help="Restrict watcher to specific source_id(s)")
+    p_watch.add_argument("--interval", type=int, default=30, help="Base polling interval in seconds (default: 30)")
+    p_watch.add_argument("--debounce", type=float, default=5.0, help="Local file stability debounce in seconds (default: 5.0)")
+    p_watch.add_argument("--once", action="store_true", help="Run exactly one watch poll cycle and exit (for run mode)")
 
     p_pre = sub.add_parser("pre-compact", help="Emit deterministic PreCompact checkpoint reminder & 0-LLM conflict count")
     p_pre.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
@@ -1097,6 +1163,163 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
             return 2
 
+    if args.cmd == "source":
+        try:
+            if args.source_cmd == "add":
+                if eff_project:
+                    target_proj = validate_project_slug(eff_project, allow_personal=True)
+                    target_db = project_db_path(target_proj, home=home_arg)
+                else:
+                    target_db, target_proj, _res_src = resolve_db_path(project=None, home=home_arg)
+                    if target_proj == "custom":
+                        raise PersonalLiteValidationError(
+                            "Cannot bind a wiki source to an unnamed MORIES_LITE_DB_PATH; pass --project <slug>"
+                        )
+                from .sync import _peek_db_sync_state_readonly
+                pk_ro = _peek_db_sync_state_readonly(target_db, source_id="__check__")
+                if pk_ro.get("read_only"):
+                    raise PersonalLiteValidationError(
+                        f"Target project {target_proj!r} is read-only; unlock it or choose a writable --project"
+                    )
+                res = register_source(
+                    args.source_id,
+                    args.uri,
+                    project=target_proj,
+                    namespace=args.namespace,
+                    profile=args.profile,
+                    default_kind=args.default_kind,
+                    interval_sec=args.interval,
+                    auto_audit=bool(args.auto_audit),
+                    endpoint=args.endpoint,
+                    region=args.region,
+                    path_style=bool(args.path_style),
+                    ca_bundle=args.ca_bundle,
+                    allow_private_endpoint=bool(args.allow_private_endpoint),
+                    auth_env=args.auth_env,
+                    token_file=args.token_file,
+                    env_prefix=args.env_prefix,
+                    creds_file=args.creds_file,
+                    creds_profile=args.creds_profile,
+                    overwrite=bool(args.overwrite),
+                    home=home_arg,
+                )
+                _emit_json(res)
+                return 0
+            if args.source_cmd == "list":
+                proj_filter = eff_project or None
+                srcs = load_sources(home=home_arg, project=proj_filter)
+                items_out: List[dict[str, Any]] = []
+                for sid, cfg in sorted(srcs.items()):
+                    entry = sanitize_source_for_ui(cfg)
+                    entry["has_auth"] = any(bool(v) for v in (cfg.get("auth") or {}).values())
+                    items_out.append(entry)
+                _emit_json({"ok": True, "count": len(items_out), "sources": items_out})
+                return 0
+            if args.source_cmd == "show":
+                sid = validate_source_id(args.source_id)
+                srcs = load_sources(home=home_arg)
+                if sid not in srcs:
+                    _emit_json({"ok": False, "error": "not_found", "source_id": sid}, file=sys.stderr, indent=None)
+                    return 2
+                cfg = dict(srcs[sid])
+                # Show non-secret auth ref names (never resolved secret values)
+                out_show: dict[str, Any] = {"ok": True, "source": cfg}
+                p_db = project_db_path(str(cfg.get("project") or "personal"), home=home_arg)
+                if p_db.is_file():
+                    from .sync import _peek_db_sync_state_readonly
+                    pk = _peek_db_sync_state_readonly(p_db, source_id=sid, namespace=str(cfg.get("namespace") or "default"))
+                    out_show["last_sync"] = pk.get("last_meta") or {}
+                    out_show["tracked_files"] = len(pk.get("files") or {})
+                _emit_json(out_show)
+                return 0
+            if args.source_cmd == "remove":
+                sid = validate_source_id(args.source_id)
+                srcs = load_sources(home=home_arg)
+                if sid not in srcs:
+                    _emit_json({"ok": False, "error": "not_found", "source_id": sid}, file=sys.stderr, indent=None)
+                    return 2
+                cfg = srcs[sid]
+                revoked_items = 0
+                if bool(args.revoke_items):
+                    rev = revoke_source_items(
+                        sid,
+                        project=str(cfg.get("project") or "personal"),
+                        namespace=str(cfg.get("namespace") or "default"),
+                        home=home_arg,
+                    )
+                    revoked_items = int(rev.get("revoked_items", 0))
+                res = remove_source(sid, home=home_arg)
+                res["revoked_items"] = revoked_items
+                _emit_json(res)
+                return 0
+        except (SourceSyncError, PackSecurityError, PersonalLiteError, ValueError, OSError) as exc:
+            _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+
+    if args.cmd == "sync":
+        try:
+            if bool(args.sync_all):
+                res = sync_all_sources(
+                    home=home_arg,
+                    project=(eff_project or None),
+                    dry_run=bool(args.dry_run),
+                    force_rehash=bool(args.force_rehash),
+                    run_audit=(True if args.audit else None),
+                )
+                _emit_json(res)
+                return 0 if res.get("ok") else 2
+            if not str(args.source_id or "").strip():
+                _emit_json(
+                    {"ok": False, "error": "Specify a <source_id> or pass --all"},
+                    file=sys.stderr,
+                    indent=None,
+                )
+                return 2
+            res = sync_source(
+                args.source_id,
+                home=home_arg,
+                dry_run=bool(args.dry_run),
+                force_rehash=bool(args.force_rehash),
+                run_audit=(True if args.audit else None),
+            )
+            _emit_json(res)
+            return 0
+        except (SourceSyncError, PackSecurityError, PersonalLiteError, ValueError, OSError) as exc:
+            _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+
+    if args.cmd == "watch":
+        try:
+            act = str(args.watch_action or "run")
+            if act == "status":
+                _emit_json(get_watch_status(home=home_arg, clean_stale=True))
+                return 0
+            if act == "stop":
+                res = stop_watcher(home=home_arg)
+                _emit_json(res)
+                return 0 if res.get("ok") else 2
+            if act == "start":
+                res = start_watcher_background(
+                    home=home_arg,
+                    sources_filter=list(args.watch_sources or []),
+                    interval_sec=args.interval,
+                    debounce_sec=args.debounce,
+                )
+                _emit_json(res)
+                return 0
+            res = run_watcher_loop(
+                home=home_arg,
+                sources_filter=list(args.watch_sources or []),
+                interval_sec=args.interval,
+                debounce_sec=args.debounce,
+                once=bool(args.once),
+            )
+            _emit_json(res)
+            return 0
+        except (SourceSyncError, PackSecurityError, PersonalLiteError, ValueError, OSError) as exc:
+            _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+
     if args.cmd == "hook":
         hdb = _hooks_db_path(args.hooks_db, home=home_arg)
         if args.hook_cmd == "ack":
@@ -1515,6 +1738,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.cmd == "prime":
+        sync_report: Optional[dict[str, Any]] = None
+        if bool(getattr(args, "sync", False)):
+            try:
+                sync_report = sync_all_sources(
+                    home=home_arg,
+                    project=proj_label,
+                    timeout_sec=max(0.5, float(getattr(args, "sync_timeout", 5.0))),
+                )
+            except Exception as exc:
+                sync_report = {"ok": False, "error": str(exc)}
         proj_eng = MoriesPersonalLiteEngine(db_path=db_path, crypto_enabled=crypto_enabled, local_ml_mode="off")
         pers_eng: Optional[MoriesPersonalLiteEngine] = None
         try:
@@ -1533,6 +1766,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_chars=args.max_chars,
                 allow_plaintext_stdout=bool(args.allow_plaintext_stdout),
             )
+            if sync_report is not None:
+                res["sync_summary"] = {
+                    "ok": bool(sync_report.get("ok")),
+                    "sources_processed": int(sync_report.get("sources_processed", 0)),
+                    "errors": int(sync_report.get("errors", 0)),
+                    "timed_out": bool(sync_report.get("timed_out", False)),
+                }
         finally:
             proj_eng.close()
             if pers_eng is not None:

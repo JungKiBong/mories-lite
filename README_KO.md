@@ -11,7 +11,7 @@
 [![Zero Docker](https://img.shields.io/badge/Core-Zero_Docker_%C2%B7_Pure_Stdlib-059669)](#30초-빠른-시작)
 [![MCP](https://img.shields.io/badge/MCP-7_Tools_Stdio-7c3aed)](#mcp-에이전트-스킬-및-10줄-python-sdk)
 
-**[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[Changelog](CHANGELOG.md)** · **[아키텍처](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 해설](docs/BLOG_DRAFT_KO.md)**
+**[English](README.md)** · **[한국어 (Korean)](README_KO.md)** · **[사용 가이드 (KR)](docs/USER_GUIDE_KO.md)** · **[User Guide (EN)](docs/USER_GUIDE.md)** · **[Changelog](CHANGELOG.md)** · **[아키텍처](docs/ARCHITECTURE.md)** · **[에이전트 스킬](skills/mories-lite/SKILL.md)** · **[기술 해설](docs/BLOG_DRAFT_KO.md)**
 
 </div>
 
@@ -74,10 +74,16 @@ Your Obsidian / LLM-Wiki (.md / .txt)
 ```
 
 ```bash
+# 1회 비파괴 마이그레이션
 mories-lite pipeline --from-wiki='./my-obsidian-vault' --profile='obsidian' --project='my-app' --dry-run
-mories-lite pipeline --from-wiki='./my-rd-md-notes' --profile='rd' --project='my-rd' --wiki-out='./clean-wiki'
+
+# 또는 로컬·GitHub·S3/MinIO/R2 다중 LLM-Wiki를 등록해 0-LLM 자동 증분 동기화 (수정=SUPERSEDES, 삭제=revoke)
+mories-lite source add my-vault  ~/Obsidian/Vault --profile obsidian --project my-app
+mories-lite source add team-wiki github://your-org/llm-wiki@main/docs --profile llm-wiki --project team-kb --token-file ~/.mories/lite/keys/gh.token
+mories-lite source add rd-bucket s3://rd-wiki/papers --endpoint https://minio.corp.internal:9000 --allow-private-endpoint --profile rd --project my-rd --creds-file ~/.mories/lite/keys/s3.creds
+mories-lite sync --all && mories-lite watch start --interval 30
 ```
-*(안내: `importers`는 `.md`/`.txt` 전용입니다. PDF/DOCX 논문·특허는 `markitdown` 등으로 Markdown 변환 후 수집하세요.)*
+*(안내: `importers`는 `.md`/`.txt` 전용입니다. PDF/DOCX 논문·특허는 `markitdown` 등으로 Markdown 변환 후 수집하세요. 자세한 단계별 안내는 [종합 사용 가이드 (KR)](docs/USER_GUIDE_KO.md) / [User Guide (EN)](docs/USER_GUIDE.md)를 참고하세요.)*
 
 ### 3. GitHub 기반 공유 · 암호화 지식팩 (`mories-lite pack`)
 팀·연구실의 `shared_local` 정본 지식만 깨끗하게 추출해(`personal.db`, 비공개 항목, `working_state`, `experience` 일지, `subject_id`, 시크릿은 **기본 자동 제외**) `--read-only` 가드레일과 `MLPK1` AES-256-GCM 전송 암호화까지 1줄로 배포·설치할 수 있습니다.
@@ -114,9 +120,10 @@ mories-lite pack install 'https://github.com/your-org/company-rd-pack' --key-fil
 1. **양시간 진실 원장 & 한·영 BM25 (`store.py`, `c3_gate.py`)**
    - `SUPERSEDES`/`CONTRADICTS` 계보, 다중 홉 `c3_mode="prune_and_hydrate"` 최신 본 복원, `as_of` 과거 시점 조회 지원.
    - `working_state` JSON(`<= 2 KiB`)을 검색 공간과 물리 분리해 Pink-Elephant 검색 붕괴를 방지하며, 기본 내장 한·영 BM25가 한국어 조사·기술 ID(`ISO-26262`, `v2.84`)·정본(`decision`/`fact`) 우선순위를 처리합니다.
-2. **0-LLM 볼트 마이그레이션 · 자동 구조화 & 읽기 전용 로컬 UI (`importers.py`, `pipeline.py`, `web_ui.py`)**
+2. **0-LLM 멀티 위키 자동 동기화 · 자동 구조화 & 읽기 전용 로컬 UI (`sources.py`, `sync.py`, `importers.py`, `web_ui.py`)**
    - 프론트매터 없는 `.md`/`.txt`에서도 `doc_type`, `#태그`, 속성, 다열 표, LaTeX 수식, 물리 수치/단위, 그림 경로, DOI/arXiv/특허 ID, `source_file:line_start-line_end` 출처를 결정론적으로 추출(표·수식 블록 보호 청킹 + `RELATED_TO` 1~2홉 그래프 검색).
-   - `mories-lite ui` (`ui start|status|stop`, `serve --with-ui`)는 쓰기 API 0개(`GET`/`HEAD` 전용 · `POST` `405` · 루프백 전용 · 외부 CDN 0개 · 엄격 CSP)의 **완전 읽기 전용** 대시보드로, 인터랙티브 SVG 지식 그래프, DB 원본 뷰어(`/item/<id>`, `/source`, 서버리스 `mories-lite show`), 한·영 전환, 라이트/다크 테마, 그리고 **Export Pack · Import Pack · Migrate Docs/Vault**(`webkitdirectory` 미리보기, 업로드 0바이트) 1클릭 빌더를 제공합니다.
+   - **로컬 폴더 · GitHub (`github://`) · S3/MinIO/R2/NCP (`s3://`, 순수 stdlib SigV4)** 다중 위키를 한 번에 등록해 0-LLM 증분 자동 동기화(`source add` / `sync` / `watch start` / `prime --sync`): 수정 시 자동 `SUPERSEDES`(`git revert` 안전), 리네임 계보 유지, 완전 목록 시에만 삭제 `revoke`, 유휴 워처 틱 **DB/WAL 쓰기 0회**.
+   - `mories-lite ui` (`ui start|status|stop`, `serve --with-ui`)는 쓰기 API 0개(`GET`/`HEAD` 전용 · `POST` `405` · 루프백 전용 · 외부 CDN 0개 · 엄격 CSP)의 **완전 읽기 전용** 대시보드로, 인터랙티브 SVG 지식 그래프, DB 원본 뷰어(`/item/<id>`, `/source`, 서버리스 `mories-lite show`), 한·영 전환, 라이트/다크 테마, **동기화 위키 현황**, 그리고 4대 빌더(**Export Pack · Import Pack · Migrate Docs/Vault · Sync Multi-Wiki**)를 제공합니다.
 3. **암호화·읽기전용 지식팩, 온라인 DB 전환 & 오프라인 그래프 (`pack.py`, `pack_crypto.py`, `mcp_server.py`)**
    - `pack create`는 기본값에서 비공개·작업기억·일지·`subject_id`·시크릿을 자동 제외하며, `--read-only` 엔진 가드레일(수신 시 `projects/<slug>.db` 자동 격리 설치 + `[RO]` 배지 + `project lock|unlock`)과 선택형 `MLPK1` `AES-256-GCM` 전송 암호화(`--encrypt`, `raw256` 키파일 또는 `scrypt` 패스프레이즈, `[crypto]` 필요)를 지원합니다.
    - `pack verify`/`install`은 큐레이션 지식 DB 게이트(`pack_kind='knowledge_pack'`), HTTPS/TLS `>= 1.2`, 공인 IP SSRF/DNS 리바인딩 방어, 단일 fd 복사, 설치 후 0-LLM 모순 감사를 강제합니다. 에이전트는 고정 7-도구 MCP 안에서 `mories_lite_index(action="list_projects" | "switch_project")`로 활성 기억 DB를 실시간 전환할 수 있으며, Neo4j APOC JSONL · Cypher · GraphML · JSON-LD 오프라인 입출력을 지원합니다.
@@ -217,6 +224,15 @@ mories-lite pack verify 'https://github.com/org/team-rd-pack'
 mories-lite pack install 'https://github.com/org/team-rd-pack' [--as-project team-rd] [--key-file ../team-rd.key] --dry-run
 mories-lite pack list --project my-rd
 mories-lite merge-db --from ./colleague.db --project my-rd --source-pack colleague --dry-run
+
+# 멀티 위키 자동 동기화 (로컬 · GitHub · S3/MinIO/R2) & 백그라운드 워처
+mories-lite source add my-vault ~/Obsidian/Vault --profile obsidian --project my-app
+mories-lite source add team-gh github://org/llm-wiki@main/docs --profile llm-wiki --project team-kb --token-file ~/.mories/lite/keys/gh.token
+mories-lite source add rd-s3 s3://rd-bucket/wiki --endpoint https://minio.corp.internal:9000 --allow-private-endpoint --creds-file ~/.mories/lite/keys/s3.creds
+mories-lite source list
+mories-lite sync --all [--dry-run] [--audit]
+mories-lite watch start --interval 30                # watch status | watch stop (유휴 틱 쓰기 0회)
+mories-lite prime --project my-app --sync            # 데몬 없이 SessionStart 온디맨드 동기화
 
 # 볼트/그래프 마이그레이션 & 자가감사
 mories-lite pipeline --from-wiki ./vault --profile obsidian --project my-app --wiki-out ./clean-wiki --graph-out ./graph.cypher

@@ -2,6 +2,24 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.9.6] - 2026-12-17
+### Multi-Wiki Incremental Sync (Local · GitHub · S3/MinIO/R2), Zero-Write Watcher & Complete EN/KO User Guides
+- **Multi-Wiki Source Registry & 3 Pure-Stdlib Adapters (`sources.py`, `pack.py`, `importers.py`)**:
+  - Added 0-secret `~/.mories/lite/sources.json` registry (`0o600`, `flock`, atomic write, fail-closed `_SENSITIVE_VALUE_RE` + `userinfo@` checks) with `mories-lite source add|list|show|remove`.
+  - **`LocalWikiAdapter`**: Non-symlink `os.scandir` walk with scan/depth/file caps (`is_complete` flag) and shared `is_safe_wiki_relpath` security filtering.
+  - **`GitHubWikiAdapter` (`github://owner/repo[@ref][/subpath]`)**: Pure-stdlib REST API with `If-None-Match` (`304 Not Modified` = 0 rate-limit cost), monorepo subpath subtree SHA resolution, git symlink (`mode=120000`) skipping, `raw+json` `/git/blobs/{sha}` fetch, and `max_redirects=0` token leak protection.
+  - **`S3WikiAdapter` (`s3://bucket[/prefix]`)**: Pure-stdlib AWS SigV4 (`boto3`-free, supports AWS S3, MinIO, Cloudflare R2, NCP, GCS S3-Interop, IPv6 `[::1]:9000`), path-style auto-detection, pre-parse UTF-16 & `<!DOCTYPE`/`<!ENTITY` XML bomb blocking, pagination loop breaker, `max_redirects=0` with `x-amz-bucket-region` hints, and permanent IMDS/link-local SSRF blocking even under `--allow-private-endpoint`.
+  - Indirect Read-Only credentials only (`--auth-env`, `--token-file`, `--env-prefix`, `--creds-file` with `O_NOFOLLOW`, `0o600`, and owner UID checks).
+- **Atomic Incremental Sync Engine (`sync.py`, `store.py`, `cli.py`)**:
+  - Added `lite_sync_files` table + single-transaction `apply_sync_file_delta(...)` with monotonic `file_rev` (prevents `SUPERSEDES` cycles on `git revert`), strictly linear `O(N)` chunk `SUPERSEDES`/`revoke` transitions, exact-hash 1:1 same-source rename preservation, same-source scoped frontmatter linking, and hard-blocked revocations whenever `is_complete=False`.
+  - Scoped multi-wiki `source_file` (`<source_id>/<rel_path>`) prevents `README.md` collisions in shared project DBs and integrates directly with `mories-lite show` and Web UI `/source`.
+  - Added `mories-lite sync <name|--all> [--dry-run] [--audit]` and `mories-lite prime --sync [--sync-timeout 5.0]`.
+- **Zero-Write Idle Background Watcher & Read-Only UI Integration (`sync.py`, `web_ui.py`, `mcp_server.py`)**:
+  - Added zombie-free `mories-lite watch [run|start|status|stop]` using kernel `fcntl.flock` (`.watch.lock`) + `0o600` `.watch.stop` token sentinel (zero PID-reuse mis-kills), 2-phase 5-second local edit/delete stability debounce, and **Zero-Write Idle Polls** (0 DB/WAL/state writes when unchanged).
+  - Added read-only **Synced Wiki Sources** sidebar card, 4th **Sync Multi-Wiki** read-only command builder tab, and `source:<id>`/`source_uri` provenance badges in `web_ui.py` (0 secrets, 0 host absolute paths), plus opaque integer `synced_sources_count` / `watch_running` in `mories_lite_status` (7-tool MCP invariant preserved).
+- **Complete Bilingual User Guides (`docs/USER_GUIDE.md`, `docs/USER_GUIDE_KO.md`)**:
+  - Added end-to-end human-friendly English and Korean guides covering installation, agent memory, session branching, R&D docs & DB original viewer, per-project isolation, Obsidian/LLM-Wiki migration, multi-wiki local/GitHub/S3 auto-sync, online DB switching, encrypted Knowledge Packs, and Web UI walkthrough.
+
 ## [0.9.5] - 2026-12-17
 ### Read-Only & Encrypted Knowledge Packs, Online Multi-DB Switching, DB Original Viewer & Web UI Upgrade
 - **Read-only Knowledge Pack guardrail (`store.py`, `lifecycle.py`, `projects.py`, `pack.py`, `cli.py`, `web_ui.py`)**:
