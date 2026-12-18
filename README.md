@@ -59,9 +59,13 @@ uvx --from "mories-lite[mcp]" mories-lite serve
 ### 1. Long-Horizon AI Coding Agents (Claude Code / Cursor / Codex)
 ```bash
 mories-lite project init my-app --bind-cwd
-mories-lite setup claude-code --project my-app
-mories-lite prime --project my-app        # <50ms Turn-0 context inside <untrusted_recalled_memory> (0 LLM tokens)
-mories-lite audit --project my-app        # 0-LLM structured spec conflict audit (ports, timeouts, versions, polarity)
+mories-lite setup claude-code --project my-app     # SessionStart prime + PostToolUse track-event + PreCompact
+mories-lite prime --project my-app                 # <50ms Turn-0 context + <untrusted_session_activity> (0 LLM tokens)
+mories-lite audit --project my-app                 # 0-LLM structured spec conflict audit (ports, timeouts, versions, polarity)
+
+# Offload bulky test/build logs into disposable 0600 TTL sidecar (90%+ context savings, zero SoR pollution, zero RCE)
+pytest -vv 2>&1 | mories-lite capture --project my-app --intent "FAILED AssertionError"
+# Re-query any chunk via existing 7-tool MCP: mories_lite_search(query="gateway_timeout", capture_id="cap_...", fuzzy=True)
 ```
 
 ### 2. Obsidian / LLM-Wiki & Markdown R&D Notes — *Markdown for Humans, SQLite for Agents*

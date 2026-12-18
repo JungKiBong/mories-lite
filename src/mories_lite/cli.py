@@ -29,6 +29,17 @@ from .dream_audit import (
     DEFAULT_MAX_AUDIT_PAIRS,
     audit_store_conflicts,
 )
+from .ephemeral import (
+    DEFAULT_CAPTURE_MAX_INPUT_BYTES,
+    DEFAULT_CAPTURE_MAX_RETURN_BYTES,
+    DEFAULT_CAPTURE_TTL_SEC,
+    HARD_CAPTURE_MAX_INPUT_BYTES,
+    MAX_TRACK_EVENT_STDIN_BYTES,
+    capture_output,
+    get_ephemeral_telemetry,
+    parse_passive_hook_payload,
+    record_passive_tool_event,
+)
 from .graph_interop import export_graph_to_file
 from . import hook_waiter as _hook_waiter
 from .hooks import EventHookStore
@@ -472,6 +483,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_kek.add_argument("--out", required=True, help="Destination path for the 0600 KEK file (store outside DB/repo)")
     p_kek.add_argument("--overwrite", action="store_true", help="Overwrite existing KEK file")
 
+    p_cap = sub.add_parser("capture", help="Offload bulky piped stdout into disposable TTL SQLite sidecar and return compact intent snippets")
+    p_cap.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_cap.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_cap.add_argument("--intent", default="", help="Search intent to prioritize matching snippets")
+    p_cap.add_argument("--title", default="", help="Short label for this captured output")
+    p_cap.add_argument("--ttl", type=int, default=DEFAULT_CAPTURE_TTL_SEC, help=f"Retention TTL in seconds (60..86400, default: {DEFAULT_CAPTURE_TTL_SEC})")
+    p_cap.add_argument("--max-bytes", type=int, default=DEFAULT_CAPTURE_MAX_RETURN_BYTES, help=f"Max returned snippet bytes (default: {DEFAULT_CAPTURE_MAX_RETURN_BYTES})")
+    p_cap.add_argument("--max-input-bytes", type=int, default=DEFAULT_CAPTURE_MAX_INPUT_BYTES, help=f"Max stdin bytes to index (default: {DEFAULT_CAPTURE_MAX_INPUT_BYTES})")
+    p_cap.add_argument("--session-id", default="", help="Optional session_id scope (defaults to MORIES_LITE_SESSION_ID)")
+    p_cap.add_argument("--agent-id", default="", help="Optional agent_id scope (defaults to MORIES_LITE_AGENT_ID or 'default')")
+    p_cap.add_argument("--allow-plaintext-ephemeral", action="store_true", help="Explicitly permit plaintext ephemeral capture on a crypto_enabled=True DB")
+    p_cap.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON instead of compact snippet text")
+
+    p_te = sub.add_parser("track-event", help="Non-blocking metadata-only PostToolUse session activity hook (reads JSON from stdin; always exits 0)")
+    p_te.add_argument("--project", dest="cmd_project", default="", help="Project slug override (auto-resolved from payload cwd if omitted)")
+    p_te.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_te.add_argument("--agent-id", default="", help="Optional agent_id scope (defaults to MORIES_LITE_AGENT_ID or 'default')")
+    p_te.add_argument("--allow-plaintext-ephemeral", action="store_true", help="Explicitly permit plaintext metadata tracking on a crypto_enabled=True DB")
+    p_te.add_argument("--verbose", action="store_true", help="Emit JSON result to stdout (default: silent for host hooks)")
+
     p_init = sub.add_parser("init", help="Initialize a local Mories Lite SQLite WAL database")
     p_init.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_st = sub.add_parser("status", help="Show local memory database status")
@@ -525,6 +556,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_prime = sub.add_parser("prime", help="Render untrusted-framed Turn-0 context for SessionStart hooks (0 LLM tokens)")
     p_prime.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_prime.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_prime.add_argument("--agent-id", default="", help="Optional viewer agent_id scope (defaults to MORIES_LITE_AGENT_ID)")
     p_prime.add_argument("--max-chars", type=int, default=DEFAULT_PRIME_CHARS, help="Max output chars (cap 4096)")
     p_prime.add_argument("--sync", action="store_true", help="Run fast incremental sync for enabled sources targeting this project before priming")
     p_prime.add_argument("--sync-timeout", type=float, default=5.0, help="Wall-clock timeout in seconds for --sync (default: 5.0)")
@@ -581,6 +613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pre = sub.add_parser("pre-compact", help="Emit deterministic PreCompact checkpoint reminder & 0-LLM conflict count")
     p_pre.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
     p_pre.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_pre.add_argument("--agent-id", default="", help="Optional viewer agent_id scope (defaults to MORIES_LITE_AGENT_ID)")
     p_pre.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON")
 
     p_setup = sub.add_parser("setup", help="Print copy-pasteable MCP + lifecycle hook config (never clobbers user files)")
@@ -593,6 +626,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_comp.add_argument("--namespace", default="default", help="Target namespace (default: default)")
     p_comp.add_argument("--prune-acked-inbox", action="store_true", help="Delete already-acked rows from lite_agent_inbox")
     p_comp.add_argument("--prune-closed-sessions", action="store_true", help="Delete already-closed rows from lite_sessions")
+    p_comp.add_argument("--purge-ephemeral", action="store_true", help="Purge all live ephemeral captures and passive tool events in the sidecar DB")
 
     p_prom = sub.add_parser("promote", help="Idempotently copy one active fact/decision from a project DB to personal.db")
     p_prom.add_argument("item_id", help="Active item_id in the source project DB")
@@ -1628,6 +1662,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _emit_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
             return 2
 
+    # Fast zero-SQLite path for passive PostToolUse `track-event` BEFORE resolve_db_path / crypto probing
+    if args.cmd == "track-event":
+        try:
+            stdin_buf = getattr(sys.stdin, "buffer", None)
+            if stdin_buf is not None:
+                raw_hook = stdin_buf.read(MAX_TRACK_EVENT_STDIN_BYTES + 1).decode("utf-8", errors="replace")
+            else:
+                raw_hook = sys.stdin.read(MAX_TRACK_EVENT_STDIN_BYTES + 1)
+            parsed_ev = parse_passive_hook_payload(raw_hook)
+            if parsed_ev is None:
+                if args.verbose:
+                    _emit_json({"ok": True, "recorded": False, "skipped_reason": "filtered_noisy_or_empty"})
+                return 0
+            hook_cwd = str(parsed_ev.get("cwd") or "").strip() or None
+            eff_db, eff_proj, _ = resolve_db_path(
+                db_path=(eff_db_path or None),
+                project=(eff_project or None),
+                cwd=(hook_cwd if (not eff_project and not eff_db_path) else None),
+                home=home_arg,
+            )
+            eff_crypto = _resolve_crypto_flag(eff_db, bool(args.crypto))
+            eff_agent = str(args.agent_id or os.environ.get("MORIES_LITE_AGENT_ID", "") or "default").strip() or "default"
+            res = record_passive_tool_event(
+                raw_hook,
+                project=eff_proj,
+                home=home_arg,
+                main_db_path=eff_db,
+                crypto_enabled=eff_crypto,
+                custom_db_path=(eff_db if eff_proj in ("custom", "pinned") else None),
+                namespace=args.namespace,
+                agent_id=eff_agent,
+                allow_plaintext_ephemeral=bool(args.allow_plaintext_ephemeral),
+            )
+            if args.verbose:
+                _emit_json(res)
+        except Exception as exc:
+            if args.verbose:
+                _emit_json({"ok": False, "recorded": False, "error": str(exc)})
+        return 0
+
     db_path, proj_label, res_source = resolve_db_path(
         db_path=(eff_db_path or None),
         project=eff_project,
@@ -1855,6 +1929,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mcp_server.main()
         return 0
 
+    if args.cmd == "capture":
+        try:
+            clamped_max_in = max(1024, min(HARD_CAPTURE_MAX_INPUT_BYTES, int(args.max_input_bytes)))
+            stdin_buf = getattr(sys.stdin, "buffer", None)
+            if stdin_buf is not None:
+                raw_stdin = stdin_buf.read(clamped_max_in + 1).decode("utf-8", errors="replace")
+            else:
+                raw_stdin = sys.stdin.read(clamped_max_in + 1)
+            eff_agent = str(args.agent_id or os.environ.get("MORIES_LITE_AGENT_ID", "") or "default").strip() or "default"
+            eff_sess = str(args.session_id or os.environ.get("MORIES_LITE_SESSION_ID", "")).strip()
+            res = capture_output(
+                raw_stdin,
+                project=proj_label,
+                home=home_arg,
+                main_db_path=db_path,
+                crypto_enabled=crypto_enabled,
+                custom_db_path=(db_path if proj_label in ("custom", "pinned") else None),
+                namespace=args.namespace,
+                agent_id=eff_agent,
+                session_id=eff_sess,
+                intent=args.intent,
+                title=args.title,
+                ttl_seconds=int(args.ttl),
+                max_return_bytes=int(args.max_bytes),
+                max_input_bytes=clamped_max_in,
+                allow_plaintext_ephemeral=bool(args.allow_plaintext_ephemeral),
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                _safe_print_text(res["rendered"])
+            return 0
+        except (PersonalLiteError, PersonalLiteValidationError, ValueError) as exc:
+            _emit_json({"ok": False, "error": "capture_failed", "detail": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+
     if args.cmd == "prime":
         sync_report: Optional[dict[str, Any]] = None
         if bool(getattr(args, "sync", False)):
@@ -1882,13 +1992,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     crypto_enabled=_resolve_crypto_flag(pers_db, False),
                     local_ml_mode="off",
                 )
+            prime_viewer = str(getattr(args, "agent_id", "") or os.environ.get("MORIES_LITE_AGENT_ID", "")).strip() or None
             res = render_session_prime(
                 proj_eng,
                 project_label=proj_label,
                 personal_engine=pers_eng,
                 namespace=args.namespace,
+                viewer_agent_id=prime_viewer,
                 max_chars=args.max_chars,
                 allow_plaintext_stdout=bool(args.allow_plaintext_stdout),
+                home=home_arg,
             )
             if sync_report is not None:
                 res["sync_summary"] = {
@@ -2049,10 +2162,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             st = store.status()
             st["project"] = proj_label
             st["resolution_source"] = res_source
+            st["ephemeral_telemetry"] = get_ephemeral_telemetry(
+                project=proj_label,
+                home=home_arg,
+                custom_db_path=(db_path if proj_label in ("custom", "pinned") else None),
+            )
             _emit_json(st)
             return 0
         if args.cmd == "pre-compact":
-            res = render_pre_compact(store, project_label=proj_label, namespace=args.namespace)
+            pre_viewer = str(getattr(args, "agent_id", "") or os.environ.get("MORIES_LITE_AGENT_ID", "")).strip() or None
+            res = render_pre_compact(
+                store,
+                project_label=proj_label,
+                namespace=args.namespace,
+                viewer_agent_id=pre_viewer,
+                home=home_arg,
+            )
             if args.as_json:
                 _emit_json(res)
             else:
@@ -2064,6 +2189,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 namespace=args.namespace,
                 prune_acked_inbox=bool(args.prune_acked_inbox),
                 prune_closed_sessions=bool(args.prune_closed_sessions),
+                project_label=proj_label,
+                home=home_arg,
+                purge_ephemeral=bool(getattr(args, "purge_ephemeral", False)),
             )
             _emit_json(res)
             return 0

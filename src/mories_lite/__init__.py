@@ -21,6 +21,20 @@ from .dream_audit import (
     detect_structural_conflict,
     extract_structured_specs,
 )
+from .ephemeral import (
+    EPHEMERAL_SCHEMA_VERSION,
+    assert_ephemeral_allowed,
+    capture_output,
+    chunk_ephemeral_text,
+    gc_ephemeral_store,
+    get_ephemeral_activity_summary,
+    get_ephemeral_telemetry,
+    parse_passive_hook_payload,
+    record_passive_tool_event,
+    redact_ephemeral_text,
+    resolve_ephemeral_db_path,
+    search_ephemeral_captures,
+)
 from .graph_interop import (
     export_graph_to_file,
     parse_graph_file,
@@ -142,7 +156,7 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.9.9"
+__version__ = "0.10.0"
 
 __all__ = [
     "ALLOWED_ACCESS_MODES",
@@ -150,6 +164,7 @@ __all__ = [
     "ALLOWED_MAIL_SCOPES",
     "ALLOWED_TRUST_TIERS",
     "ALLOWED_UI_HOSTS",
+    "EPHEMERAL_SCHEMA_VERSION",
     "MAIL_GRAPH_BATCH_SCHEMA_VERSION",
     "MAIL_MESSAGE_SCHEMA_VERSION",
     "LiteMailSink",
@@ -160,9 +175,15 @@ __all__ = [
     "MailThreadState",
     "QuotedBlock",
     "RawMailMessage",
+    "assert_ephemeral_allowed",
     "build_mail_digest",
+    "capture_output",
+    "chunk_ephemeral_text",
     "classify_email",
+    "gc_ephemeral_store",
     "generate_kek_file",
+    "get_ephemeral_activity_summary",
+    "get_ephemeral_telemetry",
     "html_to_safe_text",
     "ingest_mail_records",
     "iter_eml_mail_messages",
@@ -170,9 +191,14 @@ __all__ = [
     "iter_maildir_mail_messages",
     "iter_mbox_mail_messages",
     "normalize_mail_subject",
+    "parse_passive_hook_payload",
     "parse_rfc822_bytes",
     "process_mail_batch",
+    "record_passive_tool_event",
+    "redact_ephemeral_text",
     "redact_mail_text",
+    "resolve_ephemeral_db_path",
+    "search_ephemeral_captures",
     "split_email_body_and_quotes",
     "BUNDLE_SCHEMA_VERSION",
     "CALIBRATION_SCHEMA_VERSION",

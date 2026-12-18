@@ -54,8 +54,8 @@ def _get_numpy_if_safe() -> Any:
         _NP_IMPORT_FAILED = True
         return None
 
-CORPUS_ADAPTER_VERSION = "1.2.0"
-VALID_RETRIEVAL_LANES: frozenset[str] = frozenset({"memory", "corpus", "auto"})
+CORPUS_ADAPTER_VERSION = "1.3.0"
+VALID_RETRIEVAL_LANES: frozenset[str] = frozenset({"memory", "corpus", "auto", "ephemeral"})
 VALID_CORPUS_RERANK_MODES: frozenset[str] = frozenset({"none", "auto", "cross_encoder"})
 DEFAULT_CORPUS_RERANK_TOP_N = 12
 MAX_CORPUS_RERANK_TOP_N = 20
@@ -64,8 +64,13 @@ DEFAULT_MAX_CHUNK_CHARS = 3200
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_RERANK_TIMEOUT_SEC = 10.0
 MAX_FULL_CORPUS_BM25_CACHE_ENTRIES = 8
+MAX_TRIGRAM_SCAN_DOCS = 500
+MAX_TRIGRAM_SCAN_SEC = 0.05
 
-_ALNUM_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
+_ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+_HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_ASCII_WORD_RE = re.compile(r"[a-z0-9]{4,64}")
 _CJK_RUN_RE = re.compile(r"[\uac00-\ud7a3\u4e00-\u9fff\u3040-\u30ff]+")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -103,25 +108,45 @@ def validate_corpus_rerank(mode: Optional[str]) -> str:
 
 
 def tokenize_corpus_text(text: str) -> List[str]:
-    """Extract lowercase EN/alphanumeric tokens + Korean/CJK 2-grams (with fallback unigrams)."""
-    s = str(text or "").strip().lower()
-    if not s:
+    """Extract lowercase EN/alphanumeric tokens, case-aware code identifier parts, and Korean/CJK 2-grams."""
+    raw_s = str(text or "").strip()
+    if not raw_s:
         return []
     tokens: List[str] = []
-    for raw_tok in _ALNUM_TOKEN_RE.findall(s):
-        tok = raw_tok.strip("._-")
-        if not tok:
+    for raw_tok in _ALNUM_TOKEN_RE.findall(raw_s):
+        stripped_raw = raw_tok.strip("._-")
+        if not stripped_raw:
             continue
+        tok = stripped_raw.lower()
         if len(tok) == 1 and not tok.isdigit():
             continue
         if tok not in _EN_STOPWORDS:
             tokens.append(tok)
-        # Also index sub-parts of hyphenated/dotted technical IDs (e.g. 'iso-26262', 'v2.84')
-        if any(sep in tok for sep in ("-", "_", ".")):
-            for part in re.split(r"[-_.]+", tok):
-                if part and (len(part) >= 2 or part.isdigit()) and part not in _EN_STOPWORDS:
-                    tokens.append(part)
-    for run in _CJK_RUN_RE.findall(s):
+        # Skip splitting pure hex hashes (e.g. git SHAs / sha256 digests)
+        if _HEX_HASH_RE.match(stripped_raw):
+            continue
+        sub_seen: Set[str] = {tok}
+        # 1) Split hyphenated / snake_case / dotted technical IDs (e.g. 'iso-26262', 'v2.84', 'mories_lite_search')
+        has_sep = any(sep in stripped_raw for sep in ("-", "_", "."))
+        parts = re.split(r"[-_.]+", stripped_raw) if has_sep else [stripped_raw]
+        for part in parts:
+            if not part:
+                continue
+            part_low = part.lower()
+            if has_sep and (len(part_low) >= 2 or part_low.isdigit()) and part_low not in _EN_STOPWORDS and part_low not in sub_seen:
+                tokens.append(part_low)
+                sub_seen.add(part_low)
+            # 2) Case-aware camelCase / PascalCase / Acronym splitting (e.g. 'getUserById', 'HTTPServer')
+            if len(part) <= 64 and not _HEX_HASH_RE.match(part):
+                camel_expanded = _CAMEL_SPLIT_RE.sub(r"\1\3 \2\4", part)
+                if " " in camel_expanded:
+                    for cp in camel_expanded.split():
+                        cp_low = cp.lower()
+                        if len(cp_low) >= 2 and cp_low not in _EN_STOPWORDS and cp_low not in sub_seen:
+                            tokens.append(cp_low)
+                            sub_seen.add(cp_low)
+    s_low = raw_s.lower()
+    for run in _CJK_RUN_RE.findall(s_low):
         if len(run) == 1:
             if run not in _KO_STOPWORDS:
                 tokens.append(run)
@@ -135,6 +160,19 @@ def tokenize_corpus_text(text: str) -> List[str]:
                 if bg not in _KO_STOPWORDS:
                     tokens.append(bg)
     return tokens
+
+
+def _ascii_trigrams(terms: Iterable[str], *, max_trigrams: int = 128) -> Set[str]:
+    out: Set[str] = set()
+    for t in terms:
+        for w in _ASCII_WORD_RE.findall(str(t or "").lower()):
+            if _HEX_HASH_RE.match(w):
+                continue
+            for i in range(len(w) - 2):
+                out.add(w[i : i + 3])
+                if len(out) >= max_trigrams:
+                    return out
+    return out
 
 
 class OkapiBM25Index:
@@ -195,6 +233,7 @@ class OkapiBM25Index:
         *,
         allowed_ids: Optional[Set[str]] = None,
         top_k: int = 40,
+        fuzzy: bool = False,
     ) -> List[Tuple[str, float]]:
         if not self._doc_lens or top_k <= 0:
             return []
@@ -245,10 +284,36 @@ class OkapiBM25Index:
                 denom = tf + k1 * (1.0 - b + b * (dl / avgdl))
                 scores[doc_id] = scores.get(doc_id, 0.0) + idf * ((tf * (k1 + 1.0)) / denom)
 
-        if not scores:
+        if scores:
+            ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+            return ranked[:top_k]
+
+        if not fuzzy:
             return []
-        ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
-        return ranked[:top_k]
+
+        # Bounded deterministic ASCII 3-gram substring fallback (opt-in or ephemeral lane only; zero Korean/OOD regression)
+        q_tri = _ascii_trigrams(unique_q, max_trigrams=128)
+        if not q_tri:
+            return []
+        deadline = time.monotonic() + MAX_TRIGRAM_SCAN_SEC
+        cand_ids = sorted(allowed_ids) if allowed_ids is not None else sorted(self._doc_tfs.keys())
+        fuzzy_scores: Dict[str, float] = {}
+        for doc_id in cand_ids[:MAX_TRIGRAM_SCAN_DOCS]:
+            if time.monotonic() > deadline:
+                break
+            dtf = self._doc_tfs.get(doc_id)
+            if not dtf:
+                continue
+            d_tri = _ascii_trigrams(dtf.keys(), max_trigrams=1024)
+            if not d_tri:
+                continue
+            overlap = len(q_tri & d_tri) / float(len(q_tri))
+            if overlap >= 0.35:
+                # Strictly bounded below exact BM25 matches (<= 0.25)
+                fuzzy_scores[doc_id] = round(0.25 * overlap, 6)
+        if not fuzzy_scores:
+            return []
+        return sorted(fuzzy_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]
 
 
 def score_bm25_ephemeral(
@@ -259,6 +324,7 @@ def score_bm25_ephemeral(
     id_key: str = "item_id",
     text_key: str = "content",
     text_fn: Optional[Callable[[Mapping[str, Any]], str]] = None,
+    fuzzy: bool = False,
 ) -> List[Tuple[str, float]]:
     idx = OkapiBM25Index()
     for it in items:
@@ -266,7 +332,7 @@ def score_bm25_ephemeral(
         if iid:
             txt = text_fn(it) if text_fn is not None else str(it.get(text_key) or "")
             idx.upsert(iid, txt)
-    return idx.search(query, top_k=top_k)
+    return idx.search(query, top_k=top_k, fuzzy=fuzzy)
 
 
 _FULL_CORPUS_BM25_LOCK = threading.Lock()

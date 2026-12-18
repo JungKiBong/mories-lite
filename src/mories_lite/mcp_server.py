@@ -17,7 +17,7 @@ from . import corpus_rag as _CORPUS_MOD  # noqa: F401  (pure-stdlib pre-import o
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.9.9"
+__version__ = "0.10.0"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
@@ -435,6 +435,18 @@ async def mories_lite_status(project: Optional[str] = None) -> Dict[str, Any]:
                     st["watch_running"] = bool(_get_watch_status(clean_stale=False).get("running"))
                 except Exception:
                     pass
+                try:
+                    from .ephemeral import get_ephemeral_telemetry as _get_eph_tel
+
+                    target_proj = str(st.get("project") or st.get("active_project") or "personal")
+                    pinned_db = os.environ.get("MORIES_LITE_DB_PATH", "").strip() or None
+                    custom_p = eng.db_path if (pinned_db or target_proj in ("custom", "pinned")) else None
+                    st["ephemeral_telemetry"] = _get_eph_tel(
+                        project=target_proj,
+                        custom_db_path=custom_p,
+                    )
+                except Exception:
+                    pass
                 return st
 
         return await asyncio.to_thread(_run)
@@ -767,12 +779,42 @@ async def mories_lite_search(
     expand_hops: int = 0,
     tag: Optional[str] = None,
     doc_type: Optional[str] = None,
+    capture_id: Optional[str] = None,
+    fuzzy: bool = False,
 ) -> Dict[str, Any]:
-    """Recall memories (retrieval_lane='memory'|'corpus'|'auto') with bi-temporal C3 pruning, hybrid dense/BM25 scoring, optional tag/doc_type filters, RELATED_TO graph expansion (expand_hops=1..2), and visibility isolation."""
+    """Recall memories (retrieval_lane='memory'|'corpus'|'auto'|'ephemeral') with bi-temporal C3 pruning, hybrid dense/BM25 scoring, optional tag/doc_type filters, RELATED_TO graph expansion (expand_hops=1..2), opt-in fuzzy 3-gram fallback, ephemeral capture_id re-query, and visibility isolation."""
     try:
         eff_viewer = _resolve_mcp_agent(viewer_agent_id, field_name="viewer_agent_id")
+        lane_low = str(retrieval_lane or "memory").strip().lower()
+        wants_ephemeral = bool(capture_id and str(capture_id).strip()) or lane_low == "ephemeral"
+
         def _do_search() -> Dict[str, Any]:
-            with _borrow_engine(project=project) as (eng, _):
+            with _borrow_engine(project=project) as (eng, meta):
+                if wants_ephemeral:
+                    from .ephemeral import assert_ephemeral_allowed, search_ephemeral_captures
+
+                    allow_plain_eph = os.environ.get("MORIES_LITE_ALLOW_PLAINTEXT_EPHEMERAL", "0").strip().lower() in (
+                        "1", "true", "yes",
+                    )
+                    assert_ephemeral_allowed(
+                        eng.db_path,
+                        crypto_enabled=eng.crypto_enabled,
+                        allow_plaintext_ephemeral=allow_plain_eph,
+                    )
+                    pinned_db = os.environ.get("MORIES_LITE_DB_PATH", "").strip() or None
+                    proj_slug = str((meta or {}).get("project") or "personal")
+                    custom_p = eng.db_path if (pinned_db or proj_slug in ("custom", "pinned")) else None
+                    return search_ephemeral_captures(
+                        query=query,
+                        project=proj_slug,
+                        custom_db_path=custom_p,
+                        namespace=namespace,
+                        viewer_agent_id=eff_viewer,
+                        session_id=session_id,
+                        capture_id=capture_id,
+                        limit=limit,
+                        fuzzy=True,
+                    )
                 return eng.recall(
                     query=query,
                     limit=limit,
@@ -794,6 +836,7 @@ async def mories_lite_search(
                     expand_hops=expand_hops,
                     tag=tag,
                     doc_type=doc_type,
+                    fuzzy=fuzzy,
                 )
 
         return await asyncio.to_thread(_do_search)

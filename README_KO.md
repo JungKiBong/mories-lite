@@ -59,9 +59,13 @@ uvx --from "mories-lite[mcp]" mories-lite serve
 ### 1. 장기 코딩 에이전트 (Claude Code / Cursor / Codex)
 ```bash
 mories-lite project init my-app --bind-cwd
-mories-lite setup claude-code --project my-app
-mories-lite prime --project my-app        # SessionStart <50ms 0-LLM 자동 주입 (<untrusted_recalled_memory>)
-mories-lite audit --project my-app        # 포트·타임아웃·버전·극성 모순 0-LLM 결정론 감사
+mories-lite setup claude-code --project my-app     # SessionStart prime + PostToolUse track-event + PreCompact 훅
+mories-lite prime --project my-app                 # <50ms 0-LLM Turn-0 컨텍스트 + 최근 작업 활동(<untrusted_session_activity>)
+mories-lite audit --project my-app                 # 포트·타임아웃·버전·극성 모순 0-LLM 결정론 감사
+
+# 대용량 테스트/빌드 로그를 0600 일회용 TTL 사이드카로 오프로드 (90%+ 컨텍스트 절감 · 본 DB 오염 0 · RCE 0)
+pytest -vv 2>&1 | mories-lite capture --project my-app --intent "FAILED AssertionError"
+# 기존 7-툴 MCP로 즉시 재검색: mories_lite_search(query="gateway_timeout", capture_id="cap_...", fuzzy=True)
 ```
 
 ### 2. Obsidian / LLM-Wiki · R&D 마크다운 노트 — *사람은 Markdown, 에이전트는 SQLite*

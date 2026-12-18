@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.9.9"
+LITE_ENGINE_VERSION = "0.10.0"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -4250,6 +4250,7 @@ class MoriesPersonalLiteEngine:
         expand_hops: int = 0,
         tag: Optional[str] = None,
         doc_type: Optional[str] = None,
+        fuzzy: bool = False,
     ) -> Dict[str, Any]:
         if not isinstance(query, str) or not query.strip():
             raise PersonalLiteValidationError("query must be a non-empty string")
@@ -4538,15 +4539,18 @@ class MoriesPersonalLiteEngine:
 
                 bm25_ranked: List[Tuple[str, float]] = []
                 corpus_fetch_k = max(fetch_k, rerank_top_n, 20)
+                use_fuzzy = bool(fuzzy) and (ood_logit_floor is None)
                 if eff_lane == "corpus" and visible:
                     corpus_mod = self._load_corpus_rag_module()
                     visible_id_set = {it["item_id"] for it in visible}
                     if as_of_iso is None and not self.crypto_enabled:
                         bm25_idx = self._get_or_build_bm25_locked(ns, ep_snapshot["epoch"], raw_all_active)
-                        bm25_ranked = bm25_idx.search(q, allowed_ids=visible_id_set, top_k=corpus_fetch_k * 2)
+                        bm25_ranked = bm25_idx.search(
+                            q, allowed_ids=visible_id_set, top_k=corpus_fetch_k * 2, fuzzy=use_fuzzy
+                        )
                     else:
                         bm25_ranked = corpus_mod.score_bm25_ephemeral(
-                            visible, q, top_k=corpus_fetch_k * 2, text_fn=_item_searchable_text
+                            visible, q, top_k=corpus_fetch_k * 2, text_fn=_item_searchable_text, fuzzy=use_fuzzy
                         )
                 conn.execute("COMMIT")
             except BaseException:
@@ -4598,6 +4602,23 @@ class MoriesPersonalLiteEngine:
             )
             if fts5_used:
                 engine_meta["fts5_fast_path"] = True
+            if not ranked and use_fuzzy and visible:
+                corpus_mod = self._load_corpus_rag_module()
+                fz_hits = corpus_mod.score_bm25_ephemeral(
+                    visible[:500], q, top_k=fetch_k, text_fn=_item_searchable_text, fuzzy=True
+                )
+                if fz_hits:
+                    vis_map = {it["item_id"]: it for it in visible}
+                    ranked = []
+                    for iid, sc in fz_hits:
+                        base_it = vis_map.get(iid)
+                        if base_it is not None:
+                            rec = dict(base_it)
+                            rec["score"] = round(float(sc), 4)
+                            rec["fuzzy_fallback"] = True
+                            ranked.append(rec)
+                    abstained = False
+                    engine_meta["fuzzy_trigram_fallback"] = True
             if auto_lane_meta is not None:
                 engine_meta["auto_routing"] = auto_lane_meta
 

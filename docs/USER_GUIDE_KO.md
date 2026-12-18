@@ -534,3 +534,27 @@ mories-lite migrate --from-project hr-policy --to-full https://mories.corp.inter
    ```
 3. **클라우드 LLM 방화벽 (`MORIES_LITE_ALLOWED_PROJECTS`)**:
    - Claude Code · OpenCode · Codex MCP 환경변수에 `MORIES_LITE_ALLOWED_PROJECTS="work-code,company-hr"` 및 `MORIES_LITE_MCP_DISABLE_EXPORT="1"`을 지정하고 KEK를 전달하지 않으면, 클라우드 LLM은 `list_projects`·`switch_project`·내장 웹 UI 어디에서도 개인/메일 DB를 볼 수 없습니다.
+
+---
+
+## 13. 컨텍스트 윈도우 절감: 대용량 출력 오프로드(`capture`), 메타데이터 훅(`track-event`) & 퍼지 검색 (`v0.10.0+`)
+
+장기 코딩 세션에서는 50~200 KB짜리 테스트 로그·빌드 출력이 컨텍스트 창을 빠르게 소진시킵니다. Mories Lite `v0.10.0`은 별도 코드 실행(RCE) 도구를 추가하지 않고, 본 정본 DB(`projects/<slug>.db`)나 지식팩도 전혀 오염시키지 않으면서(`read_only=1` 팩에서도 동작) **일회용 TTL 사이드카 DB**(`~/.mories/lite/ephemeral/<project>.db`, `0600`)와 기존 **7-툴 MCP**만으로 대용량 출력을 안전하게 오프로드합니다:
+
+1. **대용량 터미널 출력을 `mories-lite capture`로 파이프 오프로드**:
+   ```bash
+   pytest -vv 2>&1 | mories-lite capture --project my-app --intent "FAILED AssertionError" --title "pytest-billing"
+   ```
+   - 디스크 기록 전 API 키·JWT·DB/HTTPS URL 자격증명·JSON/CLI 비밀번호·주민번호·카드번호·`Bcc:` 헤더를 결정론적으로 자동 마스킹합니다.
+   - 컨텍스트에는 의도(`--intent`)에 매칭된 핵심 스니펫(`기본 <= 4 KB`)과 `capture_id`(`cap_...`)만 `<untrusted_recalled_memory>`로 반환해 출력 토큰을 90% 이상 절감합니다.
+   - 추가 구간이 필요하면 에이전트가 명령을 재실행하지 않고 기존 MCP 도구로 바로 재검색합니다: `mories_lite_search(query="gateway_timeout", capture_id="cap_...")`.
+2. **비차단 메타데이터 전용 `PostToolUse` 훅 (`mories-lite track-event`)**:
+   - `mories-lite setup claude-code --project my-app`은 `SessionStart`/`PreCompact`와 함께 비차단 `PostToolUse` 훅을 제공합니다.
+   - 상대 파일 경로, 종료 코드, git 서브커맨드, 테스트 러너 이름 등 **메타데이터만 기록**하며 원본 명령 인자나 stderr 원문은 절대 저장하지 않습니다.
+   - `mories-lite prime`과 `pre-compact`는 최근 수정 파일·실패 러너·살아있는 `capture_id`를 `MORIES_LITE_AGENT_ID` 격리 기준에 맞춰 별도 `<untrusted_session_activity>` 블록으로 복원합니다.
+   - 누적 절감 텔레메트리는 `mories-lite status` · `mories_lite_status` · 웹 UI에서 확인할 수 있으며, 즉시 정리가 필요하면 `mories-lite compact --project my-app --purge-ephemeral`을 실행합니다.
+3. **코드 식별자 자동 분할 & 선택적 3-Gram 퍼지 검색**:
+   - `camelCase` · `PascalCase` · `snake_case` 식별자(`getUserById`, `gateway_timeout` 등)를 순수 hex 해시는 건드리지 않으면서 안전하게 하위 토큰화합니다.
+   - 오타 복원용 ASCII 3-gram 폴백은 `ephemeral` 캡처에는 상시 적용되고, 본 `memory`/`corpus` 검색에는 **`fuzzy=True` 옵트인**으로 동작해 기본 정밀도와 한·영 BM25 정확도를 그대로 유지합니다.
+4. **암호화 볼트 Fail-Closed 정책**:
+   - `crypto_enabled=True` DB(또는 `MORIES_LITE_CRYPTO=1`)에서는 `--allow-plaintext-ephemeral`을 명시하지 않는 한 평문 일회용 사이드카 기록을 기본 거부합니다.

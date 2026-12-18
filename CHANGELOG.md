@@ -2,6 +2,22 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.10.0] - 2026-12-18
+### Disposable Ephemeral Capture Offloading, Metadata-Only `PostToolUse` Hook & Code-Aware Fuzzy Recall
+- **Disposable Ephemeral Sidecar (`ephemeral.py`, `cli.py`, `mcp_server.py`, `web_ui.py`)**:
+  - Added `mories-lite capture --intent <query>` (`capture_output()`): pipes bulky stdout (pytest traces, build logs, JSON/CSV dumps, markdown) into an isolated disposable SQLite sidecar (`<lite_home>/ephemeral/<slug>.db`, `0700` dir, `0600` DB/`-wal`/`-shm`, `PRAGMA trusted_schema=OFF`, `mode=ro` + `query_only=ON` on reads) and returns compact `<untrusted_recalled_memory>` intent snippets + `capture_id` (90%+ context-window savings on bulky logs with zero RCE and zero pollution of main SoR DBs or Knowledge Packs; works even on `read_only=1` packs).
+  - Re-query stored captures directly through the existing **7-tool MCP** surface via `mories_lite_search(query="...", capture_id="cap_...")` or `retrieval_lane="ephemeral"` (respecting `MORIES_LITE_ALLOWED_PROJECTS`, `MORIES_LITE_LOCK_PROJECT`, and strict `agent_id`/`session_id` isolation).
+  - Pre-write deterministic redaction scrubs PEM keys, API/GitHub/AWS tokens, JWTs, DB/HTTPS URL credentials, RRNs, credit cards, JSON/config secret assignments (including quoted spaces), CLI secret flags, and `Bcc:` headers before touching disk.
+  - **Fail-closed crypto guard**: Refuses plaintext ephemeral capture/event persistence on `crypto_enabled=True` DBs (including `MORIES_LITE_CRYPTO=1`, `lite_deks`, `require_kek`, or `ENC_V1:` rows) unless `--allow-plaintext-ephemeral` / `allow_plaintext_ephemeral=True` is explicitly passed.
+  - Added live `ephemeral_telemetry` (`bytes_offloaded`, `bytes_returned`, `estimated_tokens_saved`, `savings_pct`, `active_captures`, `events_recorded`) to `mories-lite status`, `mories_lite_status`, and Web UI `/api/overview`, plus `mories-lite compact --purge-ephemeral` (works even on `read_only=1` main DBs).
+- **Non-Blocking Metadata-Only `PostToolUse` Activity Tracking (`ephemeral.py`, `lifecycle.py`, `cli.py`)**:
+  - Added `mories-lite track-event` (`record_passive_tool_event()`): fast zero-SQLite skip path for noisy read-only tools, 60-second edit coalescing, and strict metadata-only persistence (relative file paths, exit codes, git subcommands, test runner binary names, memory-write tool names — **never raw command arguments or raw stderr text**).
+  - `mories-lite setup claude-code` now emits the non-blocking `PostToolUse` hook alongside `SessionStart` (`prime`) and `PreCompact` (`pre-compact`).
+  - `render_session_prime` surfaces recent edits, failures, and live `capture_id`s inside a strictly separate `<untrusted_session_activity>` block (capped within `max_chars`, placed after `</untrusted_recalled_memory>`, with XML breakout neutralization and `viewer_agent_id` / `MORIES_LITE_AGENT_ID` scoping); `render_pre_compact` also includes `session_activity`.
+- **Code Identifier Splitting & Scoped 3-Gram Fallback (`corpus_rag.py`, `store.py`, `mcp_server.py`)**:
+  - Added always-on case-aware `camelCase` / `PascalCase` / `snake_case` sub-token indexing in `tokenize_corpus_text()` (skipping pure hex hashes >= 16 chars).
+  - Added bounded deterministic ASCII 3-gram substring fallback (always active on `ephemeral` captures; opt-in via `fuzzy=True` on main `memory` / `corpus` lanes so default OOD precision and EN/KO BM25 accuracy remain 100% preserved).
+
 ## [0.9.9] - 2026-12-18
 ### Bugfix: Windows Python 3.13 MCP / Worker-Thread `numpy` Import Deadlock
 - **Eliminated top-level `numpy` import in `corpus_rag.py`**: Removed module-level `import numpy as np` so BM25 tokenization and default `local_ml_mode="off"` search never load `numpy` C extensions at all.

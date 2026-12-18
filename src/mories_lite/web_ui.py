@@ -411,6 +411,27 @@ def _overview_payload(
             synced_sources_out.append(s_entry)
     except Exception:
         pass
+    ephemeral_telemetry_out: Dict[str, Any] = {
+        "bytes_offloaded": 0,
+        "bytes_returned": 0,
+        "estimated_tokens_saved": 0,
+        "savings_pct": 0.0,
+        "captures_count": 0,
+        "active_captures": 0,
+        "events_recorded": 0,
+        "events_skipped": 0,
+        "active_events": 0,
+    }
+    try:
+        from .ephemeral import get_ephemeral_telemetry as _get_eph_tel
+
+        ephemeral_telemetry_out = _get_eph_tel(
+            project=str(active_project or "personal"),
+            home=home,
+            custom_db_path=(store.db_path if str(active_project or "") in ("pinned", "custom") else None),
+        )
+    except Exception:
+        pass
     return {
         "ok": True,
         "active_project": active_project,
@@ -435,6 +456,7 @@ def _overview_payload(
         "projects": public_projects,
         "synced_sources": synced_sources_out,
         "watch_status": watch_status_out,
+        "ephemeral_telemetry": ephemeral_telemetry_out,
     }
 
 

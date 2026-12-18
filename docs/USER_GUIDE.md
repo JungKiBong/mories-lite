@@ -521,3 +521,26 @@ To organize personal or corporate emails (including proprietary encrypted corpor
    ```
 3. **Firewall Cloud LLMs (`MORIES_LITE_ALLOWED_PROJECTS`)**:
    - In your cloud-LLM MCP config (Claude Code / OpenCode / Codex), set `MORIES_LITE_ALLOWED_PROJECTS="work-code,company-hr"` and `MORIES_LITE_MCP_DISABLE_EXPORT="1"` (and never pass `MORIES_LITE_KEK_FILE`). Private/email vaults are completely hidden from `list_projects`, `switch_project`, and embedded Web UI.
+
+---
+
+## 13. Context-Window Savings: Ephemeral Capture, Passive Activity Hooks & Fuzzy Search (`v0.10.0+`)
+
+Long coding sessions often blow up LLM context windows with 50–200 KB test logs, stack traces, or build dumps. Mories Lite `v0.10.0` offloads bulky transient outputs into a **disposable TTL sidecar** (`~/.mories/lite/ephemeral/<project>.db`, `0600`) without adding any remote-code-execution sandbox tool, without touching your main System-of-Record DB (works even on `read_only=1` Knowledge Packs), and while keeping the fixed **7-tool MCP** surface:
+
+1. **Pipe Bulky Command Output Through `mories-lite capture`**:
+   ```bash
+   pytest -vv 2>&1 | mories-lite capture --project my-app --intent "FAILED AssertionError" --title "pytest-billing"
+   ```
+   - Automatically scrubs API keys, JWTs, DB/HTTPS URL credentials, JSON/CLI secret assignments, RRNs, credit cards, and `Bcc:` headers **before** writing to the sidecar.
+   - Returns only a compact `<untrusted_recalled_memory>` snippet summary (`<= 4 KB` default) plus a `capture_id` (`cap_...`), saving 90%+ of raw output tokens.
+   - Re-query any other part of the captured log directly from your agent using `mories_lite_search(query="gateway_timeout", capture_id="cap_...")`.
+2. **Metadata-Only `PostToolUse` Session Activity (`mories-lite track-event`)**:
+   - `mories-lite setup claude-code --project my-app` now registers a non-blocking `PostToolUse` hook (`mories-lite track-event`) that records only relative file paths, exit codes, git subcommands, test runner names, and memory-write tool names (**never raw command arguments or stderr text**).
+   - `mories-lite prime` and `mories-lite pre-compact` surface recent edits, failed runners, and live `capture_id`s inside a separate `<untrusted_session_activity>` block scoped by `MORIES_LITE_AGENT_ID`.
+   - Inspect live savings telemetry via `mories-lite status` / `mories_lite_status` / Web UI, and purge early anytime with `mories-lite compact --project my-app --purge-ephemeral`.
+3. **Code-Aware Identifier Splitting & Opt-In 3-Gram Fuzzy Search**:
+   - `camelCase`, `PascalCase`, and `snake_case` identifiers (e.g., `getUserById`, `gateway_timeout`) are automatically sub-tokenized for exact partial matches while preserving pure hex hashes.
+   - Typo-tolerant 3-gram substring fallback is always active on `ephemeral` captures and **opt-in** on main `memory`/`corpus` recall via `fuzzy=True`.
+4. **Encrypted Vaults Fail Closed**:
+   - Projects with `crypto_enabled=True` (or `MORIES_LITE_CRYPTO=1`) refuse plaintext ephemeral capture/event persistence by default unless `--allow-plaintext-ephemeral` is explicitly passed.

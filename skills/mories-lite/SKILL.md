@@ -1,9 +1,9 @@
 ---
 name: mories-lite
-description: Operating protocol for Mories Lite v0.9.x — Zero-Docker bi-temporal SQLite WAL agent memory, R&D/general knowledge graph, shareable Knowledge Packs (`mories-lite pack`), and 0-LLM self-audit (7-tool MCP + Anti-Pink-Elephant hygiene + provenance citations).
+description: Operating protocol for Mories Lite v0.10.x — Zero-Docker bi-temporal SQLite WAL agent memory, disposable ephemeral output capture, R&D/general knowledge graph, shareable Knowledge Packs (`mories-lite pack`), and 0-LLM self-audit (7-tool MCP + Anti-Pink-Elephant hygiene + provenance citations).
 ---
 
-# Mories Lite Agent Memory Protocol (`v0.9.x`)
+# Mories Lite Agent Memory Protocol (`v0.10.x`)
 
 Use `mories-lite` as your externalized bi-temporal System of Record (SoR) instead of re-reading full transcripts or dumping mutable checklists into vector search.
 
@@ -102,3 +102,19 @@ When a user asks you to build a local email ingestion pipeline (including propri
    - `mail-ingest` refuses plaintext DBs by default (`--crypto` + `--require-kek` enforced), auto-redacts tokens/RRNs/cards/folded `Bcc:` lines, isolates `bcc` into `bcc_local_only`, quarantines promos, and blocks untrusted mails from creating `SUPERSEDES` or updating `working_state`.
 4. **Cloud-LLM MCP Firewall**: Always recommend pinning cloud-LLM MCP sessions with `MORIES_LITE_ALLOWED_PROJECTS="work-code,shared-pack"` (hides private/mail DBs from `list_projects` and blocks `switch_project`/Web UI access) and `MORIES_LITE_MCP_DISABLE_EXPORT="1"`, without passing `MORIES_LITE_KEK_FILE`/`MORIES_LITE_KEK_B64` into cloud-LLM MCP env.
 5. **Pack Sharing Hygiene**: `pack create` hard-blocks `personal.db`/`mories_lite.db`/`store_role='personal'`, auto-excludes email/confidential/untrusted items and `thread:` `working_state`s, and fails closed if any remaining content contains secrets, RRNs, credit cards, or `Bcc:` headers.
+
+## 8. Context-Window Savings: Ephemeral Capture, Passive Activity & Fuzzy Search (`v0.10.0+`)
+When running noisy tests, builds, or large log inspections in terminal/CLI tools:
+1. **Offload Bulky Output via `mories-lite capture` (Zero RCE, Zero SoR Pollution)**:
+   ```bash
+   pytest -vv 2>&1 | mories-lite capture --project '<slug>' --intent 'FAILED AssertionError' --title 'pytest-run'
+   ```
+   - Indexes full sanitized output into a disposable TTL SQLite sidecar (`<lite_home>/ephemeral/<slug>.db`, `0600`) and returns only compact intent-matched snippets + a `capture_id` (`cap_...`) inside `<untrusted_recalled_memory>` framing.
+   - **NEVER** store raw build/test logs in main `mories_lite_remember` memory — keep main SoR strictly for verified decisions/facts and use `capture` for bulky transient output.
+2. **Re-Query Stored Captures via Existing 7-Tool MCP**:
+   - Call `mories_lite_search(query="<symbol or error>", capture_id="cap_...")` (or `retrieval_lane="ephemeral"`) to drill into other chunks of the same captured output without re-running the command.
+   - Typo-tolerant 3-gram fallback is always on for `ephemeral` captures, and **opt-in** on main `memory`/`corpus` lanes via `mories_lite_search(query="...", fuzzy=True)`.
+3. **Passive `PostToolUse` Activity & Session Continuity**:
+   - `mories-lite setup claude-code --project '<slug>'` wires a non-blocking `PostToolUse` hook (`mories-lite track-event`) that records metadata only (relative paths, exit codes, git subcommands, test runner names — never command args or raw stderr).
+   - Recent edits, failures, and live `capture_id`s appear automatically inside a separate `<untrusted_session_activity>` block on `prime` and in `pre-compact` reminders. Purge early anytime via `mories-lite compact --project '<slug>' --purge-ephemeral`.
+4. **Encrypted Vaults Fail Closed**: On `crypto_enabled=True` DBs (such as encrypted mail vaults), ephemeral capture/event persistence is refused by default unless the user explicitly passes `--allow-plaintext-ephemeral`.
