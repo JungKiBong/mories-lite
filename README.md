@@ -31,7 +31,7 @@ pip install "mories-lite[mcp]"
 
 # 2) Initialize an isolated per-project SQLite WAL database & bind workspace
 mories-lite project init my-app --bind-cwd
-mories-lite setup claude-code --project my-app     # also supports: cursor | codex
+mories-lite setup claude-code --project my-app     # also supports: cursor | codex | hermes
 
 # 3) Inspect memories, search, or compose shareable Knowledge Packs locally (read-only)
 mories-lite ui --project my-app --open
@@ -56,7 +56,7 @@ uvx --from "mories-lite[mcp]" mories-lite serve
 
 ## 3 Workflows in 1 Minute
 
-### 1. Long-Horizon AI Coding Agents (Claude Code / Cursor / Codex)
+### 1. Long-Horizon AI Coding Agents (Claude Code / Cursor / Codex / Hermes Agent)
 ```bash
 mories-lite project init my-app --bind-cwd
 mories-lite setup claude-code --project my-app     # SessionStart prime + PostToolUse track-event + PreCompact
@@ -217,7 +217,7 @@ All results were measured on Apple Silicon (`mps`) using public datasets (`LoCoM
 
 ## MCP, Agent Skill & 10-Line Python SDK
 
-### Claude Code / Cursor / Codex Setup (`7` Fixed MCP Tools)
+### Claude Code / Cursor / Codex / Hermes Agent Setup (`7` Fixed MCP Tools)
 ```json
 {
   "mcpServers": {
@@ -234,7 +234,7 @@ All results were measured on Apple Silicon (`mps`) using public datasets (`LoCoM
   }
 }
 ```
-Copy [`skills/mories-lite/SKILL.md`](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md) into `~/.claude/skills/mories-lite/SKILL.md` (or `~/.agents/skills/mories-lite/SKILL.md`).
+Copy [`skills/mories-lite/SKILL.md`](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md) into `~/.claude/skills/mories-lite/SKILL.md` (or `~/.agents/skills/mories-lite/SKILL.md`, or `~/.hermes/skills/mories-lite/SKILL.md` for **Hermes Agent** — run `mories-lite setup hermes --project my-app` to print the `~/.hermes/config.yaml` `mcp_servers:` block for a Zero-Docker/Zero-Qdrant Hermes memory backend).
 
 - **7 MCP Tools**: `mories_lite_status`, `mories_lite_index`, `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
 - **4-Way Memory Taxonomy**: Active Truth (`fact`/`decision` + `SUPERSEDES`) · Corpus KB (`corpus` lane) · Episodic History (`experience`/`lite_sessions`) · Out-of-Band Agent State (`working_state` JSON `<= 2 KiB`).

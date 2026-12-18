@@ -242,10 +242,18 @@ def test_passive_track_event_metadata_only_coalescing_and_lifecycle_prime(tmp_pa
     finally:
         st.close()
 
-    # Setup snippet includes non-blocking PostToolUse track-event hook
+    # Setup snippet includes non-blocking PostToolUse track-event hook (claude-code) + Hermes YAML config
     setup = render_setup_snippet("claude-code", project="dev-app")
     assert "PostToolUse" in setup["config"]["hooks"]
     assert "track-event --project dev-app" in setup["config"]["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+
+    setup_hermes = render_setup_snippet("hermes", project="dev-app")
+    assert setup_hermes["client"] == "hermes"
+    assert "mcp_servers" in setup_hermes["config"]
+    assert setup_hermes["config"]["mcp_servers"]["mories-lite"]["env"]["MORIES_LITE_PROJECT"] == "dev-app"
+    assert "mcp_servers:" in setup_hermes["yaml_snippet"]
+    assert "~/.hermes/config.yaml" in setup_hermes["target_file_hint"]
+    assert "~/.hermes/skills/mories-lite/SKILL.md" in setup_hermes["skill_install_hint"]
 
 
 # ---------------------------------------------------------------------------

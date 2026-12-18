@@ -31,7 +31,7 @@ pip install "mories-lite[mcp]"
 
 # 2) 프로젝트별 격리 SQLite WAL DB 생성 & 워크스페이스 바인딩
 mories-lite project init my-app --bind-cwd
-mories-lite setup claude-code --project my-app     # cursor | codex 지원
+mories-lite setup claude-code --project my-app     # cursor | codex | hermes 지원
 
 # 3) 로컬 읽기 전용 대시보드 열기 (기억 검색 · 지식팩 내보내기/불러오기 · 볼트 마이그레이션 빌더)
 mories-lite ui --project my-app --open
@@ -56,7 +56,7 @@ uvx --from "mories-lite[mcp]" mories-lite serve
 
 ## 1분 만에 보는 3대 핵심 워크플로우
 
-### 1. 장기 코딩 에이전트 (Claude Code / Cursor / Codex)
+### 1. 장기 코딩 에이전트 (Claude Code / Cursor / Codex / Hermes Agent)
 ```bash
 mories-lite project init my-app --bind-cwd
 mories-lite setup claude-code --project my-app     # SessionStart prime + PostToolUse track-event + PreCompact 훅
@@ -214,7 +214,7 @@ Mories Lite는 **두 가지 활용 방식**에 매우 강하며, 반대로 **Mor
 
 ## MCP, 에이전트 스킬 및 10줄 Python SDK
 
-### Claude Code / Cursor / Codex 연동 (`7`개 고정 MCP 도구)
+### Claude Code / Cursor / Codex / Hermes Agent 연동 (`7`개 고정 MCP 도구)
 ```json
 {
   "mcpServers": {
@@ -231,7 +231,7 @@ Mories Lite는 **두 가지 활용 방식**에 매우 강하며, 반대로 **Mor
   }
 }
 ```
-[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)를 `~/.claude/skills/mories-lite/SKILL.md` (또는 `~/.agents/skills/mories-lite/SKILL.md`)에 복사해 함께 사용하세요.
+[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)를 `~/.claude/skills/mories-lite/SKILL.md` (또는 `~/.agents/skills/mories-lite/SKILL.md`, **Hermes Agent**는 `~/.hermes/skills/mories-lite/SKILL.md`에 복사 후 `mories-lite setup hermes --project my-app`으로 `~/.hermes/config.yaml`용 `mcp_servers:` YAML을 바로 출력)에 복사해 함께 사용하세요.
 
 - **7개 MCP 도구**: `mories_lite_status`, `mories_lite_index`, `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
 - **4-Way Memory Taxonomy**: 활성 진실(`fact`/`decision` + `SUPERSEDES`) · 문서 지식(`corpus` 레인) · 작업 이력(`experience`/`lite_sessions`) · 에이전트 작업상태(`working_state` JSON `<= 2 KiB`).

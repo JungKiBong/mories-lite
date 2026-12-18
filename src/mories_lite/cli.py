@@ -634,7 +634,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pre.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON")
 
     p_setup = sub.add_parser("setup", help="Print copy-pasteable MCP + lifecycle hook config (never clobbers user files)")
-    p_setup.add_argument("client", choices=("claude-code", "cursor", "codex"), help="Target agent client")
+    p_setup.add_argument("client", choices=("claude-code", "cursor", "codex", "hermes"), help="Target agent client")
     p_setup.add_argument("--project", dest="cmd_project", default="", help="Optional project slug to pin in config")
 
     # In-DB Maintenance & Single-User Promotion

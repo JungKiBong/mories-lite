@@ -18,7 +18,7 @@ from .store import MoriesPersonalLiteEngine, PersonalLiteValidationError, _valid
 
 MAX_PRIME_CHARS_HARD_CAP = 4_096
 DEFAULT_PRIME_CHARS = 3_000
-SUPPORTED_SETUP_CLIENTS: frozenset[str] = frozenset({"claude-code", "cursor", "codex"})
+SUPPORTED_SETUP_CLIENTS: frozenset[str] = frozenset({"claude-code", "cursor", "codex", "hermes"})
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _BIDI_AND_CTRL_RE = re.compile(
@@ -464,6 +464,7 @@ def render_setup_snippet(
         mcp_entry["env"] = env_block
 
     config: Dict[str, Any] = {"mcpServers": {"mories-lite": mcp_entry}}
+    yaml_snippet: Optional[str] = None
     if cli_norm == "claude-code":
         config["hooks"] = {
             "SessionStart": [
@@ -481,11 +482,26 @@ def render_setup_snippet(
     elif cli_norm == "cursor":
         target_hint = "~/.cursor/mcp.json"
         skill_hint = "Copy skills/mories-lite/SKILL.md into your Cursor rules/skills folder"
+    elif cli_norm == "hermes":
+        config = {"mcp_servers": {"mories-lite": mcp_entry}}
+        yaml_lines = [
+            "mcp_servers:",
+            "  mories-lite:",
+            '    command: "uvx"',
+            '    args: ["--from", "mories-lite[mcp]", "mories-lite", "serve"]',
+        ]
+        if env_block:
+            yaml_lines.append("    env:")
+            for ek, ev in env_block.items():
+                yaml_lines.append(f'      {ek}: "{ev}"')
+        yaml_snippet = "\n".join(yaml_lines)
+        target_hint = "~/.hermes/config.yaml (merge under top-level mcp_servers:)"
+        skill_hint = "mkdir -p ~/.hermes/skills/mories-lite && cp skills/mories-lite/SKILL.md ~/.hermes/skills/mories-lite/SKILL.md"
     else:
         target_hint = "~/.codex/config.toml (or MCP JSON equivalent)"
         skill_hint = "cp skills/mories-lite/SKILL.md ~/.agents/skills/mories-lite/SKILL.md"
 
-    return {
+    out: Dict[str, Any] = {
         "ok": True,
         "client": cli_norm,
         "project": proj_slug or "auto (bindings.json -> personal)",
@@ -493,6 +509,9 @@ def render_setup_snippet(
         "skill_install_hint": skill_hint,
         "config": config,
     }
+    if yaml_snippet is not None:
+        out["yaml_snippet"] = yaml_snippet
+    return out
 
 
 def compact_store(
