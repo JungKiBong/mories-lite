@@ -67,7 +67,7 @@ MAX_FULL_CORPUS_BM25_CACHE_ENTRIES = 8
 MAX_TRIGRAM_SCAN_DOCS = 500
 MAX_TRIGRAM_SCAN_SEC = 0.05
 
-_ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}")
 _CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 _HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
 _ASCII_WORD_RE = re.compile(r"[a-z0-9]{4,64}")
@@ -120,7 +120,7 @@ def tokenize_corpus_text(text: str) -> List[str]:
         tok = stripped_raw.lower()
         if len(tok) == 1 and not tok.isdigit():
             continue
-        if tok not in _EN_STOPWORDS:
+        if len(tok) <= 64 and tok not in _EN_STOPWORDS:
             tokens.append(tok)
         # Skip splitting pure hex hashes (e.g. git SHAs / sha256 digests)
         if _HEX_HASH_RE.match(stripped_raw):
@@ -133,7 +133,7 @@ def tokenize_corpus_text(text: str) -> List[str]:
             if not part:
                 continue
             part_low = part.lower()
-            if has_sep and (len(part_low) >= 2 or part_low.isdigit()) and part_low not in _EN_STOPWORDS and part_low not in sub_seen:
+            if has_sep and (2 <= len(part_low) <= 64 or part_low.isdigit()) and part_low not in _EN_STOPWORDS and part_low not in sub_seen:
                 tokens.append(part_low)
                 sub_seen.add(part_low)
             # 2) Case-aware camelCase / PascalCase / Acronym splitting (e.g. 'getUserById', 'HTTPServer')
@@ -296,7 +296,11 @@ class OkapiBM25Index:
         if not q_tri:
             return []
         deadline = time.monotonic() + MAX_TRIGRAM_SCAN_SEC
-        cand_ids = sorted(allowed_ids) if allowed_ids is not None else sorted(self._doc_tfs.keys())
+        # Preserve insertion order (callers insert newest-first) so recency is never discarded by UUID sorting
+        if allowed_ids is not None:
+            cand_ids = [d for d in self._doc_tfs if d in allowed_ids]
+        else:
+            cand_ids = list(self._doc_tfs.keys())
         fuzzy_scores: Dict[str, float] = {}
         for doc_id in cand_ids[:MAX_TRIGRAM_SCAN_DOCS]:
             if time.monotonic() > deadline:
@@ -304,7 +308,7 @@ class OkapiBM25Index:
             dtf = self._doc_tfs.get(doc_id)
             if not dtf:
                 continue
-            d_tri = _ascii_trigrams(dtf.keys(), max_trigrams=1024)
+            d_tri = _ascii_trigrams(dtf.keys(), max_trigrams=4096)
             if not d_tri:
                 continue
             overlap = len(q_tri & d_tri) / float(len(q_tri))
@@ -734,23 +738,27 @@ def detect_corpus_auto_lane(
         return "memory", {"reason": "empty_scope", "median_words": 0, "corpus_tagged_ratio": 0.0}
     sample = items[:200]
     word_counts = sorted(len(str(it.get("content") or "").split()) for it in sample)
+    char_counts = sorted(len(str(it.get("content") or "")) for it in sample)
     median_words = word_counts[len(word_counts) // 2]
-    corpus_doc_types = {"document", "paper", "patent", "wiki", "ontology", "simulation", "tool_spec"}
+    median_chars = char_counts[len(char_counts) // 2]
+    corpus_doc_types = {"document", "paper", "patent", "report", "wiki", "ontology", "simulation", "tool_spec"}
     tagged = 0
     for it in sample:
         md = it.get("metadata")
         if isinstance(md, Mapping) and str(md.get("doc_type") or "").strip().lower() in corpus_doc_types:
             tagged += 1
     tagged_ratio = tagged / len(sample)
-    if median_words >= long_word_threshold or tagged_ratio >= 0.30:
+    if median_words >= long_word_threshold or median_chars >= 500 or tagged_ratio >= 0.30:
         return "corpus", {
             "reason": "long_passage_or_doc_type_corpus",
             "median_words": median_words,
+            "median_chars": median_chars,
             "corpus_tagged_ratio": round(tagged_ratio, 3),
         }
     return "memory", {
         "reason": "short_fact_memory_scope",
         "median_words": median_words,
+        "median_chars": median_chars,
         "corpus_tagged_ratio": round(tagged_ratio, 3),
     }
 

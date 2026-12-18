@@ -478,3 +478,189 @@ def test_redteam_pass1_security_regressions(tmp_path: Path, monkeypatch: pytest.
         assert comp_ro["ephemeral_events_pruned"] >= 2
     finally:
         st_ro.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. v0.10.1 Quality & Retrieval Red-Team Hardening Regressions (P0-1 .. P2-3)
+# ---------------------------------------------------------------------------
+
+def test_v0101_memory_camel_case_fqn_deep_supersedes_and_corpus_hydrate(tmp_path: Path) -> None:
+    from mories_lite.corpus_rag import detect_corpus_auto_lane
+    from mories_lite.store import _tokenize_simple
+
+    # P0-1c: _tokenize_simple splits camelCase & snake_case without emitting '_' junk
+    ko_toks = _tokenize_simple("결제_실패_로그 validateTokenSignature validate_token_signature")
+    assert "_" not in ko_toks
+    for exp in ("validate", "token", "signature", "결제", "실패", "로그"):
+        assert exp in ko_toks
+
+    db_p = tmp_path / "qual.db"
+    st = MoriesLiteStore(db_p, local_ml_mode="off")
+    try:
+        # P0-1a/b: memory/auto lane FTS5 fast-path finds camelCase doc even with competing "token" doc
+        d_camel = st.remember("PaymentGatewayHandler.validateTokenSignature() verifies HMAC-SHA256.", memory_kind="fact")
+        st.remember("Refresh OAuth2 token every 15 minutes.", memory_kind="fact")
+        # P1-3: 65+ char FQN must NOT slice "Validator" mid-word
+        d_fqn = st.remember(
+            "Auth filter com.example.security.web.authentication.UsernamePasswordValidator enforces lockout.",
+            memory_kind="fact",
+        )
+        r_mem = st.recall("validate token signature", retrieval_lane="auto", fuzzy=False)
+        assert r_mem["items"] and r_mem["items"][0]["item_id"] == d_camel["item_id"]
+
+        r_fqn_mem = st.recall("validator", retrieval_lane="memory", fuzzy=False)
+        assert any(it["item_id"] == d_fqn["item_id"] for it in r_fqn_mem["items"])
+        r_fqn_cor = st.recall("validator", retrieval_lane="corpus", fuzzy=False)
+        assert any(it["item_id"] == d_fqn["item_id"] for it in r_fqn_cor["items"])
+
+        # P0-2: corpus lane c3_mode='prune_and_hydrate' hydrates active replacement when query matches only superseded item
+        old_cache = st.remember("Legacy Redis cache runs on port 6379 in production.", memory_kind="decision")
+        new_cache = st.remember(
+            "Migrated production cache to Valkey cluster on port 6380.",
+            memory_kind="decision",
+            supersedes_item_id=old_cache["item_id"],
+        )
+        r_cor_hyd = st.recall("Redis 6379", retrieval_lane="corpus", c3_mode="prune_and_hydrate")
+        assert len(r_cor_hyd["items"]) >= 1
+        assert r_cor_hyd["items"][0]["item_id"] == new_cache["item_id"]
+        assert all(it["item_id"] != old_cache["item_id"] for it in r_cor_hyd["items"])
+
+        # P1-1: 5-node (4-hop) SUPERSEDES chain on FTS5 fast-path hydrates active tip v5 (never stale v4!)
+        v1 = st.remember("AlphaWidget initial spec v1", memory_kind="decision")
+        v2 = st.remember("BetaSpec revision two", memory_kind="decision", supersedes_item_id=v1["item_id"])
+        v3 = st.remember("GammaSpec revision three", memory_kind="decision", supersedes_item_id=v2["item_id"])
+        v4 = st.remember("DeltaSpec revision four", memory_kind="decision", supersedes_item_id=v3["item_id"])
+        v5 = st.remember("OmegaSpec active tip v5", memory_kind="decision", supersedes_item_id=v4["item_id"])
+        r_deep = st.recall("AlphaWidget", retrieval_lane="memory", c3_mode="prune_and_hydrate")
+        assert r_deep["items"] and r_deep["items"][0]["item_id"] == v5["item_id"]
+        assert all(it["item_id"] != v4["item_id"] for it in r_deep["items"])
+
+        # P2-3: empty abstention track3_c3 keys match c3_gate.py
+        r_empty = st.recall("zzz_nonexistent_token_999", retrieval_lane="memory", c3_mode="prune")
+        assert "pruned_item_ids" in r_empty["track3_c3"]
+        assert "hydrated_replacement_ids" in r_empty["track3_c3"]
+
+        # P2-1 fail-closed guard: calling recall(retrieval_lane='ephemeral') directly on SoR store must raise (never silently return SoR)
+        with pytest.raises(PersonalLiteValidationError, match="ephemeral"):
+            st.recall("AlphaWidget", retrieval_lane="ephemeral")
+    finally:
+        st.close()
+
+    # P2-2: detect_corpus_auto_lane routes doc_type='report' and long Korean passages to corpus
+    lane_rep, _ = detect_corpus_auto_lane([{"content": "Short report", "metadata": {"doc_type": "report"}}] * 3)
+    assert lane_rep == "corpus"
+    lane_ko, _ = detect_corpus_auto_lane([{"content": "가나다라마바사아자차카타파하 " * 45, "metadata": {}}] * 3)
+    assert lane_ko == "corpus"
+
+
+def test_v0101_ephemeral_large_log_tail_focused_snippets_track_event_and_cli_search(tmp_path: Path) -> None:
+    home = tmp_path / "q_home"
+    init_project("q-app", home=home)
+    db_p = home / "projects" / "q-app.db"
+
+    # P0-3: 1.6 MB log (> 512 * 2400B) with tail failure & timestamped ERROR must NOT silently drop tail
+    filler_lines = ["2026-12-18 10:00:00 INFO worker: heartbeat ok ok ok ok ok ok ok ok"] * 22_000
+    large_log = (
+        "2026-12-18 10:00:01 ERROR payment.gateway: SignatureError: bad hmac on step1\n"
+        + "\n".join(filler_lines)
+        + "\n=== FAILURES ===\nFAILED tests/test_pay.py::test_tail_sig\nTypeError: invalid tail token\n"
+    )
+    cap = capture_output(
+        large_log,
+        project="q-app",
+        home=home,
+        main_db_path=db_p,
+        title="auth-pytest-run",
+        intent="SignatureError TypeError",
+        max_return_bytes=4096,
+    )
+    assert cap["format_hint"] == "pytest_trace"
+    assert cap["truncated_input"] is False
+    assert cap["savings_pct"] >= 98.0
+    # Focused snippets surface BOTH start SignatureError AND tail TypeError inside 4 KB!
+    assert "SignatureError" in cap["rendered"]
+    assert "invalid tail token" in cap["rendered"]
+
+    # P1-4: title indexing + CLI unscoped capture visible under agent session_id + expired/missing capture_status
+    q_title = search_ephemeral_captures("auth-pytest-run", project="q-app", home=home, session_id="sess-1")
+    assert q_title["count"] >= 1
+    q_tail = search_ephemeral_captures("test_tail_sig invalid tail token", project="q-app", home=home, capture_id=cap["capture_id"], session_id="sess-1")
+    assert q_tail["count"] >= 1
+    q_miss = search_ephemeral_captures("anything", project="q-app", home=home, capture_id="cap_deadbeef00000000")
+    assert q_miss["count"] == 0 and q_miss.get("capture_status") == "not_found_or_expired"
+    q_miss_nodb = search_ephemeral_captures("anything", project="brand-new-no-db", home=home, capture_id="cap_deadbeef00000000")
+    assert q_miss_nodb["count"] == 0 and q_miss_nodb.get("capture_status") == "not_found_or_expired"
+
+    # Blank-line-rich ~900 KB log must ALSO index tail cleanly without dropping past 512 chunks
+    blank_blocks = [("\n".join(["INFO block line ok ok ok ok ok"] * 10) + "\n") for _ in range(2800)]
+    blank_log = "\n".join(blank_blocks) + "\nERROR_TAIL_BLANK_LOG: unique_tail_canary_77\n"
+    cap_bl = capture_output(blank_log, project="q-app", home=home, main_db_path=db_p, intent="unique_tail_canary_77")
+    assert cap_bl["truncated_input"] is False
+    assert "unique_tail_canary_77" in cap_bl["rendered"]
+
+    # Distinct non-empty session_id captures remain strictly isolated
+    cap_s2 = capture_output("ERROR: sess2_only_token", project="q-app", home=home, main_db_path=db_p, session_id="sess-2")
+    q_iso = search_ephemeral_captures("sess2_only_token", project="q-app", home=home, capture_id=cap_s2["capture_id"], session_id="sess-1")
+    assert q_iso["count"] == 0
+
+    # P0-4: >64KB PostToolUse payload + is_error: True + `cd subdir && uv run pytest | mories-lite capture`
+    big_hook_payload = json.dumps({
+        "tool_name": "Bash",
+        "tool_input": {"command": "cd backend && uv run pytest -vv | mories-lite capture --project q-app"},
+        "tool_response": {"is_error": True, "stdout": "x" * 80_000},
+    })
+    ev = record_passive_tool_event(big_hook_payload, project="q-app", home=home, main_db_path=db_p)
+    assert ev["recorded"] is True
+    assert ev["event_type"] == "test_run"
+    assert ev["target"] == "pytest"
+    assert ev["exit_code"] == 1
+
+    # P1-2: render_session_prime preserves [AUDIT ALERT], Active Truth, Personal Guardrails, line boundaries, exact count
+    init_project("personal", home=home)
+    pers_db = home / "personal.db"
+    st_p = MoriesLiteStore(pers_db, local_ml_mode="off")
+    st_q = MoriesLiteStore(db_p, local_ml_mode="off")
+    try:
+        st_p.remember("Global rule: always use strict TLS 1.3", memory_kind="decision")
+        for i in range(4):
+            st_q.memory_index(
+                action="upsert_synthesis",
+                topic=f"topic-{i}",
+                summary_markdown=f"Summary for topic {i}",
+                working_state={
+                    "current_state": f"Working on very long state description number {i} " + ("detail " * 18),
+                    "discovered_rules": [f"rule-{i}-a " + ("x" * 60), f"rule-{i}-b " + ("y" * 60)],
+                    "blocked_paths": [f"blocked-{i} " + ("z" * 60)],
+                    "next_actions": [f"next-{i} " + ("w" * 60)],
+                },
+            )
+        d_p1 = st_q.remember("API gateway listens on port 8080", memory_kind="decision")
+        st_q.remember("API gateway listens on port 9090", memory_kind="decision", contradicts_item_id=d_p1["item_id"])
+        primed = render_session_prime(st_q, project_label="q-app", personal_engine=st_p, home=home, max_chars=2400)
+        ctx = primed["rendered_context"]
+        assert "[AUDIT ALERT]" in ctx
+        assert "### Active Truth" in ctx
+        assert "## Personal Guardrails" in ctx
+        assert primed["active_items_shown"] >= 2
+        assert primed["active_items_shown"] == sum(1 for ln in ctx.splitlines() if ln.startswith("- (decision") or ln.startswith("- (fact"))
+    finally:
+        st_q.close()
+        st_p.close()
+
+    # P2-1: CLI `mories-lite search` works for both canonical memories and ephemeral capture_id
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    env["MORIES_LITE_HOME"] = str(home)
+    r_s_mem = subprocess.run(
+        [sys.executable, "-m", "mories_lite.cli", "search", "API gateway port", "--project", "q-app"],
+        capture_output=True, text=True, env=env, timeout=20,
+    )
+    assert r_s_mem.returncode == 0, r_s_mem.stderr
+    assert len(json.loads(r_s_mem.stdout)["items"]) >= 1
+
+    r_s_cap = subprocess.run(
+        [sys.executable, "-m", "mories_lite.cli", "search", "test_tail_sig", "--project", "q-app", "--capture-id", cap["capture_id"]],
+        capture_output=True, text=True, env=env, timeout=20,
+    )
+    assert r_s_cap.returncode == 0, r_s_cap.stderr
+    assert json.loads(r_s_cap.stdout)["count"] >= 1

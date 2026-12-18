@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.10.0"
+LITE_ENGINE_VERSION = "0.10.1"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -37,7 +37,7 @@ ALLOWED_DOC_TYPES: frozenset[str] = frozenset(
     {"paper", "patent", "report", "decision", "knowledge", "history", "log"}
 )
 ALLOWED_RECALL_MODES: frozenset[str] = frozenset({"standard", "fast_kv"})
-ALLOWED_RETRIEVAL_LANES: frozenset[str] = frozenset({"memory", "corpus", "auto"})
+ALLOWED_RETRIEVAL_LANES: frozenset[str] = frozenset({"memory", "corpus", "auto", "ephemeral"})
 ALLOWED_RERANK_MODES: frozenset[str] = frozenset({"none", "auto", "cross_encoder"})
 ALLOWED_C3_MODES: frozenset[str] = frozenset({"off", "prune", "prune_and_hydrate"})
 ALLOWED_EPISTEMIC_PHASES: frozenset[str] = frozenset({"exhale_verify", "inhale_explore"})
@@ -723,17 +723,65 @@ def _expand_related_items(
     return out
 
 
+_CAMEL_SPLIT_STORE_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+_HEX_HASH_STORE_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+
+
+def _fts5_augment_camel_tokens(text: str) -> str:
+    """Append lowercase camelCase/PascalCase split parts for SQLite FTS5 unicode61 recall."""
+    raw_s = str(text or "")
+    if not raw_s:
+        return ""
+    extras: List[str] = []
+    seen: Set[str] = set()
+    for ident in re.findall(r"[A-Za-z0-9]{4,64}", raw_s):
+        if _HEX_HASH_STORE_RE.match(ident):
+            continue
+        expanded = _CAMEL_SPLIT_STORE_RE.sub(r"\1\3 \2\4", ident)
+        if " " not in expanded:
+            continue
+        for part in expanded.split():
+            pl = part.lower()
+            if len(pl) >= 2 and pl not in _STOPWORDS and pl not in seen:
+                seen.add(pl)
+                extras.append(pl)
+                if len(extras) >= 128:
+                    break
+        if len(extras) >= 128:
+            break
+    if not extras:
+        return raw_s
+    return f"{raw_s}\n{' '.join(extras)}"
+
+
 def _tokenize_simple(text: str) -> Set[str]:
-    # Preserve 1-char alphanumeric identifiers (e.g. A, B, X, 0, 1) while skipping stopwords
-    raw = re.findall(r"[A-Za-z0-9_]+|[가-힣]{2,}", str(text or "").lower())
+    # Preserve 1-char alphanumeric identifiers (e.g. A, B, X, 0, 1) and split camelCase/snake_case cleanly
+    raw_s = str(text or "")
     out: Set[str] = set()
-    for tok in raw:
-        if tok not in _STOPWORDS:
-            out.add(tok)
-        if tok and "가" <= tok[0] <= "힣":
-            stem = _strip_ko_josa(tok, allow_1char_stem=False)
+    for ident in re.findall(r"[A-Za-z0-9_]+|[가-힣]{2,}", raw_s):
+        cleaned = ident.strip("_")
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low not in _STOPWORDS:
+            out.add(low)
+        if "가" <= low[0] <= "힣":
+            stem = _strip_ko_josa(low, allow_1char_stem=False)
             if stem and stem not in _STOPWORDS:
                 out.add(stem)
+            continue
+        parts = [p for p in cleaned.split("_") if p] if "_" in cleaned else [cleaned]
+        for part in parts:
+            pl = part.lower()
+            if pl and pl not in _STOPWORDS:
+                out.add(pl)
+            if len(part) <= 64 and not _HEX_HASH_STORE_RE.match(part):
+                expanded = _CAMEL_SPLIT_STORE_RE.sub(r"\1\3 \2\4", part)
+                if " " in expanded:
+                    for cp in expanded.split():
+                        cpl = cp.lower()
+                        if len(cpl) >= 2 and cpl not in _STOPWORDS:
+                            out.add(cpl)
     return out
 
 
@@ -1516,23 +1564,38 @@ class MoriesPersonalLiteEngine:
                                 "SELECT COUNT(*) FROM lite_items WHERE state = 'active' AND visibility = 'shared_local'"
                             ).fetchone()[0]
                         )
-                        if fts_count == 0 and act_count > 0:
-                            active_rows = conn.execute(
-                                "SELECT item_id, namespace, content, metadata_json FROM lite_items "
-                                "WHERE state = 'active' AND visibility = 'shared_local'"
-                            ).fetchall()
-                            for ar in active_rows:
-                                fts_txt = str(ar["content"] or "")
-                                try:
-                                    m_obj = json.loads(str(ar["metadata_json"] or "{}"))
-                                except Exception:
-                                    m_obj = {}
-                                m_txt = _extract_searchable_meta_text(m_obj)
-                                if m_txt:
-                                    fts_txt = f"{fts_txt}\n{m_txt}"
+                        fts_ver_row = conn.execute(
+                            "SELECT v FROM lite_meta WHERE k = 'fts5_tokenizer_version'"
+                        ).fetchone()
+                        fts_ver = str(fts_ver_row[0]) if fts_ver_row is not None else ""
+                        need_fts_rebuild = (fts_count == 0 and act_count > 0) or (
+                            fts_ver != "v2_camel" and not self._read_only
+                        )
+                        if need_fts_rebuild:
+                            if fts_count > 0:
+                                conn.execute("DELETE FROM lite_items_fts")
+                            if act_count > 0:
+                                active_rows = conn.execute(
+                                    "SELECT item_id, namespace, content, metadata_json FROM lite_items "
+                                    "WHERE state = 'active' AND visibility = 'shared_local'"
+                                ).fetchall()
+                                for ar in active_rows:
+                                    fts_txt = str(ar["content"] or "")
+                                    try:
+                                        m_obj = json.loads(str(ar["metadata_json"] or "{}"))
+                                    except Exception:
+                                        m_obj = {}
+                                    m_txt = _extract_searchable_meta_text(m_obj)
+                                    if m_txt:
+                                        fts_txt = f"{fts_txt}\n{m_txt}"
+                                    conn.execute(
+                                        "INSERT INTO lite_items_fts(item_id, namespace, content) VALUES (?, ?, ?)",
+                                        (str(ar["item_id"]), str(ar["namespace"]), _fts5_augment_camel_tokens(fts_txt)),
+                                    )
+                            if not self._read_only:
                                 conn.execute(
-                                    "INSERT INTO lite_items_fts(item_id, namespace, content) VALUES (?, ?, ?)",
-                                    (str(ar["item_id"]), str(ar["namespace"]), fts_txt),
+                                    "INSERT INTO lite_meta(k, v) VALUES ('fts5_tokenizer_version', 'v2_camel') "
+                                    "ON CONFLICT(k) DO UPDATE SET v = excluded.v"
                                 )
                         self._fts5_enabled = True
                     except sqlite3.OperationalError:
@@ -1952,7 +2015,7 @@ class MoriesPersonalLiteEngine:
                     fts_text = f"{text}\n{meta_fts}" if meta_fts else text
                     conn.execute(
                         "INSERT INTO lite_items_fts(item_id, namespace, content) VALUES (?, ?, ?)",
-                        (iid, ns, fts_text),
+                        (iid, ns, _fts5_augment_camel_tokens(fts_text)),
                     )
 
                 created_relations: List[Dict[str, Any]] = []
@@ -2808,8 +2871,9 @@ class MoriesPersonalLiteEngine:
         seed_item_ids: Optional[Sequence[str]],
         max_hops: int,
         max_nodes: int,
+        allow_extended_hops: bool = False,
     ) -> Dict[str, Any]:
-        hops = _validate_strict_int(max_hops, field_name="max_hops", lo=0, hi=3)
+        hops = _validate_strict_int(max_hops, field_name="max_hops", lo=0, hi=(16 if allow_extended_hops else 3))
         cap_nodes = _validate_strict_int(max_nodes, field_name="max_nodes", lo=1, hi=MAX_DAG_NODES)
 
         visible_rels = _filter_relations_for_visible(rels, set(items_by_id.keys()))
@@ -3354,7 +3418,7 @@ class MoriesPersonalLiteEngine:
                             fts_text = f"{item['text']}\n{meta_fts}" if meta_fts else item["text"]
                             conn.execute(
                                 "INSERT INTO lite_items_fts(item_id, namespace, content) VALUES (?, ?, ?)",
-                                (iid, ns, fts_text),
+                                (iid, ns, _fts5_augment_camel_tokens(fts_text)),
                             )
                     created_ids.append(iid)
 
@@ -3692,20 +3756,29 @@ class MoriesPersonalLiteEngine:
     # Recall: Balanced Stage-1 Prefilter + Thread-Safe Cached Synapse + Track-3 C3
     # ------------------------------------------------------------------
     def _build_fts5_query(self, query: str) -> Optional[str]:
-        q_low = str(query or "").lower()
-        # Split on '_', '.', '-' so quoted literals NEVER trigger multi-thousand-term FTS5 phrase scans
-        raw_toks = re.findall(r"[A-Za-z0-9가-힣._-]+", q_low)
+        raw_q = str(query or "")
+        q_low = raw_q.lower()
+        # Split on '_', '.', '-' AND case-aware camelCase so quoted literals match both whole IDs and parts
+        raw_toks = re.findall(r"[A-Za-z0-9가-힣._-]+", raw_q)
         expanded: List[str] = []
         for raw in raw_toks:
             cleaned = raw.strip("._-")
             if not cleaned:
                 continue
             parts = [p for p in re.split(r"[._-]+", cleaned) if p]
-            for part in parts:
+            for part_raw in parts:
+                part = part_raw.lower()
                 if len(part) > 64:
                     continue
                 if part not in _STOPWORDS:
                     expanded.append(part)
+                if len(part_raw) <= 64 and not _HEX_HASH_STORE_RE.match(part_raw):
+                    camel_exp = _CAMEL_SPLIT_STORE_RE.sub(r"\1\3 \2\4", part_raw)
+                    if " " in camel_exp:
+                        for cp in camel_exp.split():
+                            cpl = cp.lower()
+                            if len(cpl) >= 2 and cpl not in _STOPWORDS:
+                                expanded.append(cpl)
                 # Strip Korean particles on pure Hangul OR mixed ASCII+Hangul tokens (e.g. 'api는', '8080은')
                 if part and "가" <= part[-1] <= "힣":
                     stem = _strip_ko_josa(part, allow_1char_stem=True)
@@ -3860,12 +3933,14 @@ class MoriesPersonalLiteEngine:
         return [by_id[iid] for iid in selected_ids[:STAGE1_TOTAL_CAP]], True
 
     def _tokenize_bm25_memory(self, text: str) -> List[str]:
-        """Bilingual EN/alnum + tech-ID + Korean/CJK 2-gram + Josa-stem tokenizer for memory BM25."""
+        """Bilingual EN/alnum + case-aware code ID + tech-ID + Korean/CJK 2-gram + Josa-stem tokenizer for memory BM25."""
         corpus_mod = self._load_corpus_rag_module()
-        s = str(text or "").strip().lower()
-        if not s:
+        raw_s = str(text or "").strip()
+        if not raw_s:
             return []
-        toks = corpus_mod.tokenize_corpus_text(s)
+        # Pass un-lowercased text so camelCase/PascalCase identifier splitting works cleanly
+        toks = corpus_mod.tokenize_corpus_text(raw_s)
+        s = raw_s.lower()
         extra: List[str] = []
         for run in re.findall(r"[a-z0-9가-힣]{2,}", s):
             if "가" <= run[-1] <= "힣":
@@ -4207,11 +4282,19 @@ class MoriesPersonalLiteEngine:
                     ood_logit_floor=ood_logit_floor,
                 )
 
-        if ood_abstained or not cands:
+        if ood_abstained:
             ordered: List[Dict[str, Any]] = []
             abstained = True
+        elif not cands:
+            if sup_witnesses and ood_logit_floor is None:
+                # Pass superseded witnesses through to C3 gate so `prune_and_hydrate` can hydrate active replacement tips
+                ordered = sup_witnesses[:8]
+                abstained = False
+            else:
+                ordered = []
+                abstained = True
         else:
-            # Append superseded witnesses AFTER active CE-ranked candidates so C3 records pruned_superseded_ids
+            # Append superseded witnesses AFTER active CE-ranked candidates so C3 records pruned_item_ids
             # without ever letting superseded items bypass ood_logit_floor or starve active CE slots.
             ordered = cands[:top_k] + sup_witnesses[:8]
             abstained = False
@@ -4287,6 +4370,11 @@ class MoriesPersonalLiteEngine:
         if mode_norm not in ALLOWED_RECALL_MODES:
             raise PersonalLiteValidationError(f"Invalid mode {mode!r}; expected {sorted(ALLOWED_RECALL_MODES)}")
         lane_norm = str(retrieval_lane or "memory").strip().lower()
+        if lane_norm == "ephemeral":
+            raise PersonalLiteValidationError(
+                "retrieval_lane='ephemeral' queries disposable sidecar captures via search_ephemeral_captures(), "
+                "MCP mories_lite_search(capture_id=...), or CLI `mories-lite search --lane ephemeral`"
+            )
         if lane_norm not in ALLOWED_RETRIEVAL_LANES:
             raise PersonalLiteValidationError(
                 f"Invalid retrieval_lane {retrieval_lane!r}; expected {sorted(ALLOWED_RETRIEVAL_LANES)}"
@@ -4469,7 +4557,14 @@ class MoriesPersonalLiteEngine:
 
                     # Pass A (non-starvable): hydrate SUPERSEDES / CONTRADICTS peers first so C1/C3 can NEVER be evicted by RELATED_TO
                     epistemic_rels = [r for r in raw_rels if str(r.get("rel_type") or "") in ("SUPERSEDES", "CONTRADICTS")]
-                    _hydrate_peer_subset(epistemic_rels, 3 if c3_norm == "prune_and_hydrate" else 1, cap=None)
+                    if c3_norm == "prune_and_hydrate":
+                        sup_rels_only = [r for r in epistemic_rels if str(r.get("rel_type") or "") == "SUPERSEDES"]
+                        con_rels_only = [r for r in epistemic_rels if str(r.get("rel_type") or "") == "CONTRADICTS"]
+                        # Follow SUPERSEDES chains up to 16 hops (matching c3_gate.py) so deep update chains always reach active tip
+                        _hydrate_peer_subset(sup_rels_only, 16, cap=MAX_DAG_NODES)
+                        _hydrate_peer_subset(con_rels_only, 1, cap=None)
+                    else:
+                        _hydrate_peer_subset(epistemic_rels, 1, cap=None)
                     # Pass B: hydrate RELATED_TO peers only when expand_hops > 0, then 1-hop epistemic peers for accurate C1 flags on related_items
                     if expand_hops > 0:
                         related_rels = [r for r in raw_rels if str(r.get("rel_type") or "") == "RELATED_TO"]
@@ -4668,8 +4763,8 @@ class MoriesPersonalLiteEngine:
                 "mode": c3_norm,
                 "epistemic_phase": phase_norm,
                 "epistemic_status": "ABSTAINED_EMPTY",
-                "pruned_superseded_ids": [],
-                "hydrated_peer_ids": [],
+                "pruned_item_ids": [],
+                "hydrated_replacement_ids": [],
                 "conflict_pairs": [],
                 "branches": [],
                 "slot_starvation_prevented": False,
@@ -4692,8 +4787,9 @@ class MoriesPersonalLiteEngine:
                     c3_rels,
                     as_of_iso=as_of_iso,
                     seed_item_ids=seed_ids,
-                    max_hops=3,
+                    max_hops=16,
                     max_nodes=MAX_DAG_NODES,
+                    allow_extended_hops=True,
                 )
             peer_item_store = {}
             for node in dag_payload.get("nodes") or []:

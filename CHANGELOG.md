@@ -2,6 +2,26 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.10.1] - 2026-12-19
+### Retrieval, Storage & Usage Quality Hardening (Independent Quality Red-Team Audit)
+- **Full `camelCase` / `PascalCase` / `snake_case` & Long-FQN Retrieval Parity (`store.py`, `corpus_rag.py`)**:
+  - Fixed `_tokenize_bm25_memory()` lowercasing before `tokenize_corpus_text()`, added FTS5 camelCase token augmentation (`_fts5_augment_camel_tokens` + one-time `fts5_tokenizer_version='v2_camel'` rebuild on writable DBs + `_build_fts5_query`), and upgraded `_tokenize_simple()` (Stage-1 prefilter & lineage candidates) to split camelCase/`_` cleanly without emitting `'_'` junk tokens.
+  - Widened `_ALNUM_TOKEN_RE` to 256 chars (capping emitted tokens at 64 chars) so 65+ char Java/Python FQNs (e.g., `com.example.security.web.authentication.UsernamePasswordValidator`) split cleanly into searchable leaf terms.
+  - Preserved insertion (newest-first) order in `OkapiBM25Index.search(..., fuzzy=True)` and raised per-doc trigram limit from `1024` to `4096`.
+  - Updated `detect_corpus_auto_lane()` to include `doc_type="report"` and CJK character-length routing (`median_chars >= 500`).
+- **Bi-Temporal C3 Hydration Completeness (`store.py`)**:
+  - Fixed `corpus` lane `c3_mode="prune_and_hydrate"` silently returning `[]` when a query matched only superseded items (now forwards `sup_witnesses` to `apply_c3_search_gate` when `ood_logit_floor is None` so active replacements hydrate cleanly).
+  - Extended FTS5 fast-path `SUPERSEDES` peer hydration & internal C3 DAG traversal from 3 hops to **16 hops** (matching `c3_gate.py`) so >=4-hop update chains never surface stale intermediate versions.
+  - Aligned empty-abstention `track3_c3` keys with `c3_gate.py` (`pruned_item_ids`, `hydrated_replacement_ids`) and made `MoriesLiteStore.recall(..., retrieval_lane="ephemeral")` fail closed with an explicit error directing callers to `search_ephemeral_captures()` / MCP / CLI.
+- **Lossless Large-Log Capture, Focused Error Snippets & 2 MiB `PostToolUse` Hooks (`ephemeral.py`, `cli.py`)**:
+  - Upgraded `chunk_ephemeral_text()` with dynamic target/max chunk scaling (up to `6,400`/`8,192` chars) so multi-MB dense or blank-line-rich logs fit inside 512 chunks without tail drop, full-text pytest/trace format detection, and timestamped/multi-language `_ERROR_LINE_RE` (`ERROR`/`FATAL`/`CRITICAL`, `*Error:`, `--- FAIL:`, `FAIL `, `error[E...]:`).
+  - Added focused error/intent snippet windowing (`±3` context lines around hits with `... (N lines omitted) ...`) so multiple distinct failures fit cleanly inside 4 KB while full chunks remain 100% lossless in SQLite.
+  - Raised `MAX_TRACK_EVENT_STDIN_BYTES` to `2 MiB`, added `is_error`/`isError` -> `exit_code=1`, added `&&`/`;`/pipe-to-`capture` and `uv run`/`poetry run` shell metadata parsing, and eliminated double JSON parsing in `cli.py`.
+  - Indexed capture `title` alongside chunk content, allowed unscoped CLI captures (`session_id=''`) to be queried from the same agent's active `session_id` while preserving cross-session isolation, and returned `capture_status="not_found_or_expired"` on missing/expired `capture_id` (even when sidecar DB does not yet exist).
+- **Session Priming Budget Balance & CLI `search` (`lifecycle.py`, `cli.py`, `mcp_server.py`)**:
+  - Placed `[AUDIT ALERT]` immediately after `## Header` in `render_session_prime()`, added line-bounded sub-budgets balancing `Working State`, `Active Truth`, and `Personal Guardrails`, and counted `active_items_shown` strictly from actually emitted lines.
+  - Added `mories-lite search <query>` CLI subcommand supporting both canonical memories (`--lane auto|memory|corpus`) and ephemeral captures (`--capture-id` / `--lane ephemeral`) with fail-closed crypto guards, and updated MCP `instructions` & `mories_lite_status(project=...)` source scoping.
+
 ## [0.10.0] - 2026-12-18
 ### Disposable Ephemeral Capture Offloading, Metadata-Only `PostToolUse` Hook & Code-Aware Fuzzy Recall
 - **Disposable Ephemeral Sidecar (`ephemeral.py`, `cli.py`, `mcp_server.py`, `web_ui.py`)**:

@@ -31,7 +31,7 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.parse
 
-from .corpus_rag import OkapiBM25Index
+from .corpus_rag import OkapiBM25Index, tokenize_corpus_text
 from .lifecycle import sanitize_untrusted_text
 from .projects import resolve_lite_home, validate_project_slug
 from .store import (
@@ -53,7 +53,7 @@ DEFAULT_EVENT_TTL_SEC = 86_400
 MAX_EVENT_RING_ROWS = 200
 MAX_CAPTURES_PER_PROJECT = 64
 MAX_CHUNKS_PER_CAPTURE = 512
-MAX_TRACK_EVENT_STDIN_BYTES = 65_536
+MAX_TRACK_EVENT_STDIN_BYTES = 2 * 1024 * 1024
 FILE_EDIT_COALESCE_SEC = 60.0
 
 _CAPTURE_ID_RE = re.compile(r"\Acap_[0-9a-f]{12,24}\Z")
@@ -77,8 +77,15 @@ _PYTEST_SPLIT_RE = re.compile(
     re.MULTILINE,
 )
 _ERROR_LINE_RE = re.compile(
-    r"(?:^FAILED\b|^ERROR\b|Traceback \(most recent call last\):|\bAssertionError\b|\bException\b|\bpanic:|\bFATAL\b|exit code [1-9])",
-    re.IGNORECASE | re.MULTILINE,
+    r"(?:(?:^|[\s\[])(?:FAILED|ERROR|FATAL|CRITICAL)(?:[\s\]:]|$)"
+    r"|Traceback \(most recent call last\):"
+    r"|\b[A-Z][A-Za-z0-9]*(?:Error|Exception):"
+    r"|^---\s+FAIL:"
+    r"|^FAIL\s+"
+    r"|^error\[E\d+\]:"
+    r"|\bpanic:"
+    r"|exit code [1-9])",
+    re.MULTILINE,
 )
 
 # Noisy read-only tools skipped BEFORE touching SQLite (zero write storms)
@@ -364,14 +371,74 @@ def _gc_expired_locked(conn: sqlite3.Connection, now_ts: float) -> Tuple[int, in
 
 def _detect_format_hint(text: str) -> str:
     head = text[:2000].lstrip()
-    sample = text if len(text) <= 24_000 else (text[:8_000] + "\n" + text[-16_000:])
-    if _PYTEST_SPLIT_RE.search(sample):
+    if _PYTEST_SPLIT_RE.search(text):
         return "pytest_trace"
     if head.startswith(("{", "[")):
         return "json"
     if re.search(r"^#{1,4}\s+\S", text[:4000], re.MULTILINE):
         return "markdown"
     return "log"
+
+
+def _extract_focused_snippet(
+    content: str,
+    *,
+    line_start: int,
+    line_end: int,
+    intent_tokens: set[str],
+    max_chars: int = 1_200,
+    context_lines: int = 3,
+) -> str:
+    """Focus bulky log chunks onto error/intent lines ± context while preserving exact line ranges."""
+    lines = content.split("\n")
+    header = f"[L{line_start}-{line_end}]"
+    if len(content) <= max_chars and len(lines) <= 24:
+        return f"{header}\n{content}"
+    hit_indices: List[int] = []
+    for i, ln in enumerate(lines):
+        if _ERROR_LINE_RE.search(ln):
+            hit_indices.append(i)
+            continue
+        if intent_tokens:
+            low = ln.lower()
+            if any(tok in low for tok in intent_tokens):
+                hit_indices.append(i)
+    if not hit_indices:
+        # No specific hit inside chunk -> keep bounded head lines
+        clipped = content[:max_chars].rstrip()
+        if len(content) > max_chars:
+            clipped += "\n... (truncated; re-query via capture_id)"
+        return f"{header}\n{clipped}"
+
+    keep = [False] * len(lines)
+    for hi in hit_indices:
+        lo = max(0, hi - context_lines)
+        up = min(len(lines), hi + context_lines + 1)
+        for j in range(lo, up):
+            keep[j] = True
+
+    out_lines: List[str] = [header]
+    omitted = 0
+    used = len(header)
+    for i, ln in enumerate(lines):
+        if keep[i]:
+            if omitted > 0:
+                marker = f"... ({omitted} lines omitted) ..."
+                if used + len(marker) + 1 <= max_chars:
+                    out_lines.append(marker)
+                    used += len(marker) + 1
+                omitted = 0
+            if used + len(ln) + 1 > max_chars:
+                if len(out_lines) == 1:
+                    out_lines.append(ln[: max(64, max_chars - used - 4)])
+                break
+            out_lines.append(ln)
+            used += len(ln) + 1
+        else:
+            omitted += 1
+    if omitted > 0 and used + 32 <= max_chars:
+        out_lines.append(f"... ({omitted} lines omitted) ...")
+    return "\n".join(out_lines)
 
 
 def chunk_ephemeral_text(
@@ -387,6 +454,14 @@ def chunk_ephemeral_text(
     lines = clean.split("\n")
     if not lines or not clean.strip():
         return fmt, []
+
+    # Dynamically scale chunk size up to 8,192 chars for multi-MB or blank-line-rich logs so up to 4 MiB fits inside 512 chunks without tail drop
+    eff_max_chars = int(max_chars)
+    eff_target_chars = int(target_chars)
+    if len(clean) > (MAX_CHUNKS_PER_CAPTURE - 16) * eff_target_chars:
+        needed_target = (len(clean) // max(1, MAX_CHUNKS_PER_CAPTURE - 16)) + 128
+        eff_target_chars = max(eff_target_chars, min(6_400, needed_target))
+        eff_max_chars = max(eff_max_chars, min(8_192, int(eff_target_chars * 1.25) + 128))
 
     chunks: List[Dict[str, Any]] = []
     cur_lines: List[str] = []
@@ -404,14 +479,14 @@ def chunk_ephemeral_text(
                     "line_start": cur_start,
                     "line_end": max(cur_start, end_line),
                     "has_error": 1 if _ERROR_LINE_RE.search(body) else 0,
-                    "content": body[:max_chars],
+                    "content": body[:eff_max_chars],
                 }
             )
         cur_lines = []
         cur_len = 0
 
     for idx, raw_line in enumerate(lines, start=1):
-        line = raw_line[:max_chars]
+        line = raw_line[:eff_max_chars]
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
             in_fence = not in_fence
@@ -422,9 +497,9 @@ def chunk_ephemeral_text(
                 should_split = True
             elif fmt == "markdown" and re.match(r"^#{1,4}\s+\S", line) and cur_len >= 200:
                 should_split = True
-            elif cur_len >= target_chars and (not stripped or cur_len + len(line) > max_chars):
+            elif cur_len >= eff_target_chars and (not stripped or cur_len + len(line) > eff_max_chars):
                 should_split = True
-        elif cur_lines and cur_len + len(line) > max_chars:
+        elif cur_lines and cur_len + len(line) > eff_max_chars:
             should_split = True
 
         if should_split:
@@ -494,13 +569,18 @@ def capture_output(
     clean_title = _collapse_single_line(clean_title_raw, max_len=160)
 
     fmt, chunks = chunk_ephemeral_text(redacted_text)
+    total_lines_in_input = redacted_text.count("\n") + (1 if redacted_text else 0)
+    chunks_truncated = bool(chunks and chunks[-1]["line_end"] < total_lines_in_input)
+    if chunks_truncated:
+        truncated_input = True
     capture_id = f"cap_{secrets.token_hex(8)}"
     now_ts = _now_ts()
     expires_at = now_ts + float(eff_ttl)
 
-    # Select highest-value snippets within `eff_max_ret`
+    # Select highest-value focused snippets within `eff_max_ret` (full chunks remain lossless in SQLite!)
     selected: List[Dict[str, Any]] = []
     if chunks:
+        intent_tokens = {t for t in tokenize_corpus_text(clean_intent) if len(t) >= 3} if clean_intent else set()
         if clean_intent:
             idx = OkapiBM25Index()
             by_id: Dict[str, Dict[str, Any]] = {}
@@ -518,15 +598,30 @@ def capture_output(
 
         seen_idx: set[int] = set()
         used_bytes = 0
+        per_snippet_cap = max(480, min(1_200, eff_max_ret // 2))
         for ch in chosen_order:
             cidx = int(ch["chunk_index"])
             if cidx in seen_idx:
                 continue
             seen_idx.add(cidx)
-            snippet_block = f"[L{ch['line_start']}-{ch['line_end']}]\n{ch['content']}"
+            rem_bytes = eff_max_ret - used_bytes - (4 if selected else 0)
+            if selected and rem_bytes < 240:
+                break
+            snippet_block = _extract_focused_snippet(
+                ch["content"],
+                line_start=int(ch["line_start"]),
+                line_end=int(ch["line_end"]),
+                intent_tokens=intent_tokens,
+                max_chars=min(per_snippet_cap, max(240, rem_bytes)),
+            )
             b_len = len(snippet_block.encode("utf-8"))
             if selected and (used_bytes + b_len + 4) > eff_max_ret:
-                break
+                # Trim cleanly on byte boundary if enough budget remains, otherwise skip and try smaller chunks
+                if rem_bytes >= 300:
+                    snippet_block = snippet_block.encode("utf-8")[:rem_bytes].decode("utf-8", errors="ignore").rstrip()
+                    b_len = len(snippet_block.encode("utf-8"))
+                else:
+                    continue
             if not selected and b_len > eff_max_ret:
                 snippet_block = snippet_block.encode("utf-8")[:eff_max_ret].decode("utf-8", errors="ignore")
                 b_len = len(snippet_block.encode("utf-8"))
@@ -647,7 +742,7 @@ def search_ephemeral_captures(
     eph_db = resolve_ephemeral_db_path(project, home=home, custom_db_path=custom_db_path)
     conn = _connect_ephemeral(eph_db, create=False)
     if conn is None:
-        return {
+        empty_no_db: Dict[str, Any] = {
             "ok": True,
             "retrieval_lane": "ephemeral",
             "capture_id": clean_cap,
@@ -655,6 +750,9 @@ def search_ephemeral_captures(
             "count": 0,
             "fuzzy_used": False,
         }
+        if clean_cap is not None:
+            empty_no_db["capture_status"] = "not_found_or_expired"
+        return empty_no_db
     now_ts = _now_ts()
     try:
         clauses = ["c.namespace = ?", "c.expires_at > ?"]
@@ -667,7 +765,8 @@ def search_ephemeral_captures(
             clauses.append("c.agent_id = ?")
             params.append(eff_v)
         if session_id is not None and str(session_id).strip():
-            clauses.append("c.session_id = ?")
+            # Allow unscoped CLI captures (session_id='') within same (project, namespace, agent_id) while isolating distinct sessions
+            clauses.append("(c.session_id = ? OR c.session_id = '')")
             params.append(str(session_id).strip())
 
         sql = (
@@ -683,7 +782,7 @@ def search_ephemeral_captures(
         conn.close()
 
     if not rows:
-        return {
+        empty_out: Dict[str, Any] = {
             "ok": True,
             "retrieval_lane": "ephemeral",
             "capture_id": clean_cap,
@@ -691,13 +790,18 @@ def search_ephemeral_captures(
             "count": 0,
             "fuzzy_used": False,
         }
+        if clean_cap is not None:
+            empty_out["capture_status"] = "not_found_or_expired"
+        return empty_out
 
     idx = OkapiBM25Index()
     row_map: Dict[str, sqlite3.Row] = {}
     for r in rows:
         cid_k = str(r["chunk_id"])
         row_map[cid_k] = r
-        idx.upsert(cid_k, str(r["content"]))
+        title_txt = str(r["title"] or "").strip()
+        searchable = f"{title_txt}\n{r['content']}" if title_txt else str(r["content"])
+        idx.upsert(cid_k, searchable)
 
     exact = idx.search(clean_q, top_k=eff_limit, fuzzy=False)
     fuzzy_used = False
@@ -767,8 +871,18 @@ def _parse_shell_metadata(cmd_str: str, exit_code: Optional[int]) -> Optional[Tu
     s = str(cmd_str or "").strip()
     if not s:
         return None
+    # Handle chained commands like `cd subdir && pytest -q | mories-lite capture` -> pick main command segment
+    segments = [seg.strip() for seg in re.split(r"\s*(?:&&|;|\|\|)\s*", s) if seg.strip()]
+    chosen_seg = segments[-1] if segments else s
+    # If piped into `mories-lite capture`, inspect the upstream producer segment
+    if "|" in chosen_seg:
+        pipe_parts = [p.strip() for p in chosen_seg.split("|") if p.strip()]
+        if len(pipe_parts) >= 2 and "mories-lite" in pipe_parts[-1] and "capture" in pipe_parts[-1]:
+            chosen_seg = pipe_parts[-2]
+        else:
+            chosen_seg = pipe_parts[0]
     # Strip leading env var assignments like `FOO=bar pytest ...` without storing values
-    tokens = s.split()
+    tokens = chosen_seg.split()
     idx = 0
     while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
         idx += 1
@@ -777,12 +891,21 @@ def _parse_shell_metadata(cmd_str: str, exit_code: Optional[int]) -> Optional[Tu
     raw_bin = Path(tokens[idx]).name.lower()
     if not _SAFE_BIN_RE.fullmatch(raw_bin):
         raw_bin = "cmd"
-    # Handle `python -m pytest` -> treat as `pytest`
+    # Handle `python -m pytest`, `uv run pytest`, `poetry run pytest`, `npx jest`
     sub = tokens[idx + 1].lower() if (idx + 1 < len(tokens)) else ""
     if raw_bin in ("python", "python3", "uv", "uvx") and sub == "-m" and (idx + 2 < len(tokens)):
         mod_bin = tokens[idx + 2].lower()
         if mod_bin in _TEST_RUNNERS:
             raw_bin = mod_bin
+    elif raw_bin in ("uv", "poetry", "pipenv", "pdm") and sub == "run" and (idx + 2 < len(tokens)):
+        run_bin = Path(tokens[idx + 2]).name.lower()
+        if run_bin in ("python", "python3") and (idx + 4 < len(tokens)) and tokens[idx + 3].lower() == "-m":
+            mod_bin = tokens[idx + 4].lower()
+            if mod_bin in _TEST_RUNNERS:
+                raw_bin = mod_bin
+        elif run_bin in _TEST_RUNNERS or run_bin == "git":
+            raw_bin = run_bin
+            sub = tokens[idx + 3].lower() if (idx + 3 < len(tokens)) else ""
     elif raw_bin in ("uv", "npx") and sub in _TEST_RUNNERS:
         raw_bin = sub
 
@@ -829,8 +952,9 @@ def parse_passive_hook_payload(raw_json: str) -> Optional[Dict[str, Any]]:
     if not isinstance(tool_input, Mapping):
         tool_input = {}
 
-    # Extract integer exit code if present (never store stdout/stderr text!)
+    # Extract integer exit code if present (or boolean is_error/isError -> 1; never store stdout/stderr text!)
     exit_code: Optional[int] = None
+    is_err_flag = False
     for cand_container in (obj, obj.get("tool_response"), obj.get("metadata"), obj.get("result")):
         if isinstance(cand_container, Mapping):
             for ek in ("exit_code", "exitCode", "exit", "returncode"):
@@ -838,8 +962,12 @@ def parse_passive_hook_payload(raw_json: str) -> Optional[Dict[str, Any]]:
                 if isinstance(val, int) and not isinstance(val, bool):
                     exit_code = val
                     break
+            if cand_container.get("is_error") is True or cand_container.get("isError") is True:
+                is_err_flag = True
         if exit_code is not None:
             break
+    if exit_code is None and is_err_flag:
+        exit_code = 1
 
     if tool_low in _FILE_EDIT_TOOLS:
         fpath = str(
@@ -905,9 +1033,10 @@ def record_passive_tool_event(
     namespace: str = "default",
     agent_id: str = "default",
     allow_plaintext_ephemeral: bool = False,
+    parsed_event: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Metadata-only passive PostToolUse logger (fast-filters noisy tools BEFORE opening SQLite)."""
-    parsed = parse_passive_hook_payload(raw_json)
+    parsed = dict(parsed_event) if parsed_event is not None else parse_passive_hook_payload(raw_json)
     if parsed is None:
         return {"ok": True, "recorded": False, "skipped_reason": "filtered_noisy_or_empty"}
 

@@ -35,10 +35,12 @@ from .ephemeral import (
     DEFAULT_CAPTURE_TTL_SEC,
     HARD_CAPTURE_MAX_INPUT_BYTES,
     MAX_TRACK_EVENT_STDIN_BYTES,
+    assert_ephemeral_allowed,
     capture_output,
     get_ephemeral_telemetry,
     parse_passive_hook_payload,
     record_passive_tool_event,
+    search_ephemeral_captures,
 )
 from .graph_interop import export_graph_to_file
 from . import hook_waiter as _hook_waiter
@@ -502,6 +504,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_te.add_argument("--agent-id", default="", help="Optional agent_id scope (defaults to MORIES_LITE_AGENT_ID or 'default')")
     p_te.add_argument("--allow-plaintext-ephemeral", action="store_true", help="Explicitly permit plaintext metadata tracking on a crypto_enabled=True DB")
     p_te.add_argument("--verbose", action="store_true", help="Emit JSON result to stdout (default: silent for host hooks)")
+
+    p_srch = sub.add_parser("search", help="Search canonical memories or re-query disposable ephemeral captures from CLI")
+    p_srch.add_argument("query", help="Positive-intent search query")
+    p_srch.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
+    p_srch.add_argument("--namespace", default="default", help="Target namespace (default: default)")
+    p_srch.add_argument("--lane", choices=("auto", "memory", "corpus", "ephemeral"), default="auto", help="Retrieval lane (default: auto)")
+    p_srch.add_argument("--capture-id", default="", help="Optional ephemeral capture_id (`cap_...`; routes to ephemeral lane)")
+    p_srch.add_argument("--c3-mode", choices=("prune", "prune_and_hydrate", "off"), default="prune", help="Track-3 C3 pruning mode (default: prune)")
+    p_srch.add_argument("--fuzzy", action="store_true", help="Enable opt-in bounded ASCII 3-gram typo fallback")
+    p_srch.add_argument("--limit", type=int, default=8, help="Max returned results (1..50, default: 8)")
+    p_srch.add_argument("--agent-id", default="", help="Optional viewer agent_id scope (defaults to MORIES_LITE_AGENT_ID)")
+    p_srch.add_argument("--session-id", default="", help="Optional session_id filter (defaults to MORIES_LITE_SESSION_ID)")
+    p_srch.add_argument("--allow-plaintext-stdout", action="store_true", help="Explicitly permit decrypted stdout from a crypto_enabled=True DB")
+    p_srch.add_argument("--allow-plaintext-ephemeral", action="store_true", help="Explicitly permit querying plaintext ephemeral sidecar on a crypto_enabled=True DB")
+    p_srch.add_argument("--json", dest="as_json", action="store_true", help="Emit full structured JSON (default: JSON)")
 
     p_init = sub.add_parser("init", help="Initialize a local Mories Lite SQLite WAL database")
     p_init.add_argument("--project", dest="cmd_project", default="", help="Project slug override")
@@ -1694,6 +1711,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 namespace=args.namespace,
                 agent_id=eff_agent,
                 allow_plaintext_ephemeral=bool(args.allow_plaintext_ephemeral),
+                parsed_event=parsed_ev,
             )
             if args.verbose:
                 _emit_json(res)
@@ -1963,6 +1981,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         except (PersonalLiteError, PersonalLiteValidationError, ValueError) as exc:
             _emit_json({"ok": False, "error": "capture_failed", "detail": str(exc)}, file=sys.stderr, indent=None)
+            return 2
+
+    if args.cmd == "search":
+        try:
+            eff_lane = str(args.lane or "auto").strip().lower()
+            cap_id_arg = str(args.capture_id or "").strip() or None
+            eff_agent = str(args.agent_id or os.environ.get("MORIES_LITE_AGENT_ID", "")).strip() or None
+            eff_sess = str(args.session_id or os.environ.get("MORIES_LITE_SESSION_ID", "")).strip() or None
+            eff_limit = max(1, min(50, int(args.limit)))
+            if cap_id_arg or eff_lane == "ephemeral":
+                assert_ephemeral_allowed(
+                    db_path,
+                    crypto_enabled=crypto_enabled,
+                    allow_plaintext_ephemeral=bool(args.allow_plaintext_ephemeral),
+                )
+                res = search_ephemeral_captures(
+                    args.query,
+                    project=proj_label,
+                    home=home_arg,
+                    custom_db_path=(db_path if proj_label in ("custom", "pinned") else None),
+                    namespace=args.namespace,
+                    viewer_agent_id=eff_agent,
+                    session_id=eff_sess,
+                    capture_id=cap_id_arg,
+                    limit=eff_limit,
+                    fuzzy=True,
+                )
+                _emit_json(res)
+                return 0
+            if crypto_enabled and not bool(args.allow_plaintext_stdout):
+                _emit_json(
+                    {
+                        "ok": False,
+                        "error": "plaintext_stdout_blocked",
+                        "detail": "Refusing to emit decrypted search results to stdout on a crypto_enabled=True DB; pass --allow-plaintext-stdout explicitly.",
+                    },
+                    file=sys.stderr,
+                    indent=None,
+                )
+                return 2
+            srch_eng = MoriesPersonalLiteEngine(
+                db_path=db_path,
+                crypto_enabled=crypto_enabled,
+                kek_file=(args.kek_file or None),
+                require_kek=bool(args.require_kek),
+                local_ml_mode="off",
+            )
+            try:
+                res = srch_eng.recall(
+                    query=args.query,
+                    namespace=args.namespace,
+                    limit=eff_limit,
+                    retrieval_lane=eff_lane,
+                    c3_mode=args.c3_mode,
+                    viewer_agent_id=eff_agent,
+                    session_id=eff_sess,
+                    fuzzy=bool(args.fuzzy),
+                )
+            finally:
+                srch_eng.close()
+            _emit_json(res)
+            return 0
+        except (PersonalLiteError, PersonalLiteValidationError, ValueError) as exc:
+            _emit_json({"ok": False, "error": "search_failed", "detail": str(exc)}, file=sys.stderr, indent=None)
             return 2
 
     if args.cmd == "prime":

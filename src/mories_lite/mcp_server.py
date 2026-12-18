@@ -17,7 +17,7 @@ from . import corpus_rag as _CORPUS_MOD  # noqa: F401  (pure-stdlib pre-import o
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.10.0"
+__version__ = "0.10.1"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
@@ -400,8 +400,10 @@ mcp = FastMCP(
         "whenever switching the active main DB). "
         "Write memories in 1 step via mories_lite_remember (inspect possible_supersedes_candidates hints to link "
         "SUPERSEDES or CONTRADICTS; keep working_state out-of-band). "
-        "Recall via mories_lite_search with positive-intent queries, optional doc_type/tag filters, expand_hops=1..2 "
-        "(to include RELATED_TO papers/patents/reports in related_items), and c3_mode='prune'|'prune_and_hydrate'. "
+        "Recall via mories_lite_search with positive-intent queries, optional retrieval_lane='memory'|'corpus'|'auto'|'ephemeral', "
+        "capture_id (to re-query bulky CLI output offloaded via `mories-lite capture`), fuzzy=True (opt-in 3-gram typo fallback), "
+        "doc_type/tag filters, expand_hops=1..2 (to include RELATED_TO papers/patents/reports in related_items), "
+        "and c3_mode='prune'|'prune_and_hydrate'. "
         "PROVENANCE RULE: When answering with numbers, tables, LaTeX formulas, or figures from recalled memories, "
         "always cite source provenance from metadata (source_file, line_start-line_end, heading, page if present, "
         "identifiers such as DOI/patent ID, and item_id); if metadata.figures is present, surface figure caption and path. "
@@ -431,7 +433,8 @@ async def mories_lite_status(project: Optional[str] = None) -> Dict[str, Any]:
                     from .sources import load_sources as _load_sources
                     from .sync import get_watch_status as _get_watch_status
 
-                    st["synced_sources_count"] = len(_load_sources(project=st["active_project"]))
+                    target_proj = str(st.get("project") or st.get("active_project") or "personal")
+                    st["synced_sources_count"] = len(_load_sources(project=target_proj))
                     st["watch_running"] = bool(_get_watch_status(clean_stale=False).get("running"))
                 except Exception:
                     pass
