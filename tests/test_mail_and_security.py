@@ -611,3 +611,61 @@ def test_cli_kek_init_mail_ingest_stdin_and_digest_fail_closed(tmp_path: Path) -
     dig_out = json.loads(r_dig_ok.stdout)
     assert dig_out["counts"]["request"] == 1
     assert "2026-12-19" in dig_out["requests"][0]["deadlines"]
+
+
+# ---------------------------------------------------------------------------
+# Regression: Windows Py3.13 Background-Thread NumPy Import Deadlock Guard
+# ---------------------------------------------------------------------------
+
+def test_background_thread_recall_and_cosine_never_import_numpy(tmp_path: Path) -> None:
+    """Verify corpus_rag import, asyncio.to_thread recall(), and worker-thread cosine scoring never import numpy."""
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    db_file = str(tmp_path / "bg_no_numpy.db")
+    script = f"""
+import asyncio, sys, threading
+sys.path.insert(0, {src_dir!r})
+import mories_lite
+from mories_lite import corpus_rag
+from mories_lite.store import _cosine_scores, _pack_f32_vector
+
+assert "numpy" not in sys.modules, "corpus_rag must not import numpy at module load"
+
+store = mories_lite.MoriesLiteStore({db_file!r}, local_ml_mode="off")
+store.remember("Billing gateway uses TLS 1.3 on port 9443", memory_kind="decision")
+
+async def _run():
+    res = await asyncio.to_thread(store.recall, "billing gateway port")
+    assert res["ok"] is True and len(res["items"]) >= 1
+    assert "numpy" not in sys.modules, "asyncio.to_thread recall must not trigger numpy import"
+
+asyncio.run(_run())
+store.close()
+
+# Background thread dense cosine fallback must also avoid first-time numpy import
+holder = {{}}
+def _worker():
+    holder["ranked"] = corpus_rag.rank_dense_vectors([1.0, 0.0], {{"a": [1.0, 0.0], "b": [0.0, 1.0]}}, top_k=2)
+    holder["cos"] = _cosine_scores([1.0, 0.0], [_pack_f32_vector([1.0, 0.0]), _pack_f32_vector([0.0, 1.0])])
+    holder["np_loaded"] = "numpy" in sys.modules
+
+th = threading.Thread(target=_worker)
+th.start()
+th.join(timeout=5.0)
+assert not th.is_alive()
+assert holder["np_loaded"] is False, "background thread must not import numpy"
+assert holder["ranked"][0][0] == "a" and holder["ranked"][0][1] > 0.99
+assert holder["cos"][0] > 0.99 and abs(holder["cos"][1]) < 1e-6
+print("BG_NO_NUMPY_OK")
+"""
+    env = dict(os.environ)
+    env["PYTHON_DOTENV_DISABLED"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "BG_NO_NUMPY_OK" in proc.stdout
+

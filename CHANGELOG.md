@@ -2,6 +2,13 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.9.9] - 2026-12-18
+### Bugfix: Windows Python 3.13 MCP / Worker-Thread `numpy` Import Deadlock
+- **Eliminated top-level `numpy` import in `corpus_rag.py`**: Removed module-level `import numpy as np` so BM25 tokenization and default `local_ml_mode="off"` search never load `numpy` C extensions at all.
+- **Worker-thread C-extension import guard (`corpus_rag.py`, `store.py`)**: Added `_get_numpy_if_safe()` in `corpus_rag.rank_dense_vectors()` and matching worker-thread guard in `store._cosine_scores()` so calling dense cosine scoring from a background thread (`asyncio.to_thread` in MCP or `ThreadingHTTPServer` in Web UI) never triggers a first-time `import numpy` (falling back seamlessly to built-in pure-stdlib cosine scoring when `numpy` is not already loaded).
+- **Main-thread pre-import in `mcp_server.py`**: Pre-imports pure-stdlib `corpus_rag` on module load and pre-imports `numpy` safely on the main thread before `mcp.run()` only when `MORIES_LITE_LOCAL_ML` (`auto`/`embedded`) or `MORIES_LITE_EMBEDDING_URL` is configured.
+- **Regression test (`tests/test_mail_and_security.py`)**: Added isolated subprocess test verifying `corpus_rag` load, `asyncio.to_thread(store.recall, ...)`, and background-thread cosine scoring complete cleanly with `"numpy" not in sys.modules`.
+
 ## [0.9.8] - 2026-12-17
 ### Privacy-First 0-LLM Email Graph Pipeline, Cloud-LLM MCP Firewall, Fail-Closed KEK & Domain-Sharded Service Sample
 - **Cloud-LLM MCP Firewall & Core Security Hardening (`mcp_server.py`, `web_ui.py`, `store.py`, `pack.py`, `projects.py`, `cli.py`)**:

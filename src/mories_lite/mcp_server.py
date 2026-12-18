@@ -13,10 +13,11 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import urllib.parse
 
 from fastmcp import FastMCP
+from . import corpus_rag as _CORPUS_MOD  # noqa: F401  (pure-stdlib pre-import on main thread)
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.9.8"
+__version__ = "0.9.9"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
@@ -994,6 +995,15 @@ async def mories_lite_export(
 
 
 def main() -> None:
+    # Pre-import numpy safely on the main thread ONLY when dense ML/embedding mode is enabled
+    # (prevents Windows Python 3.13 background-thread C-extension/OpenBLAS import deadlock).
+    local_ml_env = os.environ.get("MORIES_LITE_LOCAL_ML", "off").strip().lower()
+    emb_url_env = os.environ.get("MORIES_LITE_EMBEDDING_URL", "").strip()
+    if local_ml_env in ("auto", "embedded") or emb_url_env:
+        try:
+            import numpy  # noqa: F401  # type: ignore[import-not-found]
+        except ImportError:
+            pass
     auto_ui = os.environ.get("MORIES_LITE_AUTO_UI", "0").strip().lower() in ("1", "true", "yes")
     if auto_ui:
         ui_host = os.environ.get("MORIES_LITE_UI_HOST", "127.0.0.1").strip() or "127.0.0.1"

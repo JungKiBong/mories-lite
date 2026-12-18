@@ -23,15 +23,36 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
-try:
-    import numpy as np  # type: ignore[import-not-found]
-except ImportError:
-    np = None  # Pure-stdlib fallback enabled for corpus/BM25 mode
+# Never import `numpy` at module top level: Windows + Python 3.13 can deadlock inside
+# numpy's C-extension / OpenBLAS DLL loader when first imported from a background thread
+# (e.g., `asyncio.to_thread` in MCP or `ThreadingHTTPServer` in Web UI).
+_NP_IMPORT_FAILED = False
+
+
+def _get_numpy_if_safe() -> Any:
+    """Return `numpy` only if already loaded or safely importable on the main thread."""
+    global _NP_IMPORT_FAILED
+    existing = sys.modules.get("numpy")
+    if existing is not None:
+        return existing
+    if _NP_IMPORT_FAILED:
+        return None
+    if threading.current_thread() is not threading.main_thread():
+        # Avoid first-time C-extension import on a worker thread (Windows Py3.13 DLL deadlock);
+        # callers fall back seamlessly to pure-stdlib cosine scoring.
+        return None
+    try:
+        import numpy as _np  # type: ignore[import-not-found]
+        return _np
+    except ImportError:
+        _NP_IMPORT_FAILED = True
+        return None
 
 CORPUS_ADAPTER_VERSION = "1.2.0"
 VALID_RETRIEVAL_LANES: frozenset[str] = frozenset({"memory", "corpus", "auto"})
@@ -349,8 +370,9 @@ def rank_dense_vectors(
 ) -> List[Tuple[str, float]]:
     if query_vector is None or not vectors_by_id or top_k <= 0:
         return []
-    if np is None:
-        # Pure-stdlib cosine fallback when numpy is not installed
+    np_mod = _get_numpy_if_safe()
+    if np_mod is None:
+        # Pure-stdlib cosine fallback when numpy is not installed or unavailable safely on worker thread
         qv_list = [float(x) for x in query_vector]
         if not qv_list or not all(math.isfinite(x) for x in qv_list):
             return []
@@ -372,35 +394,35 @@ def rank_dense_vectors(
         scored.sort(key=lambda kv: (-kv[1], kv[0]))
         return scored[:top_k]
 
-    qv = np.asarray(query_vector, dtype=np.float32).reshape(-1)
-    if qv.size == 0 or not np.all(np.isfinite(qv)):
+    qv = np_mod.asarray(query_vector, dtype=np_mod.float32).reshape(-1)
+    if qv.size == 0 or not np_mod.all(np_mod.isfinite(qv)):
         return []
-    q_norm = float(np.linalg.norm(qv))
+    q_norm = float(np_mod.linalg.norm(qv))
     if q_norm <= 1e-12:
         return []
     qv = qv / q_norm
 
     ids: List[str] = []
-    rows: List[np.ndarray] = []
+    rows: List[Any] = []
     for iid, raw_v in vectors_by_id.items():
         if allowed_ids is not None and iid not in allowed_ids:
             continue
-        arr = np.asarray(raw_v, dtype=np.float32).reshape(-1)
-        if arr.size != qv.size or not np.all(np.isfinite(arr)):
+        arr = np_mod.asarray(raw_v, dtype=np_mod.float32).reshape(-1)
+        if arr.size != qv.size or not np_mod.all(np_mod.isfinite(arr)):
             continue
         ids.append(iid)
         rows.append(arr)
     if not rows:
         return []
-    mat = np.vstack(rows)
-    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    mat = np_mod.vstack(rows)
+    norms = np_mod.linalg.norm(mat, axis=1, keepdims=True)
     valid = norms[:, 0] > 1e-12
-    if not np.any(valid):
+    if not np_mod.any(valid):
         return []
     mat = mat[valid] / norms[valid]
     ids = [ids[i] for i, ok in enumerate(valid) if ok]
     sims = mat @ qv
-    order = np.argsort(-sims)[:top_k]
+    order = np_mod.argsort(-sims)[:top_k]
     return [(ids[int(i)], float(sims[int(i)])) for i in order]
 
 

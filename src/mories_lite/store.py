@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.9.8"
+LITE_ENGINE_VERSION = "0.9.9"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})
@@ -437,7 +437,14 @@ def _cosine_scores(query_vec: Sequence[float], doc_vecs: Sequence[bytes]) -> Lis
     if not doc_vecs:
         return []
     try:
-        import numpy as np  # type: ignore[import-not-found]
+        import sys as _sys
+
+        np = _sys.modules.get("numpy")
+        if np is None:
+            if threading.current_thread() is not threading.main_thread():
+                # Avoid first-time numpy C-extension import on a worker thread (Windows Py3.13 DLL deadlock)
+                raise ImportError("deferring numpy import on worker thread")
+            import numpy as np  # type: ignore[import-not-found]
 
         q = np.asarray(query_vec, dtype=np.float32)
         q_norm = float(np.linalg.norm(q))

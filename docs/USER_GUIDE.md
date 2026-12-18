@@ -1,7 +1,7 @@
 # Mories Lite Complete User Guide (English)
 
 > **Audience**: AI coding agent users (Claude Code, Codex, Cursor), Obsidian / LLM-Wiki second-brain operators, and R&D / engineering knowledge maintainers  
-> **Version**: `v0.9.8` · **License**: Apache-2.0 · **Philosophy**: Zero Docker · Pure Python 3.10+ Stdlib (`dependencies = []`) · 0-LLM Maintenance · Local-First System of Record
+> **Version**: `v0.9.9` · **License**: Apache-2.0 · **Philosophy**: Zero Docker · Pure Python 3.10+ Stdlib (`dependencies = []`) · 0-LLM Maintenance · Local-First System of Record
 
 **[한국어 가이드 (Korean)](USER_GUIDE_KO.md)** · **[README (EN)](../README.md)** · **[Architecture](ARCHITECTURE.md)** · **[Agent Skill](../skills/mories-lite/SKILL.md)**
 

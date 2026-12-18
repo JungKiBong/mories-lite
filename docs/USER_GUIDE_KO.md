@@ -1,7 +1,7 @@
 # Mories Lite 종합 사용 가이드 (한국어)
 
 > **대상 독자**: Claude Code, Codex, Cursor 등 AI 코딩 에이전트 사용자, Obsidian / LLM-Wiki 세컨드 브레인 운영자, R&D·팀 지식 관리자  
-> **기준 버전**: `v0.9.8` · **라이선스**: Apache-2.0 · **핵심 철학**: Zero Docker · 순수 Python 표준 라이브러리(`dependencies = []`) · 0-LLM 유지비 · 로컬 우선 진실 원장
+> **기준 버전**: `v0.9.9` · **라이선스**: Apache-2.0 · **핵심 철학**: Zero Docker · 순수 Python 표준 라이브러리(`dependencies = []`) · 0-LLM 유지비 · 로컬 우선 진실 원장
 
 **[English User Guide](USER_GUIDE.md)** · **[README (KR)](../README_KO.md)** · **[Architecture](ARCHITECTURE.md)** · **[Agent Skill](../skills/mories-lite/SKILL.md)**
 
