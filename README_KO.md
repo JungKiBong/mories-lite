@@ -143,15 +143,23 @@ Mories Lite는 **두 가지 활용 방식**에 매우 강하며, 반대로 **Mor
 
 ## 경쟁 도구 대비 한눈에 보기
 
-| 항목 | 일반 Vector RAG | Mem0 / Zep (Graphiti) | Raw Obsidian / LLM-Wiki | **Mories Lite (Apache-2.0)** |
-|---|---|---|---|---|
-| **인프라 · 설치** | Vector DB + API | Docker / Cloud / Graph DB | 로컬 `.md` 파일 | **Zero Docker · 단일 SQLite WAL (Stdlib 코어)** |
-| **구버전 스펙 처리** | 누적 저장 (구버전 누출) | 쓰기마다 LLM 추출/병합 | 수동 / LLM 재작성 | **양시간 `SUPERSEDES` + C3** (명시적 엣지 기준 구버전 `0%`) |
-| **유지보수 LLM 비용** | 중~높음 | 높음 (쓰기마다 LLM 호출) | 높음 (위키 정리마다 호출) | **0-LLM** 수집·그래프·스펙 감사·Turn-0 주입 |
-| **Obsidian / Markdown 연동** | 미지원 | 미지원 | 네이티브 에디터 | **비파괴 양방향 연동 + `wiki-export` + 라인 출처** |
-| **부정 제약 검색 안전성** | 붕괴 (`-70~95 pp` R@1) | 밀집 검색 무방비 | 키워드 검색만 | **`working_state` 분리 + Positive-Intent Guard** |
-| **로컬 보안 · 포렌식 삭제** | 디스크 평문 잔존 | 논리 삭제 | 파일 삭제 | **Fail-Closed 보안 + AES-256-GCM DEK (`0 bytes`)** |
-| **팀 · GitHub 지식 공유** | 어려움 | 클라우드/테넌트 종속 | 폴더 통째 복사 | **GitHub 1줄 SHA-256 검증 지식팩 (`pack`)** |
+| 항목 | 일반 Vector RAG | Mem0 / Zep (Graphiti) | Raw Obsidian / LLM-Wiki | 컨텍스트 압축 전용 (`context-mode`) | **Mories Lite (Apache-2.0)** |
+|---|---|---|---|---|---|
+| **인프라 · 설치** | Vector DB + API | Docker / Cloud / Graph DB | 로컬 `.md` 파일 | Node/샌드박스 플러그인 | **Zero Docker · 단일 SQLite WAL (`dependencies = []`)** |
+| **구버전 스펙 처리** | 누적 저장 (구버전 누출) | 쓰기마다 LLM 추출/병합 | 수동 / LLM 재작성 | 없음 (세션 한정) | **양시간 `SUPERSEDES` (16홉) + C3** (구버전 `0%`) |
+| **유지보수 LLM 비용** | 중~높음 | 높음 (쓰기마다 LLM 호출) | 높음 (위키 정리마다 호출) | 낮음 | **0-LLM** 수집·멀티위키 동기화·모순 감사·Turn-0 주입 |
+| **대용량 로그 오프로드** | 미지원 | 미지원 | 미지원 | 지원 (RCE 샌드박스 + `PreToolUse deny`) | **지원 (`capture`, RCE 0, `0600` TTL 사이드카, 90%+ 절감)** |
+| **Obsidian / Markdown 연동** | 미지원 | 미지원 | 네이티브 에디터 | 미지원 | **비파괴 로컬/GitHub/S3 자동 동기화 + `wiki-export` + 라인 출처** |
+| **부정 제약 검색 안전성** | 붕괴 (`-70~95 pp` R@1) | 밀집 검색 무방비 | 키워드 검색만 | 해당 없음 | **`working_state` 분리 + Positive-Intent Guard** |
+| **로컬 보안 · 클라우드 방화벽** | 디스크 평문 잔존 | 논리 삭제 | 파일 삭제 | 로컬 세션 DB | **클라우드 LLM 방화벽 + AES-256-GCM DEK (`0 bytes`) + 0-LLM 메일 볼트** |
+| **팀 · GitHub 지식 공유** | 어려움 | 클라우드/테넌트 종속 | 폴더 통째 복사 | 없음 | **GitHub 1줄 SHA-256 · `read_only` · `MLPK1` 암호화 지식팩 (`pack`)** |
+
+### 경쟁 제품 대비 5대 실질 차별점
+1. **Zero Docker · 외부 의존성 0개 (`dependencies = []`)**: Python 3.10+만 있으면 개인 PC·CI·사내 폐쇄망 어디서나 DB 서버 없이 바로 실행됩니다.
+2. **0-LLM 양시간 진실 원장**: 구버전 정책을 최대 16홉 `SUPERSEDES` 체인으로 자동 프루닝하고 `as_of` 과거 시점 감사와 구조적 모순 탐지를 **LLM 토큰 0**으로 수행합니다.
+3. **공유 가능한 읽기전용 · 암호화 지식팩 (`mories-lite pack`)**: 비공개·시크릿을 자동 차단한 정본 지식을 SHA-256 검증·`[RO]` 잠금·`MLPK1` AEAD 암호화 팩으로 배포하고, `--upgrade` 1줄로 무중단 갱신(자동 롤백 백업)합니다.
+4. **로컬 보안 & 클라우드 LLM 방화벽**: `MORIES_LITE_ALLOWED_PROJECTS` / `MORIES_LITE_MCP_DISABLE_EXPORT`로 개인·메일 볼트를 외부 클라우드 LLM으로부터 완전히 숨기고, `AES-256-GCM` DEK 포렌식 소각(디스크 평문 잔존 0)과 임시파일 0B `stdin` 사내 메일 파이프라인을 제공합니다.
+5. **RCE 없는 안전한 컨텍스트 절감 & 7-툴 MCP 단순성**: 임의 코드 실행 샌드박스를 열지 않고 `mories-lite capture`(사전 시크릿 마스킹 + 원문 무손실 재검색)와 메타데이터 전용 `PostToolUse` 훅(`track-event`)으로 대용량 로그만 90%+ 절감합니다.
 
 ---
 
@@ -218,6 +226,7 @@ Mories Lite는 **두 가지 활용 방식**에 매우 강하며, 반대로 **Mor
   },
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "mories-lite prime --project my-app" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "mories-lite track-event --project my-app" }] }],
     "PreCompact": [{ "hooks": [{ "type": "command", "command": "mories-lite pre-compact --project my-app" }] }]
   }
 }
@@ -255,7 +264,12 @@ mories-lite ui start --project my-app --open         # 좀비 방지 관리형 �
 mories-lite prime --project my-app
 mories-lite pre-compact --project my-app
 mories-lite promote <item_id> --from-project my-app
-mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
+mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions --purge-ephemeral
+
+# 대용량 출력 오프로드, CLI 검색 & 메타데이터 전용 활동 훅 (RCE 0, 0600 TTL 사이드카)
+pytest -vv 2>&1 | mories-lite capture --project my-app --intent "FAILED AssertionError" --title "pytest-run"
+mories-lite search "gateway_timeout" --project my-app --capture-id cap_...
+mories-lite search "validate token signature" --project my-app --lane auto [--fuzzy]
 
 # 공유 지식팩 (읽기전용 / MLPK1 암호화) & 직접 .db 병합
 mories-lite pack keygen --out ../team-rd.key
@@ -306,6 +320,7 @@ Mories Lite는 의도적으로 **지루하고, 결정론적이며, 로컬 우선
 - **내장 LLM 자동 추출 / 추론 엔진이 아님**: 쓰기 시 LLM API를 호출하지 않습니다. 호스트 코딩 에이전트가 이미 LLM을 갖고 있으며, Mories Lite는 0-LLM `possible_supersedes_candidates` 힌트와 결정론적 진실 원장 역할에 집중합니다.
 - **PDF / Office 바이너리 파서가 아님**: 순수 stdlib(`dependencies = []`)과 파서 CVE 차단을 위해 `importers.py`는 `.md`/`.txt`만 처리합니다(파일당 512 KiB). PDF/DOCX는 `markitdown`·`docling` 등으로 변환 후 수집하세요.
 - **Obsidian 에디터 대체재가 아님**: `mories-lite ui`는 브라우저 쓰기 공격면 0%를 위해 의도적으로 **완전 읽기 전용**입니다. 글쓰기는 Obsidian에서, 에이전트 기억 관리는 Mories Lite에서 분업하세요.
+- **원격 코드 실행(RCE) 샌드박스가 아님**: 임의 스크립트 실행(`ctx_execute`)이나 `PreToolUse deny` 강제 차단을 두는 컨텍스트 압축 플러그인과 달리, RCE 공격면을 열지 않고 `| mories-lite capture` 파이프로 대용량 로그만 격리된 `0600` TTL 사이드카에 안전하게 오프로드합니다.
 - **분산 멀티테넌트 서버가 아님**: SQLite WAL 기반 단일 머신 스토리지(`~2만~5만` 건 규모)입니다. 대규모 멀티테넌트 RBAC·PostgreSQL+pgvector ANN·KMS/Vault가 필요하면 `mories-lite migrate`로 Mories Full로 승급하세요.
 - **기본 설치 vs 선택적 ML**: 기본 `pip install mories-lite`는 순수 stdlib BM25+FTS5(`local_ml_mode="off"`)로 동작하며, `bge-m3` 밀집 검색과 Split-Conformal NLI `certify()`는 `[local-ml]` 추가 설치 및 도메인 보정이 필요합니다(`α=0.01`에서 높은 기권율 전제).
 

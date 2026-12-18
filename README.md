@@ -143,15 +143,23 @@ Mories Lite fits **two distinct modes** well — and has an explicit boundary wh
 
 ## How Mories Lite Compares
 
-| Capability | Naive Vector RAG | Mem0 / Zep (Graphiti) | Raw Obsidian / LLM-Wiki | **Mories Lite (Apache-2.0)** |
-|---|---|---|---|---|
-| **Runtime & Infra** | Vector DB + API | Docker / Cloud / Graph DB | Local `.md` files | **Zero Docker · Single SQLite WAL (Stdlib core)** |
-| **Outdated Spec Handling** | Append-only (stale leak) | LLM-driven extraction | Manual / LLM rewrite | **Bi-temporal `SUPERSEDES` + C3** (`0%` stale leak with explicit edges) |
-| **Maintenance LLM Cost** | Medium–High | High (LLM on write) | High (LLM wiki upkeep) | **0-LLM** ingest, graph, spec audit & Turn-0 prime |
-| **Obsidian / Markdown Interop** | No | No | Native editor | **Non-destructive sync + `wiki-export` + line provenance** |
-| **Negative-Clause Safety** | Breaks (`-70~95 pp` R@1) | Unprotected dense query | Lexical only | **Out-of-band `working_state` + Positive-Intent Guard** |
-| **Local Security & Erasure** | Plaintext remnants | Soft / logical delete | File delete | **Fail-closed local security + AES-256-GCM DEK (`0` bytes)** |
-| **GitHub Knowledge Sharing** | Manual | Cloud / tenant only | Whole vault copy | **1-command SHA-256 verified Knowledge Packs (`pack`)** |
+| Capability | Naive Vector RAG | Mem0 / Zep (Graphiti) | Raw Obsidian / LLM-Wiki | Context Compressors (`context-mode`) | **Mories Lite (Apache-2.0)** |
+|---|---|---|---|---|---|
+| **Runtime & Infra** | Vector DB + API | Docker / Cloud / Graph DB | Local `.md` files | Node/Sandbox plugin | **Zero Docker · Single SQLite WAL (`dependencies = []`)** |
+| **Outdated Spec Handling** | Append-only (stale leak) | LLM-driven extraction | Manual / LLM rewrite | None (session-only) | **Bi-temporal `SUPERSEDES` (16-hop) + C3** (`0%` stale leak) |
+| **Maintenance LLM Cost** | Medium–High | High (LLM on write) | High (LLM wiki upkeep) | Low | **0-LLM** ingest, multi-wiki sync, spec audit & Turn-0 prime |
+| **Bulky Log Offloading** | No | No | No | Yes (via RCE sandbox + `PreToolUse deny`) | **Yes (`mories-lite capture`, Zero RCE, `0600` TTL sidecar, 90%+ savings)** |
+| **Obsidian / Markdown Interop** | No | No | Native editor | No | **Non-destructive Local/GitHub/S3 sync + `wiki-export` + line provenance** |
+| **Negative-Clause Safety** | Breaks (`-70~95 pp` R@1) | Unprotected dense query | Lexical only | N/A | **Out-of-band `working_state` + Positive-Intent Guard** |
+| **Local Security & Firewall** | Plaintext remnants | Soft / logical delete | File delete | Local session DB | **Cloud-LLM MCP Firewall + AES-256-GCM DEK (`0` bytes) + 0-LLM Mail Vault** |
+| **Team Knowledge Sharing** | Manual | Cloud / tenant only | Whole vault copy | None | **1-command SHA-256 / `read_only` / `MLPK1` encrypted Knowledge Packs (`pack`)** |
+
+### Why Mories Lite? (5 Concrete Differentiators)
+1. **Zero Docker, Zero Third-Party Core Dependencies (`dependencies = []`)**: Runs anywhere Python 3.10+ runs — laptops, CI runners, and air-gapped enterprise networks.
+2. **0-LLM Bi-Temporal System of Record**: Automatically prunes superseded specs (`SUPERSEDES` up to 16 hops), supports `as_of` point-in-time audits, and runs deterministic conflict detection with **0 LLM tokens**.
+3. **Shareable, Read-Only & Encrypted Knowledge Packs (`mories-lite pack`)**: Export team/domain knowledge with automatic private/secret exclusion, SHA-256 verification, `[RO]` locks, `MLPK1` AEAD encryption, and in-place `--upgrade` with automatic rollback backups.
+4. **Local-First Privacy & Cloud-LLM Firewall**: Isolate private/email vaults (`MORIES_LITE_ALLOWED_PROJECTS`, `MORIES_LITE_MCP_DISABLE_EXPORT`), shred sensitive items cryptographically (`0` disk bytes), and ingest corporate/personal email via 0-temp-file `stdin` pipes.
+5. **RCE-Free Context Savings Inside 7 Fixed MCP Tools**: Offload multi-MB test/build logs via `mories-lite capture` (with pre-write secret redaction and lossless `capture_id` re-query) and track metadata-only `PostToolUse` activity without opening a remote-code-execution sandbox.
 
 ---
 
@@ -221,6 +229,7 @@ All results were measured on Apple Silicon (`mps`) using public datasets (`LoCoM
   },
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "mories-lite prime --project my-app" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "mories-lite track-event --project my-app" }] }],
     "PreCompact": [{ "hooks": [{ "type": "command", "command": "mories-lite pre-compact --project my-app" }] }]
   }
 }
@@ -258,7 +267,12 @@ mories-lite ui start --project my-app --open         # zombie-free managed UI (u
 mories-lite prime --project my-app
 mories-lite pre-compact --project my-app
 mories-lite promote <item_id> --from-project my-app
-mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions
+mories-lite compact --project my-app --prune-acked-inbox --prune-closed-sessions --purge-ephemeral
+
+# Ephemeral output offloading, CLI search & passive activity hook (Zero RCE, 0600 TTL sidecar)
+pytest -vv 2>&1 | mories-lite capture --project my-app --intent "FAILED AssertionError" --title "pytest-run"
+mories-lite search "gateway_timeout" --project my-app --capture-id cap_...
+mories-lite search "validate token signature" --project my-app --lane auto [--fuzzy]
 
 # Knowledge Packs (read-only / MLPK1 AEAD encryption) & direct .db merge
 mories-lite pack keygen --out ../team-rd.key
@@ -309,6 +323,7 @@ Mories Lite is intentionally **boring, deterministic, and local-first**:
 - **Not an LLM Auto-Extractor or Reasoning Engine**: Mories Lite does not call LLM APIs on write. Your coding agent already has an LLM; Mories Lite acts as the deterministic System of Record (returning 0-LLM `possible_supersedes_candidates` hints so the agent links updates explicitly).
 - **Not a PDF / Office Binary Parser**: `importers.py` handles `.md` and `.txt` only (512 KiB/file cap) to keep `dependencies = []` and avoid binary parser CVEs. Convert PDFs/DOCX with `markitdown` or `docling` before ingesting.
 - **Not an Obsidian Editor Replacement**: `mories-lite ui` is intentionally **read-only** (`GET`/`HEAD` only, zero write endpoints) to keep browser attack surface at zero. Edit notes in Obsidian and use Mories Lite as the agent-facing memory ledger.
+- **Not a Remote Code Execution Sandbox**: Unlike context-compression plugins that expose arbitrary script execution (`ctx_execute`) or block native tools via `PreToolUse deny`, Mories Lite strictly avoids RCE tools and offloads bulky logs passively via `| mories-lite capture` into an isolated `0600` TTL sidecar.
 - **Not a Multi-Node Distributed Server**: SQLite WAL is single-host local storage (`<= ~20k–50k` items). For multi-tenant RBAC, PostgreSQL+pgvector ANN, or enterprise KMS/Vault, upgrade via `mories-lite migrate --from-project <slug> --to-full <url>`.
 - **Default Install vs Optional ML**: Plain `pip install mories-lite` runs pure-stdlib BM25 + FTS5 (`local_ml_mode="off"`). Dense `bge-m3` embeddings and Split-Conformal NLI `certify()` require `[local-ml]` plus domain calibration (and enforce strict abstention at `α=0.01`).
 
