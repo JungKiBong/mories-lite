@@ -231,7 +231,22 @@ Mories Lite는 **두 가지 활용 방식**에 매우 강하며, 반대로 **Mor
   }
 }
 ```
-[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)를 `~/.claude/skills/mories-lite/SKILL.md` (또는 `~/.agents/skills/mories-lite/SKILL.md`, **Hermes Agent**는 `~/.hermes/skills/mories-lite/SKILL.md`에 복사 후 `mories-lite setup hermes --project my-app`으로 `~/.hermes/config.yaml`용 `mcp_servers:` YAML을 바로 출력)에 복사해 함께 사용하세요.
+[`skills/mories-lite/SKILL.md`](skills/mories-lite/SKILL.md)를 `~/.claude/skills/mories-lite/SKILL.md` (또는 `~/.agents/skills/mories-lite/SKILL.md`)에 복사해 함께 사용하세요.
+
+<details>
+<summary><strong>Hermes Agent 연동 (Docker · Qdrant · Redis 없는 초경량 메모리 백엔드)</strong></summary>
+
+`mories-lite setup hermes --project my-app`을 실행해 출력된 YAML을 `~/.hermes/config.yaml`에 합치고 `SKILL.md`를 `~/.hermes/skills/mories-lite/SKILL.md`로 복사하세요:
+```yaml
+mcp_servers:
+  mories-lite:
+    command: "uvx"
+    args: ["--from", "mories-lite[mcp]", "mories-lite", "serve"]
+    env:
+      MORIES_LITE_PROJECT: "my-app"
+```
+Docker·Qdrant·Redis나 Hermes 내부 `state.db` 스키마 종속 없이 **Hermes Agent · Claude Code · Cursor · Codex**에서 동일한 SQLite 기억 원장을 공유할 수 있습니다.
+</details>
 
 - **7개 MCP 도구**: `mories_lite_status`, `mories_lite_index`, `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
 - **4-Way Memory Taxonomy**: 활성 진실(`fact`/`decision` + `SUPERSEDES`) · 문서 지식(`corpus` 레인) · 작업 이력(`experience`/`lite_sessions`) · 에이전트 작업상태(`working_state` JSON `<= 2 KiB`).
@@ -257,6 +272,7 @@ store.close()
 ```bash
 # 프로젝트, DB 원본 뷰어 & 라이프사이클
 mories-lite project init my-app --bind-cwd
+mories-lite setup hermes --project my-app            # claude-code | cursor | codex 지원
 mories-lite projects
 mories-lite project lock team-rd                     # 로컬 프로젝트 DB 읽기전용 잠금/해제 (personal 잠금 금지)
 mories-lite show <item_id> --project my-app          # 서버리스 DB 원본 출처 뷰어 (--source path.md)

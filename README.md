@@ -234,7 +234,22 @@ All results were measured on Apple Silicon (`mps`) using public datasets (`LoCoM
   }
 }
 ```
-Copy [`skills/mories-lite/SKILL.md`](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md) into `~/.claude/skills/mories-lite/SKILL.md` (or `~/.agents/skills/mories-lite/SKILL.md`, or `~/.hermes/skills/mories-lite/SKILL.md` for **Hermes Agent** — run `mories-lite setup hermes --project my-app` to print the `~/.hermes/config.yaml` `mcp_servers:` block for a Zero-Docker/Zero-Qdrant Hermes memory backend).
+Copy [`skills/mories-lite/SKILL.md`](https://github.com/JungKiBong/mories-lite/blob/main/skills/mories-lite/SKILL.md) into `~/.claude/skills/mories-lite/SKILL.md` (or `~/.agents/skills/mories-lite/SKILL.md`).
+
+<details>
+<summary><strong>Hermes Agent Setup (Zero-Docker / Zero-Qdrant Memory Backend)</strong></summary>
+
+Run `mories-lite setup hermes --project my-app`, merge the YAML block into `~/.hermes/config.yaml`, and copy `SKILL.md` into `~/.hermes/skills/mories-lite/SKILL.md`:
+```yaml
+mcp_servers:
+  mories-lite:
+    command: "uvx"
+    args: ["--from", "mories-lite[mcp]", "mories-lite", "serve"]
+    env:
+      MORIES_LITE_PROJECT: "my-app"
+```
+Works identically across **Hermes Agent**, **Claude Code**, **Cursor**, and **Codex** without Docker, Qdrant, Redis, or coupling to Hermes internal `state.db` schemas.
+</details>
 
 - **7 MCP Tools**: `mories_lite_status`, `mories_lite_index`, `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
 - **4-Way Memory Taxonomy**: Active Truth (`fact`/`decision` + `SUPERSEDES`) · Corpus KB (`corpus` lane) · Episodic History (`experience`/`lite_sessions`) · Out-of-Band Agent State (`working_state` JSON `<= 2 KiB`).
@@ -260,6 +275,7 @@ store.close()
 ```bash
 # Projects, DB viewer & lifecycle
 mories-lite project init my-app --bind-cwd
+mories-lite setup hermes --project my-app            # also: claude-code | cursor | codex
 mories-lite projects
 mories-lite project lock team-rd                     # lock/unlock local project DB (personal cannot be locked)
 mories-lite show <item_id> --project my-app          # serverless DB original-content viewer (--source path.md)
