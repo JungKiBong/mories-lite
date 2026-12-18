@@ -320,7 +320,7 @@ Mories Lite는 의도적으로 **지루하고, 결정론적이며, 로컬 우선
 - **내장 LLM 자동 추출 / 추론 엔진이 아님**: 쓰기 시 LLM API를 호출하지 않습니다. 호스트 코딩 에이전트가 이미 LLM을 갖고 있으며, Mories Lite는 0-LLM `possible_supersedes_candidates` 힌트와 결정론적 진실 원장 역할에 집중합니다.
 - **PDF / Office 바이너리 파서가 아님**: 순수 stdlib(`dependencies = []`)과 파서 CVE 차단을 위해 `importers.py`는 `.md`/`.txt`만 처리합니다(파일당 512 KiB). PDF/DOCX는 `markitdown`·`docling` 등으로 변환 후 수집하세요.
 - **Obsidian 에디터 대체재가 아님**: `mories-lite ui`는 브라우저 쓰기 공격면 0%를 위해 의도적으로 **완전 읽기 전용**입니다. 글쓰기는 Obsidian에서, 에이전트 기억 관리는 Mories Lite에서 분업하세요.
-- **원격 코드 실행(RCE) 샌드박스가 아님**: 임의 스크립트 실행(`ctx_execute`)이나 `PreToolUse deny` 강제 차단을 두는 컨텍스트 압축 플러그인과 달리, RCE 공격면을 열지 않고 `| mories-lite capture` 파이프로 대용량 로그만 격리된 `0600` TTL 사이드카에 안전하게 오프로드합니다.
+- **원격 코드 실행(RCE) 샌드박스가 아님**: 임의 스크립트 실행 도구나 `PreToolUse deny` 강제 차단을 두는 컨텍스트 압축 플러그인과 달리, RCE 공격면을 열지 않고 `| mories-lite capture` 파이프로 대용량 로그만 격리된 `0600` TTL 사이드카에 안전하게 오프로드합니다.
 - **분산 멀티테넌트 서버가 아님**: SQLite WAL 기반 단일 머신 스토리지(`~2만~5만` 건 규모)입니다. 대규모 멀티테넌트 RBAC·PostgreSQL+pgvector ANN·KMS/Vault가 필요하면 `mories-lite migrate`로 Mories Full로 승급하세요.
 - **기본 설치 vs 선택적 ML**: 기본 `pip install mories-lite`는 순수 stdlib BM25+FTS5(`local_ml_mode="off"`)로 동작하며, `bge-m3` 밀집 검색과 Split-Conformal NLI `certify()`는 `[local-ml]` 추가 설치 및 도메인 보정이 필요합니다(`α=0.01`에서 높은 기권율 전제).
 
