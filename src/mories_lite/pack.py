@@ -889,7 +889,7 @@ def https_request_pinned(
 
         req_headers = {
             "Host": parsed.netloc,
-            "User-Agent": "mories-lite-sync/0.10.1",
+            "User-Agent": "mories-lite-sync/0.10.2",
             "Accept-Encoding": "identity",
             "Connection": "close",
         }
@@ -1005,7 +1005,7 @@ def _fetch_https_bytes_pinned(
         url,
         method="GET",
         headers={
-            "User-Agent": "mories-lite-pack/0.10.1",
+            "User-Agent": "mories-lite-pack/0.10.2",
             "Accept": "application/octet-stream, application/json;q=0.9",
         },
         max_bytes=max_bytes,

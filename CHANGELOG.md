@@ -2,6 +2,13 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.10.2] - 2026-12-19
+### Hermes Agent Setup (`mories-lite setup hermes`) & Apache-2.0 `NOTICE`
+- **Hermes Agent MCP & Skill Setup (`lifecycle.py`, `cli.py`, `README*.md`)**:
+  - Added `hermes` to `SUPPORTED_SETUP_CLIENTS` and `mories-lite setup hermes [--project <slug>]`, emitting a print-only `~/.hermes/config.yaml` `mcp_servers:` JSON + copy-pasteable `yaml_snippet` alongside the `~/.hermes/skills/mories-lite/SKILL.md` installation command (Zero-Docker / Zero-Qdrant memory backend for Hermes Agent).
+- **License Hygiene & Documentation (`NOTICE`, `README*.md`)**:
+  - Added standard Apache-2.0 `NOTICE` attribution file and updated README comparison tables with 5 differentiators, `PostToolUse` hooks, and v0.10.x CLI commands.
+
 ## [0.10.1] - 2026-12-19
 ### Retrieval, Storage & Usage Quality Hardening (Independent Quality Red-Team Audit)
 - **Full `camelCase` / `PascalCase` / `snake_case` & Long-FQN Retrieval Parity (`store.py`, `corpus_rag.py`)**:
