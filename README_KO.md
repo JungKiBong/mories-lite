@@ -251,7 +251,10 @@ Docker·Qdrant·Redis나 Hermes 내부 `state.db` 스키마 종속 없이 **Herm
 </details>
 
 - **7개 MCP 도구**: `mories_lite_status`, `mories_lite_index`, `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
-- **4-Way Memory Taxonomy**: 활성 진실(`fact`/`decision` + `SUPERSEDES`) · 문서 지식(`corpus` 레인) · 작업 이력(`experience`/`lite_sessions`) · 에이전트 작업상태(`working_state` JSON `<= 2 KiB`).
+- **기억 3층 설계 (4-Way Memory Taxonomy)**:
+  1. **1층. 작업 컨텍스트**: 아웃오브밴드 `working_state` (`<= 2 KiB`) + `<50ms` `SessionStart` `prime` + `<untrusted_session_activity>` (반복 실패 강조).
+  2. **2층. 세션 · 일화 로그**: `experience` / `lite_sessions` + 일회용 `0600` `capture` 사이드카 + 컴팩션 전 **실수 교정 3줄 체크포인트(`pre-compact`)**.
+  3. **3층. 장기 진실 · 규칙**: 양시간 `fact`/`decision` (`SUPERSEDES` 16홉) + `corpus` 문서 지식 + 0-LLM 모순·규칙 과밀/노후 위생 감사(`mories-lite audit`).
 
 ### Python SDK (10줄)
 ```python

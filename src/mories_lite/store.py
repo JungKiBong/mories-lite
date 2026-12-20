@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-LITE_ENGINE_VERSION = "0.10.2"
+LITE_ENGINE_VERSION = "0.10.3"
 LITE_SCHEMA_VERSION = "mories.personal_lite.v2"
 
 ALLOWED_MEMORY_KINDS: frozenset[str] = frozenset({"fact", "decision", "experience", "synthesis"})

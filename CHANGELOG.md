@@ -2,6 +2,17 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.10.3] - 2026-12-20
+### Dual-Server Coexistence Routing, Repeated-Failure Anti-Mistake Loop & Non-Destructive Rule Hygiene
+- **Local-First vs Full-First Coexistence Routing (`mcp_server.py`, `lifecycle.py`, `cli.py`, `SKILL.md`, `README*.md`, `docs/USER_GUIDE*.md`)**:
+  - Embedded explicit coexistence rules in FastMCP `instructions` and `SKILL.md` when both Mories Lite (`mories_lite_*`) and Mories Full (`mories_*`) are active in the same session: Personal/local memory, Obsidian wikis, local Knowledge Packs, encrypted email vaults, and `capture_id` log captures → **Mories Lite (Local-First)**; Shared/team/project durable System-of-Record memory → **Mories Full (Full-First)**; never split writes across both.
+  - Added read-only `detect_dual_mcp_coexistence()` to `mories-lite doctor` (inspects only server key names across `claude-code`, `cursor`, `codex`, `hermes`; non-symlink, zero secret/path exposure).
+- **Anti-Mistake Repeated-Failure Highlighting & 3-Line Checkpoint (`ephemeral.py`, `lifecycle.py`)**:
+  - `get_ephemeral_activity_summary()` now aggregates repeated non-zero failures (`pytest(exit=1,x2)`) and surfaces a `Repeated failures` hint inside `<untrusted_session_activity>` on `prime` and `pre-compact`.
+  - `render_pre_compact()` now includes an explicit **3-line anti-mistake checkpoint** reminding agents to promote up to 3 reusable facts or error workarounds into `remember` / `working_state.discovered_rules` before compaction.
+- **Non-Destructive Rule Bloat & Stale-Decision Hygiene (`dream_audit.py`, `lifecycle.py`)**:
+  - Added read-only 0-LLM `hygiene` diagnostics to `audit_store_conflicts()` and `render_pre_compact()` reporting `active_decisions_count`, `decision_bloat_warning` (`> 25`), `stale_decisions_count` (`> 90` days), and non-destructive review advisories (never auto-deletes or mutates active memories).
+
 ## [0.10.2] - 2026-12-19
 ### Hermes Agent Setup (`mories-lite setup hermes`) & Apache-2.0 `NOTICE`
 - **Hermes Agent MCP & Skill Setup (`lifecycle.py`, `cli.py`, `README*.md`)**:

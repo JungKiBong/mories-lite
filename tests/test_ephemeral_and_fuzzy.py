@@ -726,3 +726,50 @@ def test_dual_mcp_coexistence_detection_and_routing_policy(tmp_path: Path) -> No
         inst = str(getattr(mcp_server.mcp, "instructions", "") or "")
         assert "COEXISTENCE WITH MORIES FULL" in inst
         assert "Local-First" in inst and "Full-First" in inst
+
+
+def test_v0103_repeated_failure_highlighting_and_non_destructive_rule_hygiene(tmp_path: Path) -> None:
+    from mories_lite import audit_store_conflicts
+
+    home = tmp_path / "hyg_home"
+    init_project("hyg-app", home=home)
+    db_p = home / "projects" / "hyg-app.db"
+
+    # Record 2 consecutive pytest failures -> should aggregate into pytest(exit=1,x2)
+    fail_payload = json.dumps({
+        "tool_name": "Bash",
+        "tool_input": {"command": "pytest -q"},
+        "tool_response": {"exit_code": 1},
+    })
+    assert record_passive_tool_event(fail_payload, project="hyg-app", home=home, main_db_path=db_p)["recorded"] is True
+    assert record_passive_tool_event(fail_payload, project="hyg-app", home=home, main_db_path=db_p)["recorded"] is True
+
+    st = MoriesLiteStore(db_p, local_ml_mode="off")
+    try:
+        # Insert 26 active decisions including 2 old decisions (> 90 days) to trigger bloat & stale advisories
+        for i in range(26):
+            vt = "2025-01-01T00:00:00Z" if i < 2 else None
+            st.remember(f"Service_{i} uses policy profile alpha_{i}.", memory_kind="decision", valid_time=vt)
+
+        aud = audit_store_conflicts(st)
+        assert aud["auto_mutated"] is False
+        hyg = aud["hygiene"]
+        assert hyg["active_decisions_count"] == 26
+        assert hyg["decision_bloat_warning"] is True
+        assert hyg["stale_decisions_count"] == 2
+        assert len(hyg["advisories"]) == 2
+        # Strictly non-destructive: all 26 active decisions remain intact!
+        assert st.status()["item_counts"]["active"] == 26
+
+        pc = render_pre_compact(st, project_label="hyg-app", home=home)
+        assert "Anti-mistake 3-line checkpoint" in pc["reminder_text"]
+        assert "HYGIENE:" in pc["reminder_text"]
+        assert "REPEATED FAILURES:" in pc["reminder_text"]
+        assert "pytest(exit=1,x2)" in pc["reminder_text"]
+        assert pc["session_activity"]["repeated_failures"] == ["pytest(exit=1,x2)"]
+
+        primed = render_session_prime(st, project_label="hyg-app", home=home)
+        assert "pytest(exit=1,x2)" in primed["rendered_context"]
+        assert "Repeated failures" in primed["rendered_context"]
+    finally:
+        st.close()

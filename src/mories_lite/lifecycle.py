@@ -388,10 +388,12 @@ def render_pre_compact(
     """Deterministic PreCompact reminder & 0-LLM audit check (never auto-dumps raw chat logs)."""
     st = engine.status()
     conflicts = 0
+    hygiene: Dict[str, Any] = {}
     audit_skipped_encrypted = bool(engine.crypto_enabled)
     if not audit_skipped_encrypted:
         audit = audit_store_conflicts(engine, namespace=namespace, viewer_agent_id=viewer_agent_id)
         conflicts = int(audit.get("conflicts_found", 0))
+        hygiene = dict(audit.get("hygiene") or {})
     conflict_label = "skipped (encrypted)" if audit_skipped_encrypted else str(conflicts)
     reminder_lines = [
         f"[Mories Lite PreCompact Checkpoint — project={sanitize_untrusted_text(project_label)}]",
@@ -401,11 +403,15 @@ def render_pre_compact(
         "- Action before compaction: call `mories_lite_index(action='upsert_synthesis', topic=..., "
         "summary_markdown=..., working_state={current_state, discovered_rules, blocked_paths, next_actions})` "
         "and record any changed spec with `mories_lite_remember(..., supersedes_item_id=...)`.",
+        "- Anti-mistake 3-line checkpoint: keep only up to 3 reusable facts or error workarounds "
+        "(in `remember` or `working_state.discovered_rules`) so the next session avoids repeating failures.",
     ]
     if conflicts > 0:
         reminder_lines.append(
             f"- WARNING: {conflicts} active spec conflict(s) detected; run `mories-lite audit` before continuing."
         )
+    for adv in (hygiene.get("advisories") or [])[:2]:
+        reminder_lines.append(f"- HYGIENE: {adv}")
     activity_summary: Dict[str, Any] = {"has_activity": False}
     if not engine.crypto_enabled:
         try:
@@ -420,6 +426,12 @@ def render_pre_compact(
                 viewer_agent_id=viewer_agent_id,
                 max_chars=500,
             )
+            rep_fails = list(activity_summary.get("repeated_failures") or [])
+            if rep_fails:
+                reminder_lines.append(
+                    f"- REPEATED FAILURES: {', '.join(rep_fails[:3])} — capture the root cause & fix "
+                    "in `working_state.discovered_rules` or `mories_lite_remember` before compacting."
+                )
             if activity_summary.get("has_activity") and activity_summary.get("rendered_block"):
                 reminder_lines.append(str(activity_summary["rendered_block"]))
         except Exception:
@@ -431,6 +443,7 @@ def render_pre_compact(
         "conflicts_found": conflicts,
         "audit_skipped_encrypted": audit_skipped_encrypted,
         "working_state_topics": int(st.get("working_state_topics", 0)),
+        "hygiene": hygiene,
         "session_activity": activity_summary,
         "reminder_text": "\n".join(reminder_lines),
     }

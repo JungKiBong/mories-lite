@@ -23,6 +23,65 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+DEFAULT_DECISION_BLOAT_THRESHOLD = 25
+DEFAULT_STALE_DECISION_DAYS = 90
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _compute_rule_hygiene(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    bloat_threshold: int = DEFAULT_DECISION_BLOAT_THRESHOLD,
+    stale_days: int = DEFAULT_STALE_DECISION_DAYS,
+) -> Dict[str, Any]:
+    """Read-only 0-LLM rule bloat & stale-decision hygiene check (advisory only; never auto-deletes)."""
+    now_dt = datetime.now(timezone.utc)
+    active_decisions = [
+        it for it in candidates if str(it.get("memory_kind") or "").strip().lower() == "decision"
+    ]
+    stale_ids: List[str] = []
+    for it in active_decisions:
+        ts_dt = _parse_iso_utc(it.get("valid_time")) or _parse_iso_utc(it.get("updated_at")) or _parse_iso_utc(it.get("created_at"))
+        if ts_dt is not None and (now_dt - ts_dt).total_seconds() > (stale_days * 86_400):
+            stale_ids.append(str(it.get("item_id") or ""))
+    active_dec_cnt = len(active_decisions)
+    bloat_warn = active_dec_cnt > bloat_threshold
+    advisories: List[str] = []
+    if bloat_warn:
+        advisories.append(
+            f"{active_dec_cnt} active decisions exceed the concise priming target ({bloat_threshold}); "
+            "review and link superseded rules with SUPERSEDES or revoke obsolete ones."
+        )
+    if stale_ids:
+        advisories.append(
+            f"{len(stale_ids)} active decision(s) are older than {stale_days} days; "
+            "verify they are still current or supersede/revoke outdated rules."
+        )
+    return {
+        "active_decisions_count": active_dec_cnt,
+        "decision_bloat_threshold": bloat_threshold,
+        "decision_bloat_warning": bloat_warn,
+        "stale_decision_days": stale_days,
+        "stale_decisions_count": len(stale_ids),
+        "stale_decision_ids_sample": stale_ids[:10],
+        "advisories": advisories,
+    }
+
+
 PROTECTED_MEMORY_LABELS: frozenset[str] = frozenset({
     "ConstitutionalAnchor",
     "FlashbulbMemory",
@@ -879,6 +938,7 @@ def audit_store_conflicts(
             })
 
     conflicts.sort(key=lambda c: c["conflict_id"])
+    hygiene = _compute_rule_hygiene(candidates)
     return {
         "ok": True,
         "namespace": namespace,
@@ -894,6 +954,7 @@ def audit_store_conflicts(
         "auto_mutated": False,
         "llm_tokens_used": 0,
         "nli_backend": nli_backend,
+        "hygiene": hygiene,
         "conflicts": conflicts,
     }
 

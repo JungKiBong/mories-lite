@@ -254,7 +254,10 @@ Works identically across **Hermes Agent**, **Claude Code**, **Cursor**, and **Co
 </details>
 
 - **7 MCP Tools**: `mories_lite_status`, `mories_lite_index`, `mories_lite_remember`, `mories_lite_search`, `mories_lite_certify`, `mories_lite_item`, `mories_lite_export`.
-- **4-Way Memory Taxonomy**: Active Truth (`fact`/`decision` + `SUPERSEDES`) · Corpus KB (`corpus` lane) · Episodic History (`experience`/`lite_sessions`) · Out-of-Band Agent State (`working_state` JSON `<= 2 KiB`).
+- **3-Layer Agent Memory Architecture (4-Way Taxonomy)**:
+  1. **Active Workspace**: Out-of-band `working_state` (`<= 2 KiB`) + `<50ms` `SessionStart` `prime` + `<untrusted_session_activity>` (repeated-failure highlighting).
+  2. **Session & Ephemeral Logs**: `experience` / `lite_sessions` + disposable `0600` `capture` sidecar + 3-line anti-mistake `pre-compact` checkpoint.
+  3. **Long-Term Truth & KB**: Bi-temporal `fact`/`decision` (`SUPERSEDES` 16-hop) + `corpus` KB + 0-LLM conflict & rule-bloat/stale hygiene audit (`mories-lite audit`).
 
 ### Python SDK (10 Lines)
 ```python

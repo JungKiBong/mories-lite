@@ -1204,7 +1204,8 @@ def get_ephemeral_activity_summary(
         conn.close()
 
     edited_files: List[str] = []
-    failed_cmds: List[str] = []
+    failed_order: List[str] = []
+    failed_counts: Dict[str, int] = {}
     git_ops: List[str] = []
     for r in ev_rows:
         et = str(r["event_type"])
@@ -1215,10 +1216,24 @@ def get_ephemeral_activity_summary(
             edited_files.append(tgt)
         elif et in ("command_fail", "test_run") and r["exit_code"] not in (None, 0):
             tag = f"{tgt}(exit={r['exit_code']})"
-            if tag not in failed_cmds:
-                failed_cmds.append(tag)
+            if tag not in failed_counts:
+                failed_order.append(tag)
+                failed_counts[tag] = 1
+            else:
+                failed_counts[tag] += 1
         elif et == "git_op" and tgt not in git_ops:
             git_ops.append(tgt)
+
+    failed_cmds: List[str] = []
+    repeated_failures: List[str] = []
+    for tag in failed_order:
+        cnt = failed_counts[tag]
+        if cnt >= 2:
+            disp = tag[:-1] + f",x{cnt})"
+            failed_cmds.append(disp)
+            repeated_failures.append(disp)
+        else:
+            failed_cmds.append(tag)
 
     live_caps = [
         {
@@ -1229,13 +1244,22 @@ def get_ephemeral_activity_summary(
         for r in cap_rows
     ]
     if not edited_files and not failed_cmds and not git_ops and not live_caps:
-        return {"has_activity": False, "edited_files": [], "failed_commands": [], "active_captures": [], "rendered_block": ""}
+        return {
+            "has_activity": False,
+            "edited_files": [],
+            "failed_commands": [],
+            "repeated_failures": [],
+            "active_captures": [],
+            "rendered_block": "",
+        }
 
     lines: List[str] = []
     if edited_files:
         lines.append(f"- Edited files: {', '.join(edited_files[:6])}")
     if failed_cmds:
         lines.append(f"- Non-zero commands: {', '.join(failed_cmds[:4])}")
+    if repeated_failures:
+        lines.append(f"- Repeated failures (record fix in discovered_rules): {', '.join(repeated_failures[:3])}")
     if git_ops:
         lines.append(f"- Git ops: {', '.join(git_ops[:4])}")
     if live_caps:
@@ -1251,6 +1275,7 @@ def get_ephemeral_activity_summary(
         "has_activity": True,
         "edited_files": edited_files[:10],
         "failed_commands": failed_cmds[:8],
+        "repeated_failures": repeated_failures[:6],
         "git_ops": git_ops[:6],
         "active_captures": live_caps,
         "rendered_block": block,
