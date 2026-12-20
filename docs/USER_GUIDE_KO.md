@@ -508,6 +508,16 @@ mories-lite migrate --from-project hr-policy --to-full https://mories.corp.inter
 mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal
 ```
 
+### 11.5 Mories Lite와 Full 동시 설치 시 역할 분리 (Local-First vs Full-First)
+Mories Lite(`mories_lite_*`, 7개)와 Mories Full(`mories_*`)은 도구 이름·포트·DB 파일이 겹치지 않아 기술적 충돌은 없지만, 한 세션에 두 MCP 서버를 함께 올리면 에이전트가 어디에 저장/검색할지 헷갈려 기억이 분산될 수 있습니다.
+
+- **기본 권장**: 워크스페이스별로 **둘 중 하나만 활성화**(개인 로컬 리포 = Lite, 팀 공유 프로젝트 = Full)하는 것이 가장 깔끔합니다.
+- **하이브리드 공존 규칙** (한 클라이언트에서 둘 다 켜야 할 때):
+  - **Local-First (`mories_lite_*`)**: 개인/비공개 메모리, 로컬 Obsidian/마크다운 위키, 로컬 공유 지식팩(`pack`), 암호화 로컬 메일 볼트, 일회용 CLI 로그 캡처(`capture_id`)
+  - **Full-First (`mories_*`)**: 팀·조직 공유 지식, 다중 사용자/에이전트 프로젝트 기억, 전사 영구 정본 원장 (`MORIES_MCP_PROFILE=core`로 Full 도구를 31개→11개로 축소 권장)
+  - **분산 저장 금지**: 동일 주제를 Lite와 Full에 나눠 쓰지 않으며, 모호하면 저장 전 사용자에게 1줄 확인합니다.
+- `mories-lite doctor`를 실행하면 `claude-code` · `cursor` · `codex` · `hermes` 설정에 두 서버가 동시에 등록돼 있는지 읽기 전용으로 점검할 수 있습니다.
+
 ---
 
 ## 12. 프라이버시 우선 0-LLM 암호화 메일 파이프라인 & 클라우드 LLM 방화벽

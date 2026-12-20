@@ -46,6 +46,7 @@ from .hooks import EventHookStore, evaluate_epoch_gate, validate_zero_pii_event
 from .importers import ParsedRecord, ParsedWikiBundle, parse_wiki_source, parse_yaml_frontmatter
 from .lifecycle import (
     compact_store,
+    detect_dual_mcp_coexistence,
     render_pre_compact,
     render_session_prime,
     render_setup_snippet,
@@ -227,6 +228,7 @@ __all__ = [
     "build_conflict_handoff_payload",
     "build_s3_sigv4_headers",
     "compact_store",
+    "detect_dual_mcp_coexistence",
     "create_knowledge_pack",
     "create_ui_server",
     "detect_multi_agent_conflicts",

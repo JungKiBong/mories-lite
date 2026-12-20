@@ -9,6 +9,8 @@ Strictly pure Python 3.10+ stdlib. Enforces:
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -511,6 +513,107 @@ def render_setup_snippet(
     }
     if yaml_snippet is not None:
         out["yaml_snippet"] = yaml_snippet
+    return out
+
+
+_FULL_MCP_SERVER_NAMES: frozenset[str] = frozenset({
+    "mories", "mories-full", "mories_full", "mories-mcp", "mories_mcp", "mories-caeba", "mories_caeba",
+})
+_LITE_MCP_SERVER_NAMES: frozenset[str] = frozenset({"mories-lite", "mories_lite"})
+
+
+def _read_regular_config_text(path: Path, *, max_bytes: int = 262_144) -> Optional[str]:
+    """Safely read a regular non-symlink local config file up to `max_bytes` (returns None on any error)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None
+        return data.decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+
+
+def _extract_mcp_server_names(client: str, text: str) -> set[str]:
+    """Extract ONLY MCP server key names (never reads or emits env vars, URLs, or secrets)."""
+    names: set[str] = set()
+    if client in ("claude-code", "cursor"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, Mapping):
+                servers = obj.get("mcpServers")
+                if isinstance(servers, Mapping):
+                    names.update(str(k).strip().lower() for k in servers.keys())
+        except Exception:
+            pass
+    elif client == "codex":
+        for m in re.finditer(r"^\s*\[mcp_servers\.([A-Za-z0-9_\"'-]+)\]", text, re.MULTILINE):
+            names.add(m.group(1).strip("\"' ").lower())
+    elif client == "hermes":
+        in_mcp = False
+        base_indent = -1
+        for raw_ln in text.splitlines():
+            stripped = raw_ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+            if not in_mcp:
+                if re.match(r"^mcp_servers\s*:", stripped):
+                    in_mcp = True
+                    base_indent = indent
+                continue
+            if indent <= base_indent:
+                in_mcp = False
+                continue
+            m = re.match(r"^([A-Za-z0-9_-]+)\s*:", stripped)
+            if m and indent == base_indent + 2:
+                names.add(m.group(1).strip().lower())
+    return names
+
+
+def detect_dual_mcp_coexistence(user_home: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Read-only check for clients registering both Mories Full (`mories`) and Mories Lite (`mories-lite`).
+
+    Inspects only MCP server key names (never returns paths, env vars, credentials, or file contents).
+    """
+    home_dir = Path(user_home).expanduser() if user_home is not None else Path.home()
+    candidates = (
+        ("claude-code", home_dir / ".claude" / "settings.json"),
+        ("cursor", home_dir / ".cursor" / "mcp.json"),
+        ("codex", home_dir / ".codex" / "config.toml"),
+        ("hermes", home_dir / ".hermes" / "config.yaml"),
+    )
+    clients_with_both: List[str] = []
+    any_full = False
+    any_lite = False
+    for client_name, cfg_path in candidates:
+        txt = _read_regular_config_text(cfg_path)
+        if not txt:
+            continue
+        names = _extract_mcp_server_names(client_name, txt)
+        has_full = bool(names & _FULL_MCP_SERVER_NAMES)
+        has_lite = bool(names & _LITE_MCP_SERVER_NAMES)
+        any_full = any_full or has_full
+        any_lite = any_lite or has_lite
+        if has_full and has_lite:
+            clients_with_both.append(client_name)
+    detected = bool(clients_with_both)
+    out: Dict[str, Any] = {
+        "detected": detected,
+        "clients_with_both": clients_with_both,
+    }
+    if detected:
+        out["advisory"] = (
+            "Both Mories Full and Mories Lite MCP servers are registered in the same client. "
+            "To prevent agent split-brain, either disable one per workspace OR enforce explicit routing: "
+            "Personal/local notes, Obsidian wikis, local Knowledge Packs, encrypted email vaults & capture_id -> "
+            "Mories Lite (Local-First); Shared/team/project durable memory -> Mories Full (Full-First, "
+            "MORIES_MCP_PROFILE=core recommended)."
+        )
     return out
 
 

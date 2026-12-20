@@ -139,6 +139,8 @@ Mories Lite fits **two distinct modes** well — and has an explicit boundary wh
 | **Access Control** | Local file `0600` + `[RO]` pack lock | **DB-level** isolation (router maps roles → allowed domain DBs) | **Row / tenant / attribute RBAC** + centralized audit/KMS |
 | **Scale & Graph** | `<= ~20k–50k` items · 1–2 hop SQLite | `<= ~20k–50k` items **per domain DB** · per-DB 1–2 hop | `100k–10M+` items (`pgvector` ANN) · cross-domain Neo4j multi-hop |
 
+> **Coexisting With Mories Full (Both Installed?)**: There is zero name/file collision (`mories_lite_*` vs `mories_*`), but loading both in one session without routing rules can confuse agents. Prefer enabling **one server per workspace**; when running both together, apply **Local-First vs Full-First**: **Personal notes, Obsidian wikis, local Knowledge Packs, encrypted email vaults, and `capture_id` log captures → Mories Lite (`mories_lite_*`)**; **Shared/team/project durable memories → Mories Full (`mories_*`, set `MORIES_MCP_PROFILE=core`)**. Run `mories-lite doctor` to check dual registrations.
+
 ---
 
 ## How Mories Lite Compares

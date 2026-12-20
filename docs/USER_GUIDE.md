@@ -495,6 +495,16 @@ mories-lite migrate --from-project hr-policy --to-full https://mories.corp.inter
 mories-lite migrate --from-project hr-policy --to-full https://mories.corp.internal
 ```
 
+### 11.5 Coexisting With Mories Full (Local-First Personal vs Full-First Shared/Project)
+Mories Lite (`mories_lite_*`, 7 tools) and Mories Full (`mories_*`) never collide on tool names, ports, or database files — **however**, attaching both MCP servers to the same agent session without a routing rule can cause the LLM to split writes across both stores.
+
+- **Recommended default**: Enable **either** Mories Lite (solo/local repos) **or** Mories Full (shared enterprise projects) per workspace.
+- **Hybrid coexistence rule** (when running both in one client):
+  - **Local-First (`mories_lite_*`)**: Personal/private notes, local Obsidian/Markdown wikis, local read-only Knowledge Packs, encrypted local email vaults, and ephemeral CLI log captures (`capture_id`).
+  - **Full-First (`mories_*`)**: Shared team/organization knowledge, multi-agent/multi-user project memories, and durable enterprise System-of-Record decisions (set `MORIES_MCP_PROFILE=core` to reduce Full from 31 to 11 tools).
+  - **No Split-Brain**: Never split writes for the same topic across both servers; when ambiguous, confirm with the user first.
+- Run `mories-lite doctor` to check whether any local client (`claude-code`, `cursor`, `codex`, `hermes`) has both servers registered simultaneously.
+
 ---
 
 ## 12. Privacy-First 0-LLM Email Graph Vault & Cloud-LLM Firewall

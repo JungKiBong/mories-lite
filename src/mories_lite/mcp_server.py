@@ -408,7 +408,13 @@ mcp = FastMCP(
         "always cite source provenance from metadata (source_file, line_start-line_end, heading, page if present, "
         "identifiers such as DOI/patent ID, and item_id); if metadata.figures is present, surface figure caption and path. "
         "Promote reusable project decisions to global personal.db via mories_lite_item(action='promote_to_personal'). "
-        "Use `mories-lite prime` (SessionStart) and `mories-lite pre-compact` (PreCompact) hooks for automatic 0-LLM priming."
+        "Use `mories-lite prime` (SessionStart) and `mories-lite pre-compact` (PreCompact) hooks for automatic 0-LLM priming. "
+        "COEXISTENCE WITH MORIES FULL: If both Mories Lite (`mories_lite_*`) and Mories Full (`mories_*`) tools are loaded "
+        "in the same session, follow strict Local-First vs Full-First routing — use `mories_lite_*` (Local-First) ONLY for "
+        "personal/private notes, local Obsidian/Markdown wikis, encrypted local email vaults, local Knowledge Packs, and "
+        "ephemeral `capture_id` searches; use `mories_*` (Full-First) for shared team/organization knowledge, multi-agent "
+        "project memories, and durable enterprise records. NEVER split writes for the same topic across both servers; "
+        "if scope is ambiguous, ask the user in 1 short line before writing."
     ),
 )
 

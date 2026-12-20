@@ -118,3 +118,18 @@ When running noisy tests, builds, or large log inspections in terminal/CLI tools
    - `mories-lite setup claude-code --project '<slug>'` wires a non-blocking `PostToolUse` hook (`mories-lite track-event`) that records metadata only (relative paths, exit codes, git subcommands, test runner names — never command args or raw stderr).
    - Recent edits, failures, and live `capture_id`s appear automatically inside a separate `<untrusted_session_activity>` block on `prime` and in `pre-compact` reminders. Purge early anytime via `mories-lite compact --project '<slug>' --purge-ephemeral`.
 4. **Encrypted Vaults Fail Closed**: On `crypto_enabled=True` DBs (such as encrypted mail vaults), ephemeral capture/event persistence is refused by default unless the user explicitly passes `--allow-plaintext-ephemeral`.
+
+## 9. Coexistence With Mories Full (When Both MCP Servers Are Installed)
+If a session has **ONLY** Mories Lite (`mories_lite_*`), use Mories Lite for everything (`personal.db` + `projects/<slug>.db`).  
+If **BOTH** Mories Lite (`mories_lite_*`) and Mories Full (`mories_*`) are loaded in the same client, follow strict **Local-First vs Full-First** routing so memories never split across two backends:
+
+| Memory / Workload Scope | Primary Server | Tool Prefix |
+|---|---|---|
+| **Personal / private notes & local scratchpads** | **Mories Lite (Local-First)** | `mories_lite_*` |
+| **Local Obsidian / Markdown wikis & local Knowledge Packs (`pack`)** | **Mories Lite (Local-First)** | `mories_lite_*` |
+| **Encrypted local email vaults & ephemeral CLI log captures (`capture_id`)** | **Mories Lite (Local-First)** | `mories_lite_*` |
+| **Shared team / organization knowledge & multi-user projects** | **Mories Full (Full-First)** | `mories_*` |
+| **Durable enterprise System-of-Record decisions & certified specs** | **Mories Full (Full-First)** | `mories_*` |
+
+- **No Split-Brain Rule**: **NEVER** write parts of the same project/topic to Lite and other parts to Full. When scope is ambiguous (e.g., solo local repo vs shared repo), ask the user in 1 short line before writing.
+- **Keep Tool Count Lean**: When running both, set `MORIES_MCP_PROFILE=core` on Mories Full (11 tools instead of 31) and prefer enabling only one server per workspace when hybrid use is unnecessary. Run `mories-lite doctor` to check for dual-server registrations.

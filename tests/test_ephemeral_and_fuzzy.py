@@ -672,3 +672,57 @@ def test_v0101_ephemeral_large_log_tail_focused_snippets_track_event_and_cli_sea
     )
     assert r_s_cap.returncode == 0, r_s_cap.stderr
     assert json.loads(r_s_cap.stdout)["count"] >= 1
+
+
+def test_dual_mcp_coexistence_detection_and_routing_policy(tmp_path: Path) -> None:
+    from mories_lite import detect_dual_mcp_coexistence
+
+    # 1. Clean home with Lite only -> detected=False
+    clean_home = tmp_path / "clean_home"
+    (clean_home / ".claude").mkdir(parents=True)
+    (clean_home / ".claude" / "settings.json").write_text(
+        json.dumps({"mcpServers": {"mories-lite": {"command": "uvx", "env": {"SECRET": "super_secret_123"}}}}),
+        encoding="utf-8",
+    )
+    res_clean = detect_dual_mcp_coexistence(clean_home)
+    assert res_clean["detected"] is False
+    assert res_clean["clients_with_both"] == []
+
+    # 2. Dual registration across claude-code, codex, and hermes -> detected=True, ZERO secret/path leaks
+    dual_home = tmp_path / "dual_home"
+    (dual_home / ".claude").mkdir(parents=True)
+    (dual_home / ".claude" / "settings.json").write_text(
+        json.dumps({
+            "mcpServers": {
+                "mories": {"command": "mories-mcp", "env": {"MORIES_API_KEY": "top_secret_api_key_999"}},
+                "mories-lite": {"command": "uvx"},
+            }
+        }),
+        encoding="utf-8",
+    )
+    (dual_home / ".codex").mkdir(parents=True)
+    (dual_home / ".codex" / "config.toml").write_text(
+        '[mcp_servers.mories]\ncommand = "mories-mcp"\n[mcp_servers.mories-lite]\ncommand = "uvx"\n',
+        encoding="utf-8",
+    )
+    (dual_home / ".hermes").mkdir(parents=True)
+    (dual_home / ".hermes" / "config.yaml").write_text(
+        "mcp_servers:\n  mories:\n    command: mories-mcp\n  mories-lite:\n    command: uvx\n",
+        encoding="utf-8",
+    )
+    res_dual = detect_dual_mcp_coexistence(dual_home)
+    assert res_dual["detected"] is True
+    assert set(res_dual["clients_with_both"]) == {"claude-code", "codex", "hermes"}
+    assert "Local-First" in res_dual["advisory"]
+    assert "Full-First" in res_dual["advisory"]
+    serialized = json.dumps(res_dual)
+    assert "top_secret_api_key_999" not in serialized
+    assert str(dual_home) not in serialized
+
+    # 3. MCP instructions include Local-First vs Full-First coexistence rule (when fastmcp is installed)
+    if _has_fastmcp():
+        from mories_lite import mcp_server
+
+        inst = str(getattr(mcp_server.mcp, "instructions", "") or "")
+        assert "COEXISTENCE WITH MORIES FULL" in inst
+        assert "Local-First" in inst and "Full-First" in inst

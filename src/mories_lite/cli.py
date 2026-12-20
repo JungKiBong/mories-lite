@@ -48,6 +48,7 @@ from .hooks import EventHookStore
 from .lifecycle import (
     DEFAULT_PRIME_CHARS,
     compact_store,
+    detect_dual_mcp_coexistence,
     render_pre_compact,
     render_session_prime,
     render_setup_snippet,
@@ -1912,6 +1913,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "resolution_source": res_source,
                 "db_path": str(db_path),
                 "deps": deps,
+                "dual_mcp_coexistence": detect_dual_mcp_coexistence(),
             }
         )
         return 0
