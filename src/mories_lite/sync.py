@@ -1030,7 +1030,8 @@ def _write_atomic_0600_json(path: Path, payload: Mapping[str, Any]) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         try:
-            os.fchmod(fd, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
         except OSError:
             pass
         with os.fdopen(fd, "wb") as fh:

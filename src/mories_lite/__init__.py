@@ -157,7 +157,7 @@ from .wiki_export import export_markdown_wiki
 
 MoriesLiteStore = MoriesPersonalLiteEngine
 
-__version__ = "0.10.3"
+__version__ = "0.10.4"
 
 __all__ = [
     "ALLOWED_ACCESS_MODES",

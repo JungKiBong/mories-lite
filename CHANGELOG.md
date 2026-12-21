@@ -2,6 +2,11 @@
 
 All notable changes to **Mories Lite** (`Apache-2.0`) are documented in this file.
 
+## [0.10.4] - 2026-12-21
+### Bugfix: Windows `AttributeError: module 'os' has no attribute 'fchmod'`
+- **Guarded all `os.fchmod(fd, 0o600)` calls with `if hasattr(os, "fchmod"):`** across [store.py](src/mories_lite/store.py) (`_precreate_db_file_0600`), [sources.py](src/mories_lite/sources.py) (`_write_sources_unlocked`), and [sync.py](src/mories_lite/sync.py) (`_write_atomic_0600_json`), fixing immediate startup crashes on Windows Python where `os.fchmod` does not exist.
+- **Permanent regression & static guard (`tests/test_ephemeral_and_fuzzy.py`)**: Simulates missing `os.fchmod` across `MoriesLiteStore`, `register_source`, and `_write_atomic_0600_json`, and statically verifies zero unguarded `os.fchmod(` calls anywhere in `src/mories_lite/*.py`.
+
 ## [0.10.3] - 2026-12-20
 ### Dual-Server Coexistence Routing, Repeated-Failure Anti-Mistake Loop & Non-Destructive Rule Hygiene
 - **Local-First vs Full-First Coexistence Routing (`mcp_server.py`, `lifecycle.py`, `cli.py`, `SKILL.md`, `README*.md`, `docs/USER_GUIDE*.md`)**:

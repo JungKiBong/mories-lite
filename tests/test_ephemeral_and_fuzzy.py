@@ -773,3 +773,42 @@ def test_v0103_repeated_failure_highlighting_and_non_destructive_rule_hygiene(tm
         assert "Repeated failures" in primed["rendered_context"]
     finally:
         st.close()
+
+
+def test_windows_no_os_fchmod_attribute_error_regression(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows Python lacks os.fchmod; verify store, sources, and sync work cleanly without AttributeError."""
+    from mories_lite.sources import register_source
+    from mories_lite.sync import _write_atomic_0600_json
+
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    assert not hasattr(os, "fchmod")
+
+    home = tmp_path / "win_home"
+    db_p = tmp_path / "win_store.db"
+    st = MoriesLiteStore(db_p, local_ml_mode="off")
+    try:
+        r = st.remember("Windows store without os.fchmod works cleanly", memory_kind="decision")
+        assert r["ok"] is True
+    finally:
+        st.close()
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text("# Note\nHello\n", encoding="utf-8")
+    src_res = register_source("win-src", str(vault), project="personal", home=home)
+    assert src_res["ok"] is True
+
+    state_file = tmp_path / "watch.state.json"
+    _write_atomic_0600_json(state_file, {"ok": True})
+    assert json.loads(state_file.read_text(encoding="utf-8"))["ok"] is True
+
+    # Static guard: every os.fchmod call under src/mories_lite/ must be guarded by hasattr(os, "fchmod")
+    src_root = Path(__file__).resolve().parents[1] / "src" / "mories_lite"
+    for py_file in sorted(src_root.glob("*.py")):
+        lines = py_file.read_text(encoding="utf-8").splitlines()
+        for idx, ln in enumerate(lines):
+            if "os.fchmod(" in ln:
+                window = "\n".join(lines[max(0, idx - 3) : idx + 1])
+                assert 'hasattr(os, "fchmod")' in window or "hasattr(os, 'fchmod')" in window, (
+                    f"Unguarded os.fchmod in {py_file.name}:{idx + 1}"
+                )

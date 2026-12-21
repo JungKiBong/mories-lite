@@ -17,7 +17,7 @@ from . import corpus_rag as _CORPUS_MOD  # noqa: F401  (pure-stdlib pre-import o
 from . import projects as _PROJ_MOD
 from . import store as _LITE_MOD
 
-__version__ = "0.10.3"
+__version__ = "0.10.4"
 LITE_MCP_TOOL_NAMES: frozenset[str] = frozenset({
     "mories_lite_status",
     "mories_lite_index",
